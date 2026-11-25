@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DSH WSL</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <section id="login" class="screen">
+    <h1>DSH WSL</h1>
+    <p class="muted">Локальный шлюз. Доступ подтверждён cookie из URL с токеном.</p>
+    <p id="login-account" class="muted">Провайдер: не подключён</p>
+    <button id="connect" type="button">Подключиться</button>
+  </section>
+
+  <section id="app" class="screen hidden">
+    <header>
+      <span id="dot" class="dot"></span>
+      <span id="status">офлайн</span>
+      <label class="model-label">Модель
+        <select id="model" aria-label="Модель"></select>
+      </label>
+      <span class="limits">
+        5ч: <b id="lim-5h">—</b> · нед: <b id="lim-week">—</b> · мес: <b id="lim-month">—</b>
+      </span>
+      <span id="limits-note" class="muted small"></span>
+      <span id="session" class="session"></span>
+      <button id="open-store" class="secondary" type="button">Магазин</button>
+    </header>
+    <div id="web-bar">
+      <button id="web-load" type="button" class="secondary">Сессии web</button>
+      <select id="web-select" aria-label="Сессия web"></select>
+      <span id="web-hint" class="muted small"></span>
+    </div>
+    <div id="web-log"></div>
+    <div id="plugins"></div>
+    <main id="feed" aria-live="polite"></main>
+    <form id="composer">
+      <textarea id="text" rows="2" placeholder="Сообщение…"></textarea>
+      <button id="send" type="submit">Отправить</button>
+    </form>
+  </section>
+
+  <aside id="store" class="screen hidden">
+    <header>
+      <h2>Магазин плагинов</h2>
+      <button id="store-close" class="secondary" type="button">Закрыть</button>
+    </header>
+    <h3>Backend (DSH)</h3>
+    <div id="store-backend" class="store-grid"></div>
+    <h3>Frontend</h3>
+    <div id="store-frontend" class="store-grid"></div>
+  </aside>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

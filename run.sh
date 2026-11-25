@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Запуск dsh-wsl одной командой: демон + UI, подключение к WSL web-профилю.
+# Только локально; внешние адреса не используются.
+set -euo pipefail
+cd "$(dirname "$0")"
+VERSION="$(cat VERSION 2>/dev/null || echo unknown)"
+if [ "${1:-}" = "--version" ]; then
+  echo "dsh-wsl $VERSION"
+  exit 0
+fi
+
+PORT="${DSH_WSL_PORT:-41800}"
+STATE="${DSH_WSL_HOME:-$HOME/.dsh/dsh-wsl}"
+TOKEN_FILE="${DSH_WEB_TOKEN_FILE:-$STATE/web-token}"
+WEB_BASE="${DSH_WEB_BASE:-http://127.0.0.1:3080}"
+
+if [ ! -f "$TOKEN_FILE" ]; then
+  echo "Нет токена web-профиля: $TOKEN_FILE" >&2
+  echo "Положи токен в файл с правами 0600 или задай DSH_WEB_TOKEN_FILE." >&2
+  exit 1
+fi
+MODE="$(stat -c '%a' "$TOKEN_FILE")"
+if [ "${MODE: -2}" != "00" ]; then
+  echo "Файл токена $TOKEN_FILE имеет права $MODE, нужен 0600." >&2
+  exit 1
+fi
+
+if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+  echo "Порт $PORT уже занят — останови прошлый запуск." >&2
+  exit 1
+fi
+
+mkdir -p "$STATE"
+LOG="$STATE/daemon.log"
+: > "$LOG"
+
+DSH_WSL_PORT="$PORT" DSH_WSL_HOME="$STATE" DSH_WEB_BASE="$WEB_BASE" DSH_WEB_TOKEN_FILE="$TOKEN_FILE" \
+  node daemon/src/server.mjs >> "$LOG" 2>&1 &
+PID=$!
+[ -n "${DSH_WSL_PID_FILE:-}" ] && printf '%s' "$PID" > "$DSH_WSL_PID_FILE"
+TAIL_PID=''
+OPENED_PID=''
+cleanup() {
+  [ -n "$TAIL_PID" ] && kill "$TAIL_PID" 2>/dev/null || true
+  [ -n "$OPENED_PID" ] && kill "$OPENED_PID" 2>/dev/null || true
+  kill "$PID" 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT
+
+URL=''
+for _ in $(seq 1 100); do
+  URL="$(grep -o 'http://127\.0\.0\.1:[0-9]*/?token=[A-Za-z0-9]*' "$LOG" | tail -1 || true)"
+  [ -n "$URL" ] && break
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "Демон не запустился:" >&2
+    cat "$LOG" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$URL" ]; then
+  echo "Демон не выдал URL за 10 секунд, смотри $LOG" >&2
+  exit 1
+fi
+
+if ! curl -s -o /dev/null --max-time 2 "$WEB_BASE/"; then
+  echo "Внимание: web-профиль недоступен по $WEB_BASE — запусти dsh web." >&2
+fi
+
+OPEN_URL="$URL&auto=1"
+echo "UI: $OPEN_URL"
+echo "Логи: $LOG"
+echo "Подключение: web-профиль $WEB_BASE"
+echo "Режим: локальный, внешние адреса не используются."
+echo "Версия: $VERSION"
+
+OPENED=''
+if [ -n "${DSH_WSL_OPENER:-}" ]; then
+  "$DSH_WSL_OPENER" "$OPEN_URL" >/dev/null 2>&1 &
+  OPENED_PID=$!
+  [ -n "${DSH_WSL_OPENER_PID_FILE:-}" ] && printf '%s' "$OPENED_PID" > "$DSH_WSL_OPENER_PID_FILE"
+  OPENED="$DSH_WSL_OPENER"
+elif [ "${DSH_WSL_NO_OPEN:-0}" != "1" ]; then
+  for opener in wslview xdg-open explorer.exe /mnt/c/Windows/explorer.exe; do
+    if command -v "$opener" >/dev/null 2>&1; then
+      "$opener" "$OPEN_URL" >/dev/null 2>&1 &
+      OPENED_PID=$!
+      OPENED="$opener"
+      break
+    fi
+  done
+fi
+if [ -n "$OPENED" ]; then
+  echo "Опенер: $OPENED"
+else
+  echo "Опенер не найден — открой URL вручную."
+fi
+
+tail -f "$LOG" &
+TAIL_PID=$!
+wait "$PID"

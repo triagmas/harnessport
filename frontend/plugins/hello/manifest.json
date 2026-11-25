@@ -1,0 +1,8 @@
+{
+  "id": "hello",
+  "name": "Hello banner",
+  "version": "1.0.0",
+  "description": "Демонстрационный фронтенд-плагин: добавляет баннер.",
+  "compat": { "frontend": "^1.0.0" },
+  "entry": "plugin.js"
+}

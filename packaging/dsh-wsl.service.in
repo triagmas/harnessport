@@ -1,0 +1,14 @@
+[Unit]
+Description=dsh-wsl: локальный UI к web-профилю DSH
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+ExecStart="@ROOT@/run.sh"
+Environment=DSH_WSL_NO_OPEN=1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
