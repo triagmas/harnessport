@@ -68,7 +68,11 @@ if ! curl -s -o /dev/null --max-time 2 "$WEB_BASE/"; then
 fi
 
 OPEN_URL="$URL&auto=1"
-echo "UI: $OPEN_URL"
+# Токен не печатаем: адрес кладём в файл 0600, в консоль — только путь.
+URL_FILE="$STATE/ui-url"
+mkdir -p "$STATE"
+( umask 077; printf '%s\n' "$OPEN_URL" > "$URL_FILE" )
+echo "UI: адрес с токеном в $URL_FILE (в консоль не печатается)"
 echo "Логи: $LOG"
 echo "Подключение: web-профиль $WEB_BASE"
 echo "Режим: локальный, внешние адреса не используются."

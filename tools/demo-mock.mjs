@@ -166,16 +166,24 @@ const daemon = spawn(process.execPath, [join(here, '..', 'daemon', 'src', 'serve
   stdio: ['ignore', 'pipe', 'inherit'],
 })
 
+// Токен не печатаем и не передаём в argv: адрес кладём в файл 0600,
+// а в лог отдаём только путь к нему.
+const urlFile = join(ROOT, 'ui-url')
 let url = ''
 daemon.stdout.on('data', chunk => {
   const text = String(chunk)
-  process.stdout.write(text)
+  process.stdout.write(text.replace(/token=\w+/g, 'token=<скрыт>'))
   const match = text.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=\w+/)
   if (match && !url) {
     url = `${match[0]}&auto=1`
-    console.log(`UI: ${url}`)
+    writeFileSync(urlFile, url, { mode: 0o600 })
+    console.log(`UI: адрес в ${urlFile} (токен не печатается)`)
     if (args.includes('--open')) {
-      spawn('/mnt/c/Windows/explorer.exe', [url], { stdio: 'ignore', detached: true }).unref()
+      // Открываем ярлык: в argv уходит путь к файлу, а не адрес с токеном.
+      const shortcut = join(ROOT, 'ui.url')
+      writeFileSync(shortcut, `[InternetShortcut]\nURL=${url}\n`, { mode: 0o600 })
+      const winPath = shortcut.replace(/^\/mnt\/([a-z])\//, (_, drive) => `${drive.toUpperCase()}:\\`).replace(/\//g, '\\')
+      spawn('/mnt/c/Windows/explorer.exe', [winPath], { stdio: 'ignore', detached: true }).unref()
     }
   }
 })
