@@ -371,7 +371,12 @@ try {
   await evaluate(`document.querySelectorAll('.msg.approval')[2].querySelector('button[data-outcome="rejected"]').click()`)
   check('третий ход завершён', await waitFor(`document.querySelectorAll('.msg.final').length >= 2`, 30000))
 
+  // Случайный id сессии маскируем только на снимке, затем возвращаем обратно.
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 })
+  const stageSessionLabel = await evaluate(`document.getElementById('session').textContent`)
+  await evaluate(`document.getElementById('session').textContent = 'сессия fixture'`)
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+  await evaluate(`document.getElementById('session').textContent = ${JSON.stringify(stageSessionLabel)}`)
   writeFileSync(SCREENSHOT, Buffer.from(shot.data, 'base64'))
   console.log(`screenshot: ${SCREENSHOT}`)
 
