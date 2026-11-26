@@ -304,6 +304,7 @@ try {
   await cdp.send('Page.navigate', { url: `${ORIGIN}/?token=${token}` })
   check('страница загрузилась', await waitFor(`document.title === 'HarnessPort'`, 15000))
   check('экран входа показан', await evaluate(`!document.getElementById('login').classList.contains('hidden')`))
+  check('тэглайн на экране входа', await evaluate(`document.querySelector('#login .tagline')?.textContent === 'Your Harness. Any Environment.'`))
   check('до подключения пояснения лимитов нет', await evaluate(`document.getElementById('limits-note').textContent === ''`))
   await evaluate(`document.getElementById('connect').click()`)
   check('статус онлайн', await waitFor(`document.getElementById('status').textContent === 'онлайн'`, 120000))

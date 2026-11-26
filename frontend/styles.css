@@ -16,7 +16,8 @@ body {
 .screen { max-width: 860px; margin: 0 auto; padding: 24px; }
 .hidden { display: none; }
 #login { padding-top: 18vh; }
-#login h1 { font-size: 28px; margin: 0 0 8px; }
+#login h1 { font-size: 28px; margin: 0 0 4px; }
+#login .tagline { margin: 0 0 12px; font-size: 15px; color: var(--fg); opacity: .85; }
 .muted { color: var(--muted); }
 button {
   background: var(--accent); color: #fff; border: 0; border-radius: 8px;

@@ -428,7 +428,7 @@ E2E `daemon/test/model-switch.mjs`: две модели в тестовом пр
 в `title` — id и cwd. Стили `#web-bar`, `#web-log`, `.web-line` добавлены в
 `frontend/styles.css`. Скриншот [ui-polish.png](ui-polish.png) снят браузерным
 тестом на моке (вымышленные сессия, путь и сообщения), живых данных в нём нет.
-`UI OK (64/64)`.
+`UI OK (65/65)`.
 
 ## Демо на мок-профиле и allowlist скриншотов (2026-11-25)
 
@@ -457,7 +457,9 @@ E2E `daemon/test/model-switch.mjs`: две модели в тестовом пр
 ## Название и репозиторий (2026-11-26)
 
 Проект называется HarnessPort: заголовок UI, `SPEC.md` и `ROADMAP.md`
-переименованы, тесты ждут `document.title === 'HarnessPort'`.
+переименованы, тесты ждут `document.title === 'HarnessPort'`. На экране входа
+тэглайн «Your Harness. Any Environment.» и подпись про WSL · Containers ·
+Remote Servers; проверка в UI-тесте (`UI OK (65/65)`).
 Репозиторий: https://github.com/triagmas/harnessport (private, ветка `master`).
 Внутренние имена (`DSH_WSL_*`, профиль `dsh-wsl`, юнит `dsh-wsl.service`)
 пока прежние — их переименование отдельным шагом, чтобы не сломать установку.
