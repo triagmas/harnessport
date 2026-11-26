@@ -302,7 +302,7 @@ async function waitFor(expression, timeout = 20000) {
 
 try {
   await cdp.send('Page.navigate', { url: `${ORIGIN}/?token=${token}` })
-  check('страница загрузилась', await waitFor(`document.title === 'DSH WSL'`, 15000))
+  check('страница загрузилась', await waitFor(`document.title === 'HarnessPort'`, 15000))
   check('экран входа показан', await evaluate(`!document.getElementById('login').classList.contains('hidden')`))
   check('до подключения пояснения лимитов нет', await evaluate(`document.getElementById('limits-note').textContent === ''`))
   await evaluate(`document.getElementById('connect').click()`)
@@ -448,7 +448,7 @@ try {
   // Перезагрузка UI не рвёт сессию: демон отдаёт тот же sessionId.
   const sessionBefore = await evaluate(`document.getElementById('session').textContent`)
   await cdp.send('Page.reload')
-  check('страница пережила reload', await waitFor(`document.title === 'DSH WSL'`, 15000))
+  check('страница пережила reload', await waitFor(`document.title === 'HarnessPort'`, 15000))
   check('app.js после reload загрузился', await waitFor(`document.getElementById('connect')?.onclick !== null`))
   await evaluate(`document.getElementById('connect').click()`)
   check('после reload снова онлайн', await waitFor(`document.getElementById('status').textContent === 'онлайн'`, 20000))

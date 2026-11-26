@@ -118,7 +118,7 @@ try {
   const token = (await import('node:fs')).readFileSync(join(STATE, 'token'), 'utf8').trim()
   const origin = `http://127.0.0.1:${PORT}`
   await cdp.send('Page.navigate', { url: `${origin}/?token=${token}` })
-  check('страница загрузилась', await waitFor(`document.title === 'DSH WSL'`, 15000))
+  check('страница загрузилась', await waitFor(`document.title === 'HarnessPort'`, 15000))
   check('app.js загрузился', await waitFor(`document.getElementById('connect').onclick !== null`, 15000))
   await evaluate(`document.getElementById('connect').click()`)
   check('приложение открылось', await waitFor(`!document.getElementById('app').classList.contains('hidden')`, 30000))
