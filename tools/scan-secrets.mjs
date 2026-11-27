@@ -8,18 +8,22 @@ import { join, relative } from 'node:path'
 import { homedir } from 'node:os'
 
 const REPO = process.cwd()
-const SECRET_FILES = [
-  join(homedir(), '.dsh', 'harnessport', 'web-token'),
-  join(homedir(), '.dsh', 'dsh-wsl', 'web-token'),
-  join(homedir(), '.dsh', 'harnessport', 'token'),
-  join(homedir(), '.dsh', 'dsh-wsl', 'token'),
-]
+// SCAN_SECRET_FILES — список через ':', чтобы тест подставлял синтетические
+// значения и скан не смешивал их с настоящими токенами.
+const SECRET_FILES = process.env.SCAN_SECRET_FILES
+  ? process.env.SCAN_SECRET_FILES.split(':').filter(Boolean)
+  : [
+      join(homedir(), '.dsh', 'harnessport', 'web-token'),
+      join(homedir(), '.dsh', 'dsh-wsl', 'web-token'),
+      join(homedir(), '.dsh', 'harnessport', 'token'),
+      join(homedir(), '.dsh', 'dsh-wsl', 'token'),
+    ]
 
 const secrets = []
 for (const file of SECRET_FILES) {
   if (!existsSync(file)) continue
   const value = readFileSync(file, 'utf8').trim()
-  if (value.length >= 8) secrets.push({ file: relative(homedir(), file), value })
+  if (value.length >= 8) secrets.push({ file: process.env.SCAN_SECRET_FILES ? 'SCAN_SECRET_FILES' : relative(homedir(), file), value })
 }
 
 // Демо-токены лежат во временных каталогах: их тоже проверяем, если каталог жив.
@@ -130,8 +134,37 @@ for (const file of files) {
   }
 }
 
+// OCR путает похожие символы (l/I/1, O/0, rn/m), поэтому сравниваем окно
+// префикса с допуском в одну замену: случайный текст так не совпадёт.
+function ocrMatch(text, secret) {
+  const norm = text.replace(/\s+/g, '')
+  if (norm.includes(secret) || text.includes(secret)) return true
+  const pool = [...norm].join('')
+  // Два прохода: длинное окно с одной ошибкой, короткое — с двумя.
+  // Случайный текст таких совпадений не даёт, а OCR-опечатки переживает.
+  for (const [length, allowed] of [[12, 1], [10, 2]]) {
+    if (secret.length < length) continue
+    for (let start = 0; start + length <= secret.length; start++) {
+      const window = secret.slice(start, start + length)
+      for (let i = 0; i + length <= pool.length; i++) {
+        let diff = 0
+        for (let j = 0; j < length && diff <= allowed; j++) {
+          if (pool[i + j] !== window[j]) diff++
+        }
+        if (diff <= allowed) return true
+      }
+    }
+  }
+  return false
+}
+
 // OCR скриншотов: PNG не читаются как текст, поэтому распознаём и ищем строки.
 let ocrCount = 0
+const ocrErrors = []
+// PNG без OCR — это непроверенный файл: молча пропускать нельзя.
+if (!WITH_OCR && pngFiles.length > 0) {
+  ocrErrors.push(`PNG не проверены (${pngFiles.length}): запусти с --ocr`)
+}
 if (WITH_OCR) {
   const { execFileSync } = await import('node:child_process')
   const { mkdtempSync, rmSync } = await import('node:fs')
@@ -141,12 +174,20 @@ if (WITH_OCR) {
   try {
     for (const png of pngs) {
       const out = join(tmp, `${ocrCount}.txt`)
-      try { execFileSync('tesseract', [png, out.replace(/\.txt$/, ''), '-l', 'rus+eng'], { stdio: 'ignore' }) } catch { continue }
+      try {
+        execFileSync('tesseract', [png, out.replace(/\.txt$/, ''), '-l', 'rus+eng'], { stdio: 'ignore' })
+      } catch (error) {
+        ocrErrors.push(`tesseract не смог прочитать ${relative(REPO, png)}: ${error.code ?? error.message}`)
+        continue
+      }
       let text = ''
-      try { text = readFileSync(`${out.replace(/\.txt$/, '')}.txt`, 'utf8') } catch { continue }
+      try { text = readFileSync(`${out.replace(/\.txt$/, '')}.txt`, 'utf8') } catch {
+        ocrErrors.push(`нет текста после OCR для ${relative(REPO, png)}`)
+        continue
+      }
       ocrCount++
       for (const secret of secrets) {
-        if (text.includes(secret.value) || text.includes(secret.value.slice(0, 8))) {
+        if (ocrMatch(text, secret.value)) {
           hits.push({ file: png, line: 1, source: secret.file, kind: 'OCR' })
         }
       }
@@ -169,4 +210,10 @@ if (hits.length === 0) console.log('совпадений с настоящими
 for (const hit of hits) console.log(`УТЕЧКА ${hit.file}:${hit.line} (${hit.source}, ${hit.kind})`)
 if (patternHits.length === 0) console.log('шаблонов ключей не найдено')
 for (const hit of patternHits.slice(0, 20)) console.log(`ШАБЛОН ${hit.file}:${hit.line} — ${hit.name}`)
+if (ocrErrors.length > 0) {
+  console.log('ПРОВЕРКА НЕПОЛНАЯ:')
+  for (const error of ocrErrors) console.log(`  ${error}`)
+}
+// 0 — чисто, 1 — найдена утечка, 2 — проверить не удалось.
+if (ocrErrors.length > 0) process.exit(2)
 process.exit(hits.length === 0 ? 0 : 1)
