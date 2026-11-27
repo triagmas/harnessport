@@ -52,7 +52,7 @@ turn/end; тело 52 305 байт, роль system, max_completion_tokens, 31 �
 процесса dsh в списке процессов нет; после аутентификации initialize проходит.
 
 Результат: выполнен, `node daemon/test/smoke.mjs` → STAGE2 OK (22/22).
-Дополнительно: per-run ключ DSH_WSL_GW_KEY, точная сверка Bearer (без/чужой →
+Дополнительно: per-run ключ HARNESSPORT_GW_KEY (алиас DSH_WSL_GW_KEY), точная сверка Bearer (без/чужой →
 401, апстрим не вызывается), явный UNKNOWN_MODEL.
 
 ## Этап 3. Мост — сделан 2026-11-24
@@ -140,5 +140,5 @@ UI-магазин: backend-выборка с metadata backend/no-ui, фронт�
 `./run.sh` — демон стартует, печатает URL UI и открывает браузер (wslview →
 xdg-open → explorer.exe). Проверяет токен web-профиля (0600), занятость порта и
 доступность `DSH_WEB_BASE` (по умолчанию http://127.0.0.1:3080). Только
-локальный режим: внешние адреса не используются. `DSH_WSL_NO_OPEN=1` — без
+локальный режим: внешние адреса не используются. `HARNESSPORT_NO_OPEN=1` (алиас `DSH_WSL_NO_OPEN`) — без
 открытия браузера.
