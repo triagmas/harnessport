@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// Поиск утечек токенов без вывода их значений.
+// Сравнивает содержимое файлов с настоящими токенами по точному совпадению
+// и по префиксу, печатает только путь, строку и вид совпадения.
+// Запуск: node tools/scan-secrets.mjs [каталог ...]
+import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
+import { join, relative } from 'node:path'
+import { homedir } from 'node:os'
+
+const REPO = process.cwd()
+const SECRET_FILES = [
+  join(homedir(), '.dsh', 'harnessport', 'web-token'),
+  join(homedir(), '.dsh', 'dsh-wsl', 'web-token'),
+  join(homedir(), '.dsh', 'harnessport', 'token'),
+  join(homedir(), '.dsh', 'dsh-wsl', 'token'),
+]
+
+const secrets = []
+for (const file of SECRET_FILES) {
+  if (!existsSync(file)) continue
+  const value = readFileSync(file, 'utf8').trim()
+  if (value.length >= 8) secrets.push({ file: relative(homedir(), file), value })
+}
+
+// Демо-токены лежат во временных каталогах: их тоже проверяем, если каталог жив.
+for (const dir of readdirSync('/tmp').filter(name => name.startsWith('dsh-wsl-demo-'))) {
+  const file = join('/tmp', dir, 'state', 'token')
+  if (existsSync(file)) {
+    const value = readFileSync(file, 'utf8').trim()
+    if (value.length >= 8) secrets.push({ file: `demo:${dir}`, value })
+  }
+}
+
+// По умолчанию — репозиторий и известные логи, а не весь /tmp:
+// там браузерные профили и гигабайты кеша. Другие пути можно передать аргументами.
+const DEFAULT_ROOTS = [REPO]
+const roots = process.argv.slice(2).length > 0 ? process.argv.slice(2) : DEFAULT_ROOTS
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64'])
+const MAX_BYTES = 8 * 1024 * 1024
+
+function walk(dir, out = []) {
+  let entries
+  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return out }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue
+      walk(join(dir, entry.name), out)
+      continue
+    }
+    if (!entry.isFile()) continue
+    const path = join(dir, entry.name)
+    // Только текстовые расширения и файлы без расширения: кеши и бинарники не нужны.
+    if (!/\.(mjs|js|json|md|sh|yml|yaml|log|txt|service|html|css|in|ps1|c|h)$/.test(entry.name)
+        && entry.name.includes('.')) continue
+    try { if (statSync(path).size > MAX_BYTES) continue } catch { continue }
+    out.push(path)
+  }
+  return out
+}
+
+// Явный список логов: перебираем каталоги только верхнего уровня и без обхода.
+const LOG_GLOBS = ['/mnt/f/_tmp/demo.log', '/tmp/harnessport-check-*.log']
+const files = []
+for (const pattern of LOG_GLOBS) {
+  const dir = join(pattern, '..')
+  const base = pattern.split('/').pop()
+  const prefix = base.replace('*', '')
+  let entries = []
+  try { entries = readdirSync(dir) } catch { continue }
+  for (const name of entries) {
+    if (name === base || name.startsWith(prefix)) files.push(join(dir, name))
+  }
+}
+for (const root of roots) {
+  if (!existsSync(root)) continue
+  const stat = statSync(root)
+  if (stat.isDirectory()) walk(root, files)
+  else files.push(root)
+}
+
+const hits = []
+for (const file of files) {
+  let text
+  try { text = readFileSync(file, 'utf8') } catch { continue }
+  if (text.includes('\0')) continue
+  for (const secret of secrets) {
+    if (text.includes(secret.value)) {
+      const line = text.slice(0, text.indexOf(secret.value)).split('\n').length
+      hits.push({ file: relative(REPO, file), line, source: secret.file, kind: 'полное совпадение' })
+      continue
+    }
+    // Усечённые копии (первые 8 символов) тоже считаем утечкой.
+    const prefix = secret.value.slice(0, 8)
+    if (prefix.length === 8 && text.includes(prefix)) {
+      const line = text.slice(0, text.indexOf(prefix)).split('\n').length
+      hits.push({ file: relative(REPO, file), line, source: secret.file, kind: 'префикс' })
+    }
+  }
+}
+
+// Классические шаблоны ключей: печатаем только путь и вид, без значения.
+const PATTERNS = [
+  { name: 'ключ sk-…', re: /\bsk-[A-Za-z0-9]{20,}/g },
+  { name: 'PEM-ключ', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
+  { name: 'присваивание *_KEY=', re: /\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET)=[A-Za-z0-9_\-]{16,}/g },
+]
+const patternHits = []
+for (const file of files) {
+  let text
+  try { text = readFileSync(file, 'utf8') } catch { continue }
+  if (text.includes('\0')) continue
+  for (const pattern of PATTERNS) {
+    const matches = [...text.matchAll(pattern.re)]
+    if (matches.length === 0) continue
+    for (const match of matches) {
+      const line = text.slice(0, match.index).split('\n').length
+      patternHits.push({ file: relative(REPO, file), line, name: pattern.name })
+    }
+  }
+}
+
+console.log(`токенов в сравнении: ${secrets.length}`)
+console.log(`файлов просмотрено: ${files.length}`)
+if (hits.length === 0) console.log('совпадений с настоящими токенами нет')
+for (const hit of hits) console.log(`УТЕЧКА ${hit.file}:${hit.line} (${hit.source}, ${hit.kind})`)
+if (patternHits.length === 0) console.log('шаблонов ключей не найдено')
+for (const hit of patternHits.slice(0, 20)) console.log(`ШАБЛОН ${hit.file}:${hit.line} — ${hit.name}`)
+process.exit(hits.length === 0 ? 0 : 1)
