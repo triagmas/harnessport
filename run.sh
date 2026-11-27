@@ -54,10 +54,14 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
+# Адрес собираем из порта в логе и токена из файла: сам токен в лог не пишется.
 URL=''
 for _ in $(seq 1 100); do
-  URL="$(grep -o 'http://127\.0\.0\.1:[0-9]*/?token=[A-Za-z0-9]*' "$LOG" | tail -1 || true)"
-  [ -n "$URL" ] && break
+  PORT_IN_LOG="$(grep -o 'listening http://127\.0\.0\.1:[0-9]*/' "$LOG" | tail -1 | grep -o '[0-9]*' | tail -1 || true)"
+  if [ -n "$PORT_IN_LOG" ] && [ -f "$STATE/token" ]; then
+    URL="http://127.0.0.1:$PORT_IN_LOG/?token=$(cat "$STATE/token")"
+    break
+  fi
   if ! kill -0 "$PID" 2>/dev/null; then
     echo "Демон не запустился:" >&2
     cat "$LOG" >&2

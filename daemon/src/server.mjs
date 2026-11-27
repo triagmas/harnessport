@@ -99,6 +99,7 @@ try {
 }
 
 mkdirSync(STATE, { recursive: true, mode: 0o700 })
+try { chmodSync(STATE, 0o700) } catch {}
 const token = randomBytes(32).toString('hex')
 const tokenPath = join(STATE, 'token')
 writeFileSync(tokenPath, token, { mode: 0o600 })
@@ -650,7 +651,8 @@ function newSessionId() {
 }
 
 server.listen(PORT, HOST, () => {
-  log(`listening http://${HOST}:${PORT}/?token=${token}`)
+  // Токен в лог не пишем: он лежит в STATE/token (0600) и уходит в ui-url.
+  log(`listening http://${HOST}:${PORT}/ (токен в ${tokenPath})`)
   log(`state=${STATE} origins=${ORIGINS.join(' ')}`)
 })
 

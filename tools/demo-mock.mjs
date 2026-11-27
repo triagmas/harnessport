@@ -3,7 +3,7 @@
 // Запуск: node tools/demo-mock.mjs [--port 41860] [--open]
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtempSync, mkdirSync, symlinkSync, existsSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, symlinkSync, existsSync, writeFileSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -177,13 +177,16 @@ const daemon = spawn(process.execPath, [join(here, '..', 'daemon', 'src', 'serve
 // Токен не печатаем и не передаём в argv: адрес кладём в файл 0600,
 // а в лог отдаём только путь к нему.
 const urlFile = join(ROOT, 'ui-url')
+const tokenFileDaemon = join(ROOT, 'state', 'token')
 let url = ''
 daemon.stdout.on('data', chunk => {
   const text = String(chunk)
   process.stdout.write(text.replace(/token=\w+/g, 'token=<скрыт>'))
-  const match = text.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=\w+/)
-  if (match && !url) {
-    url = `${match[0]}&auto=1`
+  // Адрес собираем из порта в логе и токена из файла: в логе токена нет.
+  const match = text.match(/listening http:\/\/127\.0\.0\.1:(\d+)\//)
+  if (match && !url && existsSync(tokenFileDaemon)) {
+    const token = readFileSync(tokenFileDaemon, 'utf8').trim()
+    url = `http://127.0.0.1:${match[1]}/?token=${token}&auto=1`
     writeFileSync(urlFile, url, { mode: 0o600 })
     console.log(`UI: адрес в ${urlFile} (токен не печатается)`)
     if (args.includes('--open')) {

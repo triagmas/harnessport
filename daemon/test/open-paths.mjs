@@ -86,6 +86,10 @@ async function runCase({ name, env, expectedKind }) {
   check(`${name}: открывашка получила ${expectedKind}`, expectedKind === 'file'
     ? argv.endsWith(`/ui-url`) || argv.includes('/ui-url')
     : argv.endsWith('.url') || argv.includes('/ui.url'), argv.slice(0, 90))
+  // Демон-лог не должен светить токен: он читается из ui-url.
+  const daemonLog = join(state, 'daemon.log')
+  const daemonText = existsSync(daemonLog) ? readFileSync(daemonLog, 'utf8') : ''
+  check(`${name}: в логе демона нет токена`, !/token=[A-Za-z0-9]{16,}/.test(daemonText))
   // Сам файл содержит адрес: открывашка реально может открыть UI.
   const urlFile = expectedKind === 'file' ? join(state, 'ui-url') : join(state, 'ui.url')
   const contents = existsSync(urlFile) ? readFileSync(urlFile, 'utf8') : ''
