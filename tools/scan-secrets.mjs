@@ -34,7 +34,9 @@ for (const dir of readdirSync('/tmp').filter(name => name.startsWith('dsh-wsl-de
 // По умолчанию — репозиторий и известные логи, а не весь /tmp:
 // там браузерные профили и гигабайты кеша. Другие пути можно передать аргументами.
 const DEFAULT_ROOTS = [REPO]
-const roots = process.argv.slice(2).length > 0 ? process.argv.slice(2) : DEFAULT_ROOTS
+const ARGS = process.argv.slice(2).filter(arg => arg !== '--ocr')
+const WITH_OCR = process.argv.includes('--ocr')
+const roots = ARGS.length > 0 ? ARGS : DEFAULT_ROOTS
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64'])
 const MAX_BYTES = 8 * 1024 * 1024
 
@@ -49,9 +51,7 @@ function walk(dir, out = []) {
     }
     if (!entry.isFile()) continue
     const path = join(dir, entry.name)
-    // Только текстовые расширения и файлы без расширения: кеши и бинарники не нужны.
-    if (!/\.(mjs|js|json|md|sh|yml|yaml|log|txt|service|html|css|in|ps1|c|h)$/.test(entry.name)
-        && entry.name.includes('.')) continue
+    // Собираем всё, а текстовое/PNG делим позже: иначе PNG не попадут в OCR.
     try { if (statSync(path).size > MAX_BYTES) continue } catch { continue }
     out.push(path)
   }
@@ -61,15 +61,20 @@ function walk(dir, out = []) {
 // Явный список логов: перебираем каталоги только верхнего уровня и без обхода.
 const LOG_GLOBS = ['/mnt/f/_tmp/demo.log', '/tmp/harnessport-check-*.log']
 const files = []
-for (const pattern of LOG_GLOBS) {
+// Логи добавляем только к обходу по умолчанию: при явных путях считаем ровно их.
+for (const pattern of ARGS.length > 0 ? [] : LOG_GLOBS) {
   const dir = join(pattern, '..')
   const base = pattern.split('/').pop()
-  const prefix = base.replace('*', '')
+  const star = base.indexOf('*')
+  if (star < 0) {
+    // Без звёздочки — ровно этот файл, если он есть.
+    if (existsSync(pattern)) files.push(pattern)
+    continue
+  }
+  const prefix = base.slice(0, star)
   let entries = []
   try { entries = readdirSync(dir) } catch { continue }
-  for (const name of entries) {
-    if (name === base || name.startsWith(prefix)) files.push(join(dir, name))
-  }
+  for (const name of entries) if (name.startsWith(prefix)) files.push(join(dir, name))
 }
 for (const root of roots) {
   if (!existsSync(root)) continue
@@ -78,11 +83,17 @@ for (const root of roots) {
   else files.push(root)
 }
 
+// Уникальные пути: один файл не должен считаться дважды.
+const TEXT_EXT = /\.(mjs|js|json|md|sh|yml|yaml|log|txt|service|html|css|in|ps1|c|h|license|gitignore)$/i
+const uniqueFiles = [...new Set(files)]
+const textFiles = uniqueFiles.filter(file => TEXT_EXT.test(file) || !file.split('/').pop().includes('.'))
+const pngFiles = uniqueFiles.filter(file => file.toLowerCase().endsWith('.png'))
+const skipped = uniqueFiles.filter(file => !textFiles.includes(file) && !pngFiles.includes(file))
 const hits = []
-for (const file of files) {
+for (const file of textFiles) {
   let text
-  try { text = readFileSync(file, 'utf8') } catch { continue }
-  if (text.includes('\0')) continue
+  try { text = readFileSync(file, 'utf8') } catch { skipped.push(file); continue }
+  if (text.includes('\0')) { skipped.push(file); continue }
   for (const secret of secrets) {
     if (text.includes(secret.value)) {
       const line = text.slice(0, text.indexOf(secret.value)).split('\n').length
@@ -119,8 +130,41 @@ for (const file of files) {
   }
 }
 
+// OCR скриншотов: PNG не читаются как текст, поэтому распознаём и ищем строки.
+let ocrCount = 0
+if (WITH_OCR) {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const pngs = pngFiles
+  const tmp = mkdtempSync(join(tmpdir(), 'scan-ocr-'))
+  try {
+    for (const png of pngs) {
+      const out = join(tmp, `${ocrCount}.txt`)
+      try { execFileSync('tesseract', [png, out.replace(/\.txt$/, ''), '-l', 'rus+eng'], { stdio: 'ignore' }) } catch { continue }
+      let text = ''
+      try { text = readFileSync(`${out.replace(/\.txt$/, '')}.txt`, 'utf8') } catch { continue }
+      ocrCount++
+      for (const secret of secrets) {
+        if (text.includes(secret.value) || text.includes(secret.value.slice(0, 8))) {
+          hits.push({ file: png, line: 1, source: secret.file, kind: 'OCR' })
+        }
+      }
+      for (const pattern of PATTERNS) {
+        if ([...text.matchAll(pattern.re)].length > 0) patternHits.push({ file: png, line: 1, name: `OCR: ${pattern.name}` })
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
 console.log(`токенов в сравнении: ${secrets.length}`)
-console.log(`файлов просмотрено: ${files.length}`)
+console.log(`файлов всего: ${uniqueFiles.length}; текст: ${textFiles.length}; PNG: ${pngFiles.length}; прочее: ${skipped.length}`)
+if (skipped.length > 0) {
+  console.log(`прочее: ${skipped.map(file => relative(REPO, file)).slice(0, 6).join(', ')}${skipped.length > 6 ? ' …' : ''}`)
+}
+if (WITH_OCR) console.log(`OCR скриншотов: ${ocrCount}`)
 if (hits.length === 0) console.log('совпадений с настоящими токенами нет')
 for (const hit of hits) console.log(`УТЕЧКА ${hit.file}:${hit.line} (${hit.source}, ${hit.kind})`)
 if (patternHits.length === 0) console.log('шаблонов ключей не найдено')
