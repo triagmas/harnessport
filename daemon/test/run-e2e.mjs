@@ -1,7 +1,7 @@
-// Локальный e2e: ./run.sh без DSH_WSL_NO_OPEN → опенер открывает UI →
+// Локальный e2e: ./run.sh без HARNESSPORT_NO_OPEN → опенер открывает UI →
 // UI подключается к демону → демон к web-профилю → в списке есть сессия WSL.
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, copyFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, copyFileSync, existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -41,14 +41,14 @@ const runner = spawn(join(here, '..', '..', 'run.sh'), [], {
   detached: true,
   env: {
     ...process.env,
-    DSH_WSL_PORT: String(PORT),
-    DSH_WSL_HOME: state,
+    HARNESSPORT_PORT: String(PORT),
+    HARNESSPORT_HOME: state,
     DSH_WEB_BASE: webBase,
     DSH_WEB_TOKEN_FILE: tokenFile,
-    DSH_WSL_OPENER: join(here, 'opener.sh'),
+    HARNESSPORT_OPENER: join(here, 'opener.sh'),
     OPENED_URL_FILE: urlFile,
-    DSH_WSL_PID_FILE: join(ROOT, 'daemon.pid'),
-    DSH_WSL_OPENER_PID_FILE: join(ROOT, 'opener.pid'),
+    HARNESSPORT_PID_FILE: join(ROOT, 'daemon.pid'),
+    HARNESSPORT_OPENER_PID_FILE: join(ROOT, 'opener.pid'),
     OPENED_CDP_PORT: String(CDP_PORT),
     OPENED_PROFILE: join(ROOT, 'chrome'),
     CHROME_BIN: CHROME,
@@ -64,6 +64,13 @@ if (!existsSync(urlFile)) console.log('--- run.sh ---\n' + logStream.join('').sp
 if (existsSync(urlFile)) {
   const opened = (await import('node:fs')).readFileSync(urlFile, 'utf8').trim()
   check('URL ведёт на наш демон', opened.startsWith(`http://127.0.0.1:${PORT}/?token=`), opened.split('?')[0])
+  // Опенер получает путь к файлу, а не адрес: токена нет в argv.
+  const openerPid = readFileSync(join(ROOT, 'opener.pid'), 'utf8').trim()
+  const openerArgv = (() => {
+    try { return readFileSync(`/proc/${openerPid}/cmdline`, 'utf8').split('\0').join(' ') } catch { return '' }
+  })()
+  check('в argv опенера нет токена', openerArgv !== '' && !/token=[A-Za-z0-9]{16,}/.test(openerArgv), openerArgv.slice(0, 120))
+  check('опенер получил путь к файлу с адресом', /ui-url/.test(openerArgv), openerArgv.slice(0, 120))
 }
 
 // CDP: ждём страницу Chrome.
@@ -142,7 +149,7 @@ if (target) {
     await sleep(100)
   }
   // Убиваем всю группу по pgid из /proc: process.kill(-pid) не всегда успевает.
-  const { readdirSync, readFileSync } = await import('node:fs')
+  const { readdirSync } = await import('node:fs')
   const killGroup = () => {
     for (const pid of readdirSync('/proc')) {
       if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue

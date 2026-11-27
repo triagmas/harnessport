@@ -27,6 +27,14 @@ for (const file of ['AGENTS.md', '.credentials.yaml']) {
   if (existsSync(join(REAL_HOME, file))) symlinkSync(join(REAL_HOME, file), join(TEST_HOME, file))
 }
 
+// Путь, понятный Windows: диск /mnt/x → X:\, остальное — через \\wsl$\<дистрибутив>.
+function toWindowsPath(path) {
+  const drive = path.match(/^\/mnt\/([a-z])\//)
+  if (drive) return path.replace(/^\/mnt\/([a-z])\//, `${drive[1].toUpperCase()}:\\`).replace(/\//g, '\\')
+  const distro = process.env.WSL_DISTRO_NAME || 'wsl'
+  return `\\\\wsl$\\${distro}${path.replace(/\//g, '\\')}`
+}
+
 const { WebSocketServer } = resolveWs()
 // Активные подписки на сессию: на новый промпт отвечаем в тот же поток.
 const streams = new Map()
@@ -153,15 +161,15 @@ writeFileSync(tokenFile, 'demo', { mode: 0o600 })
 const daemon = spawn(process.execPath, [join(here, '..', 'daemon', 'src', 'server.mjs')], {
   env: {
     ...process.env,
-    DSH_WSL_PORT: String(PORT),
-    DSH_WSL_HOME: join(ROOT, 'state'),
+    HARNESSPORT_PORT: String(PORT),
+    HARNESSPORT_HOME: join(ROOT, 'state'),
     DSH_HOME: TEST_HOME,
     DSH_WEB_BASE: `http://127.0.0.1:${WEB_PORT}`,
     DSH_WEB_TOKEN_FILE: tokenFile,
-    DSH_WSL_PROVIDER: 'dsh-wsl-gw',
-    DSH_WSL_MODEL: 'dsh-wsl-test',
-    DSH_WSL_MODELS: 'dsh-wsl-test',
-    DSH_WSL_LIMITS_NOTE: 'демо: мок-профиль',
+    HARNESSPORT_PROVIDER: 'dsh-wsl-gw',
+    HARNESSPORT_MODEL: 'dsh-wsl-test',
+    HARNESSPORT_MODELS: 'dsh-wsl-test',
+    HARNESSPORT_LIMITS_NOTE: 'демо: мок-профиль',
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
@@ -182,8 +190,9 @@ daemon.stdout.on('data', chunk => {
       // Открываем ярлык: в argv уходит путь к файлу, а не адрес с токеном.
       const shortcut = join(ROOT, 'ui.url')
       writeFileSync(shortcut, `[InternetShortcut]\nURL=${url}\n`, { mode: 0o600 })
-      const winPath = shortcut.replace(/^\/mnt\/([a-z])\//, (_, drive) => `${drive.toUpperCase()}:\\`).replace(/\//g, '\\')
-      spawn('/mnt/c/Windows/explorer.exe', [winPath], { stdio: 'ignore', detached: true }).unref()
+      const winPath = toWindowsPath(shortcut)
+      const explorer = process.env.HARNESSPORT_EXPLORER ?? '/mnt/c/Windows/explorer.exe'
+      spawn(explorer, [winPath], { stdio: 'ignore', detached: true }).unref()
     }
   }
 })

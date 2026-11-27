@@ -32,8 +32,8 @@ writeFileSync(indexFile, JSON.stringify({
 
 const daemon = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
   env: {
-    ...process.env, DSH_HOME: HOME, DSH_WSL_BACKEND_INDEX: indexFile,
-    DSH_WSL_PORT: String(PORT), DSH_WSL_HOME: STATE,
+    ...process.env, DSH_HOME: HOME, HARNESSPORT_BACKEND_INDEX: indexFile,
+    HARNESSPORT_PORT: String(PORT), HARNESSPORT_HOME: STATE,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
@@ -43,7 +43,7 @@ daemon.stderr.on('data', chunk => { logs += chunk })
 
 const post = (path, body, token) => fetch(`http://127.0.0.1:${PORT}${path}`, {
   method: 'POST',
-  headers: { 'content-type': 'application/json', cookie: `dsh_wsl_token=${token}` },
+  headers: { 'content-type': 'application/json', cookie: `harnessport_token=${token}` },
   body: JSON.stringify(body),
 })
 

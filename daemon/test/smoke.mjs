@@ -126,7 +126,7 @@ mkdirSync(FAKE_BIN, { recursive: true })
 writeFileSync(join(FAKE_BIN, 'dsh'), '#!/bin/sh\necho 9.9.9\n')
 chmodSync(join(FAKE_BIN, 'dsh'), 0o755)
 const fake = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
-  env: { ...process.env, PATH: `${FAKE_BIN}:${process.env.PATH}`, DSH_WSL_PORT: String(PORT + 2) },
+  env: { ...process.env, PATH: `${FAKE_BIN}:${process.env.PATH}`, HARNESSPORT_PORT: String(PORT + 2) },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 let fakeOut = ''
@@ -151,10 +151,10 @@ await new Promise(resolve => mock.listen(MOCK_PORT, '127.0.0.1', resolve))
 
 daemon = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
   env: {
-    ...process.env, DSH_WSL_PORT: String(PORT), DSH_WSL_HOME: STATE,
-    DSH_WSL_PROVIDER: 'dsh-wsl-gw', DSH_WSL_MODEL: 'dsh-wsl-test', DSH_WSL_MODELS: 'dsh-wsl-test',
-    DSH_WSL_UPSTREAM_BASE: `http://127.0.0.1:${MOCK_PORT}/v1`,
-    DSH_WSL_UPSTREAM_KEY: 'mock-real-key',
+    ...process.env, HARNESSPORT_PORT: String(PORT), HARNESSPORT_HOME: STATE,
+    HARNESSPORT_PROVIDER: 'dsh-wsl-gw', HARNESSPORT_MODEL: 'dsh-wsl-test', HARNESSPORT_MODELS: 'dsh-wsl-test',
+    HARNESSPORT_UPSTREAM_BASE: `http://127.0.0.1:${MOCK_PORT}/v1`,
+    HARNESSPORT_UPSTREAM_KEY: 'mock-real-key',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
@@ -183,19 +183,19 @@ check('мок апстрима не тронут чужими ключами', m
 check('до auth процесса dsh нет', findDsh() === null)
 const noCookie = await ws([`Origin: ${ORIGIN}`])
 check('WS без cookie → 401', noCookie.status.includes('401'))
-const badOrigin = await ws(['Origin: http://evil.example', `Cookie: dsh_wsl_token=${token}`])
+const badOrigin = await ws(['Origin: http://evil.example', `Cookie: harnessport_token=${token}`])
 check('WS чужой Origin → 403', badOrigin.status.includes('403'))
-const crossSite = await ws([`Origin: ${ORIGIN}`, `Cookie: dsh_wsl_token=${token}`, 'Sec-Fetch-Site: cross-site'])
+const crossSite = await ws([`Origin: ${ORIGIN}`, `Cookie: harnessport_token=${token}`, 'Sec-Fetch-Site: cross-site'])
 check('WS sec-fetch-site cross-site → 403', crossSite.status.includes('403'))
 
-const good = await ws([`Origin: ${ORIGIN}`, `Cookie: dsh_wsl_token=${token}`], true)
+const good = await ws([`Origin: ${ORIGIN}`, `Cookie: harnessport_token=${token}`], true)
 check('WS верный Origin+cookie → 101', good.status.includes('101'))
 for (let i = 0; i < 200 && !good.frames.includes('"type":"ready"'); i++) await sleep(50)
 check('после auth пришёл ready', good.frames.includes('"type":"ready"'), good.frames.slice(0, 120))
 const dshPid = findDsh()
 check('после auth процесс dsh есть', dshPid !== null)
 
-const gatewayKey = dshPid ? childEnv(dshPid).DSH_WSL_GW_KEY : ''
+const gatewayKey = dshPid ? childEnv(dshPid).HARNESSPORT_GW_KEY : ''
 check('ребёнок получил per-run ключ', typeof gatewayKey === 'string' && gatewayKey.length === 64)
 const withKey = await post(`Bearer ${gatewayKey}`)
 check('верный Bearer гейтвея → 200', withKey.status === 200)
@@ -212,7 +212,7 @@ check('после SIGTERM процесс dsh снят', findDsh() === null)
 // --- явный UNKNOWN_MODEL: демон с несуществующей моделью ---
 const unknownPort = PORT + 4
 unknown = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
-  env: { ...process.env, DSH_WSL_PORT: String(unknownPort), DSH_WSL_HOME: UNKNOWN_STATE, DSH_WSL_PROVIDER: 'dsh-wsl-gw', DSH_WSL_MODEL: 'no-such-model' },
+  env: { ...process.env, HARNESSPORT_PORT: String(unknownPort), HARNESSPORT_HOME: UNKNOWN_STATE, HARNESSPORT_PROVIDER: 'dsh-wsl-gw', HARNESSPORT_MODEL: 'no-such-model' },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 let unknownLogs = ''

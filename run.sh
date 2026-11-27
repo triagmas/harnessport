@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Запуск dsh-wsl одной командой: демон + UI, подключение к WSL web-профилю.
+# Запуск HarnessPort одной командой: демон + UI, подключение к WSL web-профилю.
 # Только локально; внешние адреса не используются.
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="$(cat VERSION 2>/dev/null || echo unknown)"
 if [ "${1:-}" = "--version" ]; then
-  echo "dsh-wsl $VERSION"
+  echo "harnessport $VERSION"
   exit 0
 fi
 
-PORT="${DSH_WSL_PORT:-41800}"
-STATE="${DSH_WSL_HOME:-$HOME/.dsh/dsh-wsl}"
+# Новые имена HARNESSPORT_*, старые DSH_WSL_* принимаются как алиасы.
+alias_env() {
+  local name="$1" fallback="${2:-}"
+  local value
+  value="$(eval "printf '%s' \"\${HARNESSPORT_$name:-\${DSH_WSL_$name:-}}\"")"
+  printf '%s' "${value:-$fallback}"
+}
+PORT="$(alias_env PORT 41800)"
+STATE="$(alias_env HOME "$HOME/.dsh/harnessport")"
 TOKEN_FILE="${DSH_WEB_TOKEN_FILE:-$STATE/web-token}"
 WEB_BASE="${DSH_WEB_BASE:-http://127.0.0.1:3080}"
 
@@ -34,10 +41,10 @@ mkdir -p "$STATE"
 LOG="$STATE/daemon.log"
 : > "$LOG"
 
-DSH_WSL_PORT="$PORT" DSH_WSL_HOME="$STATE" DSH_WEB_BASE="$WEB_BASE" DSH_WEB_TOKEN_FILE="$TOKEN_FILE" \
+HARNESSPORT_PORT="$PORT" HARNESSPORT_HOME="$STATE" DSH_WEB_BASE="$WEB_BASE" DSH_WEB_TOKEN_FILE="$TOKEN_FILE" \
   node daemon/src/server.mjs >> "$LOG" 2>&1 &
 PID=$!
-[ -n "${DSH_WSL_PID_FILE:-}" ] && printf '%s' "$PID" > "$DSH_WSL_PID_FILE"
+[ -n "${HARNESSPORT_PID_FILE:-${DSH_WSL_PID_FILE:-}}" ] && printf '%s' "$PID" > "${HARNESSPORT_PID_FILE:-$DSH_WSL_PID_FILE}"
 TAIL_PID=''
 OPENED_PID=''
 cleanup() {
@@ -68,10 +75,13 @@ if ! curl -s -o /dev/null --max-time 2 "$WEB_BASE/"; then
 fi
 
 OPEN_URL="$URL&auto=1"
-# Токен не печатаем: адрес кладём в файл 0600, в консоль — только путь.
+# Токен не печатаем и не передаём в argv: адрес кладём в файл 0600,
+# опенерам отдаём путь к файлу или ярлык .url, а не сам адрес.
 URL_FILE="$STATE/ui-url"
+SHORTCUT="$STATE/ui.url"
 mkdir -p "$STATE"
 ( umask 077; printf '%s\n' "$OPEN_URL" > "$URL_FILE" )
+( umask 077; printf '[InternetShortcut]\nURL=%s\n' "$OPEN_URL" > "$SHORTCUT" )
 echo "UI: адрес с токеном в $URL_FILE (в консоль не печатается)"
 echo "Логи: $LOG"
 echo "Подключение: web-профиль $WEB_BASE"
@@ -79,15 +89,19 @@ echo "Режим: локальный, внешние адреса не испо�
 echo "Версия: $VERSION"
 
 OPENED=''
-if [ -n "${DSH_WSL_OPENER:-}" ]; then
-  "$DSH_WSL_OPENER" "$OPEN_URL" >/dev/null 2>&1 &
+if [ -n "${HARNESSPORT_OPENER:-${HARNESSPORT_OPENER:-}}" ]; then
+  OPENER="${HARNESSPORT_OPENER:-$HARNESSPORT_OPENER}"
+  # Опенер получает путь к файлу с адресом, а не адрес: токен не попадает в argv.
+  "$OPENER" "$URL_FILE" >/dev/null 2>&1 &
   OPENED_PID=$!
-  [ -n "${DSH_WSL_OPENER_PID_FILE:-}" ] && printf '%s' "$OPENED_PID" > "$DSH_WSL_OPENER_PID_FILE"
-  OPENED="$DSH_WSL_OPENER"
-elif [ "${DSH_WSL_NO_OPEN:-0}" != "1" ]; then
+  PID_FILE="${HARNESSPORT_OPENER_PID_FILE:-${HARNESSPORT_OPENER_PID_FILE:-}}"
+  [ -n "$PID_FILE" ] && printf '%s' "$OPENED_PID" > "$PID_FILE"
+  OPENED="$OPENER"
+elif [ "${HARNESSPORT_NO_OPEN:-${HARNESSPORT_NO_OPEN:-0}}" != "1" ]; then
   for opener in wslview xdg-open explorer.exe /mnt/c/Windows/explorer.exe; do
     if command -v "$opener" >/dev/null 2>&1; then
-      "$opener" "$OPEN_URL" >/dev/null 2>&1 &
+      # Ярлык .url тоже не содержит токена в argv.
+      "$opener" "$SHORTCUT" >/dev/null 2>&1 &
       OPENED_PID=$!
       OPENED="$opener"
       break

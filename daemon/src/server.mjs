@@ -1,4 +1,4 @@
-// Демон-шлюз dsh-wsl: loopback, токен 0600, cookie, точный Origin,
+// Демон-шлюз HarnessPort: loopback, токен 0600, cookie, точный Origin,
 // ленивый спавн dsh после auth, маппинг событий §6.2 и approvals.
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
@@ -11,10 +11,11 @@ import { DshProcess, assertDshVersion } from './dsh.mjs'
 import { createUpstream, loadUpstreamKey } from './upstream.mjs'
 import { loadWebToken, webLogin, openMux, webRpc } from './web.mjs'
 import { randomUUID } from 'node:crypto'
+import { env, PROFILE, stateDir } from './env.mjs'
 
-const PORT = Number(process.env.DSH_WSL_PORT ?? 41800)
+const PORT = Number(env('PORT', 41800))
 const HOST = '127.0.0.1'
-const STATE = process.env.DSH_WSL_HOME ?? join(homedir(), '.dsh', 'dsh-wsl')
+const STATE = stateDir(homedir())
 const VERSION = (() => {
   try { return readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'VERSION'), 'utf8').trim() } catch { return 'unknown' }
 })()
@@ -25,12 +26,13 @@ async function webAuth() {
   return webCookie
 }
 const FRONTEND = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'frontend')
-const ORIGINS = (process.env.DSH_WSL_ORIGINS
-  ?? `http://127.0.0.1:${PORT},http://localhost:${PORT}`)
+const ORIGINS = (env('ORIGINS', `http://127.0.0.1:${PORT},http://localhost:${PORT}`))
   .split(',').map(s => s.trim()).filter(Boolean)
-const COOKIE = 'dsh_wsl_token'
+const COOKIE = 'harnessport_token'
+// Старое имя cookie принимаем, чтобы открытые вкладки не разлогинились.
+const LEGACY_COOKIE = 'dsh_wsl_token'
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-const MODELS = (process.env.DSH_WSL_MODELS ?? 'deepseek/deepseek-v4.1-flash')
+const MODELS = env('MODELS', 'deepseek/deepseek-v4.1-flash')
   .split(',').map(value => value.trim()).filter(Boolean)
 const ASSETS = new Map([
   ['/', 'index.html'], ['/index.html', 'index.html'], ['/app.js', 'app.js'], ['/styles.css', 'styles.css'],
@@ -67,7 +69,7 @@ function frontendPlugins() {
 }
 
 function backendCatalog() {
-  const file = process.env.DSH_WSL_BACKEND_INDEX ?? join(STATE, 'backend-index.json')
+  const file = env('BACKEND_INDEX', join(STATE, 'backend-index.json'))
   if (!existsSync(file)) return { format: 1, plugins: [] }
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return { format: 1, plugins: [] } }
 }
@@ -77,8 +79,8 @@ const log = (...args) => console.log('[gw]', ...args)
 /** Установка backend-плагина в профиль демона через CLI dsh. */
 function installBackendPlugin(spec) {
   return new Promise(resolve => {
-    const child = spawn(process.env.DSH_WSL_PLUGIN_BIN ?? 'dsh', [
-      'plugin', '--profile', process.env.DSH_WSL_PROFILE ?? 'dsh-wsl', 'add', spec,
+    const child = spawn(env('PLUGIN_BIN', 'dsh'), [
+      'plugin', '--profile', PROFILE, 'add', spec,
     ], { env: process.env })
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
@@ -90,7 +92,7 @@ function installBackendPlugin(spec) {
 
 try {
   log(`[version] dsh ${assertDshVersion()} совпадает с вендоренным транспортом`)
-  log('[gw] dsh-wsl', VERSION)
+  log('[gw] harnessport', VERSION)
 } catch (error) {
   console.error(`[gw] FATAL: ${error.message}`)
   process.exit(1)
@@ -109,7 +111,7 @@ const gatewayAuth = `Bearer ${gatewayKey}`
 const same = (a, b) => typeof a === 'string' && typeof b === 'string'
   && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
-let currentModel = process.env.DSH_WSL_MODEL ?? MODELS[0]
+let currentModel = env('MODEL', MODELS[0])
 let dsh
 let starting
 const clients = new Set()
@@ -132,8 +134,9 @@ function attach(instance) {
 
 function createDsh(model) {
   return attach(new DshProcess({
+    profile: PROFILE,
     gatewayKey,
-    provider: process.env.DSH_WSL_PROVIDER,
+    provider: env('PROVIDER'),
     model,
     log: (...args) => log(...args),
   }))
@@ -182,10 +185,10 @@ try {
   process.exit(1)
 }
 const upstream = createUpstream({
-  base: process.env.DSH_WSL_UPSTREAM_BASE ?? '',
+  base: env('UPSTREAM_BASE', ''),
   apiKey: upstreamKey,
 })
-log(`[upstream] base=${process.env.DSH_WSL_UPSTREAM_BASE ?? '—'} key=${upstreamKey ? 'local' : 'нет'}`)
+log(`[upstream] base=${env('UPSTREAM_BASE', '—')} key=${upstreamKey ? 'local' : 'нет'}`)
 
 function ensureDsh() {
   starting ??= (async () => {
@@ -206,12 +209,25 @@ function reject(socket, code, text) {
   socket.destroy()
 }
 
-function cookieToken(req) {
+function cookieTokens(req) {
+  const tokens = []
   for (const part of (req.headers.cookie ?? '').split(';')) {
     const [name, ...rest] = part.trim().split('=')
-    if (name === COOKIE) return rest.join('=')
+    // Новое имя в приоритете: старое может остаться от прошлой установки.
+    if (name === COOKIE) tokens.unshift(rest.join('='))
+    else if (name === LEGACY_COOKIE) tokens.push(rest.join('='))
   }
-  return ''
+  return tokens
+}
+
+function cookieToken(req) {
+  return cookieTokens(req)[0] ?? ''
+}
+
+// Верный токен под любым из имён cookie: после переименования в браузере
+// могут лежать обе, и старая не должна перебивать новую.
+function hasValidCookie(req) {
+  return cookieTokens(req).some(value => same(value, token))
 }
 
 function send(socket, message) {
@@ -293,7 +309,7 @@ function handleNotification(method, params) {
       if (params.sessionId !== entry.sessionId) continue
       for (const message of mapped) send(entry.socket, message)
     }
-    if (mapped.length === 0 && process.env.DSH_WSL_DEBUG === '1') {
+    if (mapped.length === 0 && env('DEBUG') === '1') {
       log('[event]', params.event.type, JSON.stringify(params.event).slice(0, 400))
     }
     return
@@ -339,7 +355,7 @@ const server = createServer((req, res) => {
       }).end()
       return
     }
-    if (!same(cookieToken(req), token)) {
+    if (!hasValidCookie(req)) {
       res.writeHead(401, { 'content-type': 'text/plain' }).end('unauthorized\n')
       return
     }
@@ -617,15 +633,15 @@ server.on('upgrade', (req, socket) => {
 function sendReady(socket) {
   send(socket, { type: 'ready', pid: dsh.pid, model: currentModel, models: MODELS })
   const limits = {
-    fiveHour: process.env.DSH_WSL_LIMIT_5H ?? null,
-    week: process.env.DSH_WSL_LIMIT_WEEK ?? null,
-    month: process.env.DSH_WSL_LIMIT_MONTH ?? null,
-    account: process.env.DSH_WSL_ACCOUNT ?? null,
+    fiveHour: env('LIMIT_5H', null),
+    week: env('LIMIT_WEEK', null),
+    month: env('LIMIT_MONTH', null),
+    account: env('ACCOUNT', null),
   }
   const available = Boolean(limits.fiveHour || limits.week || limits.month)
   send(socket, {
     type: 'limits', ...limits, available,
-    note: available ? undefined : (process.env.DSH_WSL_LIMITS_NOTE ?? 'DSH не отдаёт окна лимитов; см. platform.deepseek.com/usage'),
+    note: available ? undefined : env('LIMITS_NOTE', 'DSH не отдаёт окна лимитов; см. platform.deepseek.com/usage'),
   })
 }
 

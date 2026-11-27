@@ -22,10 +22,10 @@ process.on('exit', () => {
   try { rmSync(ROOT, { recursive: true, force: true }) } catch {}
 })
 
-const envKey = process.env.DSH_WSL_UPSTREAM_KEY
-const envFile = process.env.DSH_WSL_UPSTREAM_KEY_FILE
-delete process.env.DSH_WSL_UPSTREAM_KEY
-delete process.env.DSH_WSL_UPSTREAM_KEY_FILE
+const envKey = process.env.HARNESSPORT_UPSTREAM_KEY
+const envFile = process.env.HARNESSPORT_UPSTREAM_KEY_FILE
+delete process.env.HARNESSPORT_UPSTREAM_KEY
+delete process.env.HARNESSPORT_UPSTREAM_KEY_FILE
 
 const keyFile = join(STATE, 'upstream.key')
 check('пусто без env и файла', loadUpstreamKey(STATE) === '')
@@ -38,15 +38,15 @@ let refused = false
 try { loadUpstreamKey(STATE) } catch (error) { refused = /0600/.test(error.message) }
 check('права 0644 → отказ', refused)
 
-process.env.DSH_WSL_UPSTREAM_KEY = 'env-secret'
+process.env.HARNESSPORT_UPSTREAM_KEY = 'env-secret'
 check('env важнее файла', loadUpstreamKey(STATE) === 'env-secret')
-delete process.env.DSH_WSL_UPSTREAM_KEY
+delete process.env.HARNESSPORT_UPSTREAM_KEY
 
 function spawnServer(port, home, keyPath) {
   const child = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
     env: {
-      ...process.env, DSH_WSL_PORT: String(port), DSH_WSL_HOME: home,
-      DSH_WSL_UPSTREAM_KEY_FILE: keyPath,
+      ...process.env, HARNESSPORT_PORT: String(port), HARNESSPORT_HOME: home,
+      HARNESSPORT_UPSTREAM_KEY_FILE: keyPath,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -75,8 +75,8 @@ check('ключ не логируется', !good.logs.includes('good-secret'))
 good.child.kill('SIGTERM')
 await sleep(300)
 
-if (envKey !== undefined) process.env.DSH_WSL_UPSTREAM_KEY = envKey
-if (envFile !== undefined) process.env.DSH_WSL_UPSTREAM_KEY_FILE = envFile
+if (envKey !== undefined) process.env.HARNESSPORT_UPSTREAM_KEY = envKey
+if (envFile !== undefined) process.env.HARNESSPORT_UPSTREAM_KEY_FILE = envFile
 
 const passed = results.every(Boolean)
 console.log(`\n${passed ? 'UPSTREAM-KEY OK' : 'UPSTREAM-KEY FAILED'} (${results.filter(Boolean).length}/${results.length})`)

@@ -2,6 +2,7 @@
 // SSE пробросом, тело не переписывается.
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { env } from './env.mjs'
 
 /**
  * Ключ апстрима берётся только локально: env или файл 0600.
@@ -10,9 +11,9 @@ import { join } from 'node:path'
  * @returns ключ или '' если не настроен.
  */
 export function loadUpstreamKey(stateDir) {
-  const fromEnv = process.env.DSH_WSL_UPSTREAM_KEY
+  const fromEnv = env('UPSTREAM_KEY')
   if (fromEnv) return fromEnv
-  const file = process.env.DSH_WSL_UPSTREAM_KEY_FILE ?? join(stateDir, 'upstream.key')
+  const file = env('UPSTREAM_KEY_FILE', join(stateDir, 'upstream.key'))
   if (!existsSync(file)) return ''
   const mode = statSync(file).mode & 0o777
   if ((mode & 0o077) !== 0) {

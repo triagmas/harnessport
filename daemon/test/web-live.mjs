@@ -67,7 +67,7 @@ const tokenFile = join(ROOT, 'web-token')
 writeFileSync(tokenFile, loadWebToken(), { mode: 0o600 })
 const daemon = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
   env: {
-    ...process.env, DSH_WSL_PORT: String(PORT), DSH_WSL_HOME: STATE,
+    ...process.env, HARNESSPORT_PORT: String(PORT), HARNESSPORT_HOME: STATE,
     DSH_WEB_BASE: WEB_BASE, DSH_WEB_TOKEN_FILE: tokenFile,
   },
   stdio: ['ignore', 'pipe', 'pipe'],

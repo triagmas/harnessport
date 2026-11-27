@@ -5,6 +5,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
+import { stateDir } from './env.mjs'
 import { join } from 'node:path'
 import { request as httpRequest } from 'node:http'
 import { randomUUID } from 'node:crypto'
@@ -12,12 +13,12 @@ import { randomUUID } from 'node:crypto'
 export const MUX_PATH = '/api/remote.mux'
 
 export function defaultStateDir() {
-  return process.env.DSH_WSL_HOME ?? join(homedir(), '.dsh', 'dsh-wsl')
+  return stateDir(homedir())
 }
 
 /**
  * Прочитать токен web-профиля: env DSH_WEB_TOKEN или файл 0600.
- * @param stateDir - каталог состояния (по умолчанию ~/.dsh/dsh-wsl).
+ * @param stateDir - каталог состояния (по умолчанию ~/.dsh/harnessport).
  * @returns токен.
  */
 export function loadWebToken(stateDir = defaultStateDir()) {

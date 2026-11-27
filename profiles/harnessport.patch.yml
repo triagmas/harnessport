@@ -1,0 +1,22 @@
+# Эталон конфига профиля harnessport.
+# Прежнее имя dsh-wsl поддерживается демоном как алиас.
+# Реальный провайдер — тот же CLIProxy, что в профиле web: ключ берётся из
+# окружения (CLIPROXY_API_KEY), в чат и репозиторий не попадает.
+# dsh-wsl-gw — тестовый маршрут на демон (мок апстрима в тестах).
+- id: llm-pi-ai
+  config:
+    providers:
+      cliproxy:
+        displayName: CLIProxy
+        api: openai-completions
+        baseURL: https://proxy.zdeo.ru/v1
+        apiKeyEnv: CLIPROXY_API_KEY
+        models:
+          - id: gpt-6.2-sol
+      dsh-wsl-gw:
+        displayName: DSH WSL Gateway (test)
+        api: openai-completions
+        baseURL: http://127.0.0.1:41800/v1
+        apiKeyEnv: HARNESSPORT_GW_KEY   # фиктивный: демон подставит ключ мока
+        models:
+          - id: dsh-wsl-test

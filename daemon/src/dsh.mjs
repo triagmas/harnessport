@@ -1,4 +1,4 @@
-// Жизненный цикл dsh --profile dsh-wsl: JSON-RPC поверх stdio вендоренным
+// Жизненный цикл dsh --profile harnessport: JSON-RPC поверх stdio вендоренным
 // транспортом (transport.mjs) и проверка версии установки при старте.
 import { execFileSync, spawn } from 'node:child_process'
 import { JsonRpcLineTransport, VENDORED_FROM } from './transport.mjs'
@@ -13,10 +13,10 @@ export function assertDshVersion() {
   try {
     actual = execFileSync('dsh', ['--version'], { encoding: 'utf8' }).trim()
   } catch (error) {
-    throw new Error(`dsh-wsl: не удалось прочитать версию dsh (${error.message})`)
+    throw new Error(`harnessport: не удалось прочитать версию dsh (${error.message})`)
   }
   if (actual !== VENDORED_FROM) {
-    throw new Error(`dsh-wsl: установлен dsh ${actual}, вендоренный транспорт снят с ${VENDORED_FROM};`
+    throw new Error(`harnessport: установлен dsh ${actual}, вендоренный транспорт снят с ${VENDORED_FROM};`
       + ' обновите daemon/src/transport.mjs')
   }
   return actual
@@ -28,7 +28,7 @@ export class DshProcess {
   #notificationHandler
   #requestHandler
 
-  constructor({ profile = 'dsh-wsl', provider = 'commandcode', model = 'deepseek/deepseek-v4.1-flash', cwd = process.cwd(), gatewayKey = 'daemon', log = console.log } = {}) {
+  constructor({ profile = 'harnessport', provider = 'commandcode', model = 'deepseek/deepseek-v4.1-flash', cwd = process.cwd(), gatewayKey = 'daemon', log = console.log } = {}) {
     this.profile = profile
     this.provider = provider
     this.model = model
@@ -44,7 +44,8 @@ export class DshProcess {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'inherit'],
       // Ключ генерируется демоном на запуск: ребёнок знает его, и только он.
-      env: { ...process.env, DSH_WSL_GW_KEY: this.gatewayKey },
+      // Ключ под двумя именами: старые профили ссылаются на DSH_WSL_GW_KEY.
+      env: { ...process.env, HARNESSPORT_GW_KEY: this.gatewayKey, DSH_WSL_GW_KEY: this.gatewayKey },
     })
     this.#transport = new JsonRpcLineTransport(this.#child.stdout, this.#child.stdin)
     this.#transport.onNotification((method, params) => this.#notificationHandler?.(method, params))

@@ -148,14 +148,14 @@ mock = createServer(mockUpstream)
 await new Promise(resolve => mock.listen(MOCK_PORT, '127.0.0.1', resolve))
 daemon = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
   env: {
-    ...process.env, DSH_WSL_PORT: String(PORT), DSH_WSL_HOME: STATE,
+    ...process.env, HARNESSPORT_PORT: String(PORT), HARNESSPORT_HOME: STATE,
     DSH_HOME: TEST_HOME,
-    DSH_WSL_UPSTREAM_BASE: `http://127.0.0.1:${MOCK_PORT}/v1`,
-    DSH_WSL_UPSTREAM_KEY: 'mock-real-key',
-    DSH_WSL_PROVIDER: 'dsh-wsl-gw',
-    DSH_WSL_MODEL: 'dsh-wsl-test',
-    DSH_WSL_MODELS: 'dsh-wsl-test',
-    DSH_WSL_DEBUG: '1',
+    HARNESSPORT_UPSTREAM_BASE: `http://127.0.0.1:${MOCK_PORT}/v1`,
+    HARNESSPORT_UPSTREAM_KEY: 'mock-real-key',
+    HARNESSPORT_PROVIDER: 'dsh-wsl-gw',
+    HARNESSPORT_MODEL: 'dsh-wsl-test',
+    HARNESSPORT_MODELS: 'dsh-wsl-test',
+    HARNESSPORT_DEBUG: '1',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 })

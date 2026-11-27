@@ -5,7 +5,7 @@
 Свой интерфейс над DeepSeek Harness, работающим в WSL. Три независимых слоя,
 каждый обновляется отдельно:
 
-    фронтенд  ──WS──▶  демон-шлюз  ──stdio JSON-RPC──▶  DSH в профиле dsh-wsl
+    фронтенд  ──WS──▶  демон-шлюз  ──stdio JSON-RPC──▶  DSH в профиле harnessport
 
 DSH не патчится. Фронтенд не знает про DSH. Демон — единственный, кто знает оба.
 
@@ -29,7 +29,7 @@ DSH не патчится. Фронтенд не знает про DSH. Демо
 
 Установка: ~/.local/lib/node_modules/@deepseek-ai/dsh, версия 0.2.2-rc.3
 Node: v22.23.5, pnpm 10.34.9
-Профили: ~/.dsh/profiles/<имя>  (есть web, headless, dsh-wsl)
+Профили: ~/.dsh/profiles/<имя>  (есть web, headless, harnessport; прежнее имя dsh-wsl работает как алиас)
 
 Шаблоны профилей (из dsh-official-bundles, PROFILE_TEMPLATES):
   acp          = [dsh-base, dsh-acp-app]
@@ -39,7 +39,7 @@ Node: v22.23.5, pnpm 10.34.9
   sdk-minimal  = [dsh-sdk-minimal]
 
 Создание своего профиля из шаблона (не штатного имени):
-  dsh --profile dsh-wsl --from-default-profile sdk
+  dsh --profile harnessport --from-default-profile sdk
 Установка в имя штатного профиля с --from-default-profile отклоняется.
 
 SDK wire protocol (dsh-sdk-protocol, newline-delimited JSON-RPC 2.0 по stdio):
@@ -72,7 +72,7 @@ UNKNOWN_MODEL на resolveCallConfig; демон показывает это я�
   без каталожного совпадения и без reasoningEfforts — false.
   Наблюдённая роль в перехваченном теле — system.
 
-Гейтвей: на запуск генерируется секрет, ребёнку уходит через DSH_WSL_GW_KEY;
+Гейтвей: на запуск генерируется секрет, ребёнку уходит через HARNESSPORT_GW_KEY (и старое DSH_WSL_GW_KEY);
 POST /v1/chat/completions принимает только точный `Bearer <секрет>`, иначе 401
 и апстрим не вызывается. Клиентский Authorization не пробрасывается.
 
@@ -102,7 +102,7 @@ headless --json (для справки, не используем как осн�
 
 | Гипотеза | Результат | Доказательство |
 |---|---|---|
-| профиль dsh-wsl поднимается и отвечает на initialize | да | docs/verified.md, этап 0 |
+| профиль harnessport поднимается и отвечает на initialize | да | docs/verified.md, этап 0 |
 | handshake с фиктивным apiKeyEnv проходит | да | этап 0, initialize + prompt |
 | models: [{id}] принимается без name/contextWindow | да | этап 1, dump-config |
 | реальное тело совпадает со статическим разбором | да | перехват 52 305 байт |
@@ -121,7 +121,7 @@ headless --json (для справки, не используем как осн�
 4. GET / с верным токеном → HttpOnly SameSite=Strict cookie → 302 на чистый URL
 5. WebSocket аутентифицируется cookie; Origin сверяется целиком, не по префиксу;
    sec-fetch-site: cross-site отклоняется
-6. только после успешной аутентификации демон спавнит dsh --profile dsh-wsl
+6. только после успешной аутентификации демон спавнит dsh --profile harnessport
 
 Почему cookie, а не заголовок: браузерный WebSocket API не позволяет задать
 произвольный заголовок при рукопожатии.
@@ -135,7 +135,7 @@ approval/request, который пользователь видит в инте
 
 ### 6.1 демон ↔ DSH
 stdio, newline-delimited JSON-RPC 2.0. Демон — клиент, DSH — сервер.
-Спавн: dsh --profile dsh-wsl
+Спавн: dsh --profile harnessport
 Потоки: child.stdin ← запросы, child.stdout → ответы и уведомления.
 stdout DSH принадлежит только JSON-RPC (sdk-app это гарантирует).
 
@@ -158,7 +158,7 @@ WebSocket, свой формат. Реализовано:
   POST /v1/chat/completions — принять, подставить ключ, пробросить SSE.
   Путь /v1 у апстрима уже есть, поэтому у входящего он срезается.
 GET /v1/models НЕ реализуем: список моделей остаётся во фронтенде.
-Ключ апстрима задаётся только локально: DSH_WSL_UPSTREAM_KEY или файл
+Ключ апстрима задаётся только локально: HARNESSPORT_UPSTREAM_KEY или файл
 STATE/upstream.key с правами 0600 (иначе FATAL и exit 1). В чат, argv и
 репозиторий ключ не попадает.
 Проверено на моке; реальный вызов CLIProxy не проверен (ключа нет в окружении
@@ -166,7 +166,7 @@ STATE/upstream.key с правами 0600 (иначе FATAL и exit 1). В ча�
 
 ## 7. Конфиг DSH
 
-В ~/.dsh/profiles/dsh-wsl/cordis.patch.yml (копия profiles/dsh-wsl.patch.yml):
+В ~/.dsh/profiles/harnessport/cordis.patch.yml (копия profiles/harnessport.patch.yml):
 
 - id: llm-pi-ai
   config:
@@ -179,11 +179,11 @@ STATE/upstream.key с правами 0600 (иначе FATAL и exit 1). В ча�
       dsh-wsl-gw:                      # только тесты: мок апстрима на демоне
         api: openai-completions
         baseURL: http://127.0.0.1:41800/v1
-        apiKeyEnv: DSH_WSL_GW_KEY
+        apiKeyEnv: HARNESSPORT_GW_KEY
         models: [dsh-wsl-test]
 
 По умолчанию демон поднимает provider cliproxy, model gpt-6.2-sol; тесты
-переопределяют DSH_WSL_PROVIDER=dsh-wsl-gw и DSH_WSL_MODEL=dsh-wsl-test.
+переопределяют HARNESSPORT_PROVIDER=dsh-wsl-gw и HARNESSPORT_MODEL=dsh-wsl-test.
 
 Аккаунт DeepSeek (provider deepseek-account) проверен отдельным прогоном:
 initialize и listing моделей проходят, но запрос получает
@@ -197,7 +197,7 @@ compat.supportsDeveloperRole: false, а не отказываться от reaso
 
 Решение (2026-11-23): статический список моделей в cordis.patch.yml.
 Демон не пишет в профиль DSH. Список для UI приходит из демона
-(DSH_WSL_MODELS, по умолчанию gpt-6.2-sol) и обязан совпадать с профилем;
+(HARNESSPORT_MODELS, по умолчанию gpt-6.2-sol) и обязан совпадать с профилем;
 дублирование осознанное. Смена модели перезапускает dsh (initialize привязан
 к модели на процесс), история при этом не переносится.
 

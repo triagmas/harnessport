@@ -9,7 +9,7 @@ VERSION="$(cat "$ROOT/VERSION")"
 DIST="$ROOT/dist"
 NAME="dsh-wsl-$VERSION"
 SHOT_ALLOWLIST=(docs/stage4-ui.png docs/stage5-store.png docs/ui-polish.png)
-ITEMS=(VERSION run.sh daemon frontend docs packaging tools SPEC.md ROADMAP.md)
+ITEMS=(VERSION run.sh daemon frontend docs packaging profiles tools SPEC.md ROADMAP.md)
 
 mkdir -p "$DIST"
 STAGE="$(mktemp -d)"

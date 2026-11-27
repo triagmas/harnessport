@@ -89,8 +89,8 @@ function sendFrame(socket, text) {
 }
 
 // Боевые значения по умолчанию: provider cliproxy, model gpt-6.2-sol.
-const PROVIDER = process.env.DSH_WSL_PROVIDER ?? 'commandcode'
-const MODEL = process.env.DSH_WSL_MODEL ?? 'deepseek/deepseek-v4.1-flash'
+const PROVIDER = process.env.HARNESSPORT_PROVIDER ?? 'commandcode'
+const MODEL = process.env.HARNESSPORT_MODEL ?? 'deepseek/deepseek-v4.1-flash'
 if (PROVIDER === 'commandcode' && !process.env.COMMANDCODE_API_KEY) {
   console.log('REAL SKIP: COMMANDCODE_API_KEY не задан в окружении — реальный вызов невозможен.')
   console.log('Запусти там, где ключ экспортирован (в чат ключ не передавай).')
@@ -99,8 +99,8 @@ if (PROVIDER === 'commandcode' && !process.env.COMMANDCODE_API_KEY) {
 
 const daemon = spawn(process.execPath, [join(here, '..', 'src', 'server.mjs')], {
   env: {
-    ...process.env, DSH_WSL_PORT: String(PORT), DSH_WSL_HOME: STATE,
-    DSH_WSL_PROVIDER: PROVIDER, DSH_WSL_MODEL: MODEL, DSH_WSL_MODELS: MODEL,
+    ...process.env, HARNESSPORT_PORT: String(PORT), HARNESSPORT_HOME: STATE,
+    HARNESSPORT_PROVIDER: PROVIDER, HARNESSPORT_MODEL: MODEL, HARNESSPORT_MODELS: MODEL,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
