@@ -150,24 +150,76 @@ try {
   check('хеш напечатан, код 1: суммы нет', !lieEntries.some(name => name.endsWith('.sha256')), lieEntries.join(', '))
   check('хеш напечатан, код 1: назван код sha256sum', `${lying.stdout}${lying.stderr}`.includes('sha256sum код 1'))
 
-  // 7. Сбой второго mv: архив уже переехал, сумма — нет; откат убирает оба.
+  // Подготовка к двум тестам на mv: в dist заранее лежат файлы текущей версии
+  // (архив и сумма) и файлы другой версии — их откат трогать не должен.
+  function prepareDist(root) {
+    const version = readFileSync(join(root, 'VERSION'), 'utf8').trim()
+    const dist = join(root, 'dist')
+    mkdirSync(dist, { recursive: true })
+    const current = [`dsh-wsl-${version}.tar.gz`, `dsh-wsl-${version}.sha256`]
+    const other = ['dsh-wsl-9.9.9.tar.gz', 'dsh-wsl-9.9.9.sha256']
+    for (const name of [...current, ...other]) writeFileSync(join(dist, name), 'stale\n')
+    return { dist, current, other }
+  }
+
+  // Заглушка mv: пишет, что пытались переместить, и падает на заданном шаблоне.
+  function makeMvStub(root, failPattern) {
+    const bin = join(root, 'mvbin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'mv'), `#!/bin/sh
+printf '%s\\n' "$2" >> "$MV_LOG"
+case "$2" in
+  ${failPattern}) exit 1 ;;
+esac
+exec /bin/mv "$@"
+`)
+    chmodSync(join(bin, 'mv'), 0o755)
+    return bin
+  }
+
+  // 7. Сбой второго mv: архив уже переехал, сумма — нет.
+  // В dist заранее лежат оба файла текущей версии, поэтому откат обязан
+  // убрать и старую сумму: иначе проверка прошла бы и без этой строки.
   const mvRoot = makeRepo(0)
   roots.push(mvRoot)
-  const mvBin = join(mvRoot, 'mvbin')
-  mkdirSync(mvBin)
-  writeFileSync(join(mvBin, 'mv'), '#!/bin/sh\ncase "$2" in *.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n')
-  chmodSync(join(mvBin, 'mv'), 0o755)
+  const prepared = prepareDist(mvRoot)
+  const mvBin = makeMvStub(mvRoot, '*.sha256')
+  const mvLog = join(mvRoot, 'mv.log')
   const mvFail = spawnSync('bash', [join(mvRoot, 'tools', 'build-artifact.sh')], {
-    env: { ...process.env, STUB_CODE: '0', PATH: `${mvBin}:${process.env.PATH}` },
+    env: { ...process.env, STUB_CODE: '0', PATH: `${mvBin}:${process.env.PATH}`, MV_LOG: mvLog },
     encoding: 'utf8',
   })
-  const mvEntries = existsSync(join(mvRoot, 'dist')) ? readdirSync(join(mvRoot, 'dist')) : []
+  const mvAttempts = existsSync(mvLog) ? readFileSync(mvLog, 'utf8').trim().split('\n') : []
   const mvOut = `${mvFail.stdout}${mvFail.stderr}`
+  check('сбой mv суммы: первый mv архива был', mvAttempts.some(line => line.endsWith('.tar.gz')), mvAttempts.join(' | '))
+  check('сбой mv суммы: второй mv суммы был', mvAttempts.some(line => line.endsWith('.sha256')), mvAttempts.join(' | '))
   check('сбой mv суммы: сборка провалена', mvFail.status !== 0, `код ${mvFail.status}`)
-  check('сбой mv суммы: архив тоже убран', !mvEntries.some(name => name.endsWith('.tar.gz')), mvEntries.join(', '))
-  check('сбой mv суммы: суммы нет', !mvEntries.some(name => name.endsWith('.sha256')), mvEntries.join(', '))
-  check('сбой mv суммы: нет временных каталогов', !mvEntries.some(name => name.startsWith('.build-')), mvEntries.join(', '))
+  check('сбой mv суммы: архива текущей версии нет', !existsSync(join(prepared.dist, prepared.current[0])), prepared.current[0])
+  check('сбой mv суммы: суммы текущей версии нет', !existsSync(join(prepared.dist, prepared.current[1])), prepared.current[1])
+  check('сбой mv суммы: другая версия цела', prepared.other.every(name => existsSync(join(prepared.dist, name))), prepared.other.join(', '))
+  check('сбой mv суммы: нет временных каталогов', !readdirSync(prepared.dist).some(name => name.startsWith('.build-')), readdirSync(prepared.dist).join(', '))
   check('сбой mv суммы: причина названа', mvOut.includes('mv контрольной суммы'), mvOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
+
+  // 8. Сбой первого mv: архив ещё не переехал, но старые файлы текущей версии
+  // уже в dist — откат убирает оба, другую версию не трогает.
+  const firstRoot = makeRepo(0)
+  roots.push(firstRoot)
+  const preparedFirst = prepareDist(firstRoot)
+  const firstBin = makeMvStub(firstRoot, '*.tar.gz')
+  const firstLog = join(firstRoot, 'mv.log')
+  const firstFail = spawnSync('bash', [join(firstRoot, 'tools', 'build-artifact.sh')], {
+    env: { ...process.env, STUB_CODE: '0', PATH: `${firstBin}:${process.env.PATH}`, MV_LOG: firstLog },
+    encoding: 'utf8',
+  })
+  const firstAttempts = existsSync(firstLog) ? readFileSync(firstLog, 'utf8').trim().split('\n') : []
+  const firstOut = `${firstFail.stdout}${firstFail.stderr}`
+  check('сбой mv архива: попытка была одна — на архив', firstAttempts.length === 1 && firstAttempts[0].endsWith('.tar.gz'), firstAttempts.join(' | '))
+  check('сбой mv архива: сборка провалена', firstFail.status !== 0, `код ${firstFail.status}`)
+  check('сбой mv архива: архива текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[0])), preparedFirst.current[0])
+  check('сбой mv архива: суммы текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[1])), preparedFirst.current[1])
+  check('сбой mv архива: другая версия цела', preparedFirst.other.every(name => existsSync(join(preparedFirst.dist, name))), preparedFirst.other.join(', '))
+  check('сбой mv архива: нет временных каталогов', !readdirSync(preparedFirst.dist).some(name => name.startsWith('.build-')), readdirSync(preparedFirst.dist).join(', '))
+  check('сбой mv архива: причина названа', firstOut.includes('mv архива'), firstOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 }
