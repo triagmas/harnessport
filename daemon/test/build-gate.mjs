@@ -97,16 +97,19 @@ try {
   check('код 2: временного каталога не осталось', partial.leftovers.length === 0, partial.leftovers.join(', '))
   check('код 2: причина названа', partial.out.includes('скан секретов вернул 2'), partial.out.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 100))
 
-  // 4. Ранее опубликованный архив не должен пережить проваленную сборку.
-  const staleRoot = makeRepo(0)
-  roots.push(staleRoot)
-  const first = build(staleRoot, 0)
-  check('повтор: первый архив собран', first.status === 0 && first.archive.length === 1)
-  const staleSum = join(staleRoot, 'dist', first.sums[0] ?? 'none')
-  const staleMtime = existsSync(staleSum) ? readFileSync(staleSum, 'utf8') : ''
-  const failed = build(staleRoot, 1)
-  check('повтор: провал не трогает прошлый архив', failed.status !== 0)
-  check('повтор: прошлая сумма не изменилась', existsSync(staleSum) && readFileSync(staleSum, 'utf8') === staleMtime)
+  // 4. Отказ при уже опубликованных файлах: в dist не остаётся ни архива,
+  // ни суммы — иначе рядом с провалом лежит непроверенная поставка.
+  for (const code of [1, 2]) {
+    const staleRoot = makeRepo(0)
+    roots.push(staleRoot)
+    const first = build(staleRoot, 0)
+    check(`код ${code}: перед отказом архив опубликован`, first.status === 0 && first.archive.length === 1 && first.sums.length === 1)
+    const after = build(staleRoot, code)
+    check(`код ${code} в заполненном dist: сборка провалена`, after.status !== 0, `код ${after.status}`)
+    check(`код ${code} в заполненном dist: архива не осталось`, after.archive.length === 0, after.entries.join(', '))
+    check(`код ${code} в заполненном dist: суммы не осталось`, after.sums.length === 0, after.entries.join(', '))
+    check(`код ${code} в заполненном dist: нет временных каталогов`, after.leftovers.length === 0, after.leftovers.join(', '))
+  }
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 }

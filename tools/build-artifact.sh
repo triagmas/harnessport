@@ -7,7 +7,9 @@
 # Архив собирается и проверяется во временном каталоге внутри dist и только
 # после успешной проверки (allowlist + скан секретов с OCR) публикуется под
 # релизным именем. Так релизного файла не существует, пока он не проверен,
-# и параллельный процесс не заберёт недоделанный архив.
+# и параллельный процесс не заберёт недоделанный архив. Любой отказ проверки
+# (коды 1 и 2, сбой распаковки) убирает и прошлые опубликованные файлы:
+# в dist не должно остаться ни архива, ни контрольной суммы.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION")"
@@ -49,6 +51,7 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "ОШИБКА: PNG в архиве не совпадают с allowlist" >&2
   diff <(printf '%s\n' "$EXPECTED") <(printf '%s\n' "$ACTUAL") >&2 || true
   rm -rf "$BUILD_DIR"
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
   exit 1
 fi
 echo "PNG в архиве: $(printf '%s\n' "$ACTUAL" | grep -c .) (allowlist)"
@@ -61,6 +64,7 @@ mkdir -p "$VERIFY"
 if ! tar -xzf "$CANDIDATE" -C "$VERIFY"; then
   echo "ОШИБКА: не удалось распаковать кандидата для проверки" >&2
   rm -rf "$BUILD_DIR"
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
   exit 1
 fi
 set +e
@@ -72,6 +76,9 @@ rm -rf "$VERIFY"
 if [ "$SCAN_CODE" -ne 0 ]; then
   echo "ОШИБКА: скан секретов вернул $SCAN_CODE (0 — чисто, 1 — утечка, 2 — проверено не всё)" >&2
   rm -rf "$BUILD_DIR"
+  # Отказ означает, что в dist не должно остаться ни архива, ни суммы —
+  # в том числе от прошлой удачной сборки, иначе рядом лежит непроверенное.
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
   exit 1
 fi
 echo "скан секретов: код 0 (текст + OCR)"
