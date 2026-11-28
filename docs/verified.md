@@ -725,3 +725,25 @@ conv=notrunc`) тоже валит обе проверки — `BUILD-GATE FAILE
 Локальный эквивалент — `bash tools/ci.sh` (тот же набор, те же коды).
 Проверено: обычный прогон — `ci_exit=0`; заглушка, печатающая `BUILD-GATE
 OK (56/56)` и завершающаяся с кодом 1, даёт `ci_exit_on_fail=1`.
+
+
+## Статус CI: workflow есть, Actions не запускаются (2026-11-28)
+
+`.github/workflows/ci.yml` добавлен и валиден (YAML разбирается, задания
+`build-gate` и `ocr-scan`, триггеры `push`/`pull_request`). Но первый же
+запуск (`46112306917`) не дошёл до кода: GitHub сообщил «The job was not
+started because recent account payments have failed or your spending limit
+needs to be increased». То есть **CI в GitHub пока не подтверждён** — ни один
+шаг не выполнялся, падение не связано с тестами.
+
+Пока Actions заблокированы, обязательность держится на локальном контуре:
+
+- `bash tools/ci.sh` — тот же набор (синтаксис + `build-gate` + `ocr-scan`),
+  без пайпов, с `set -euo pipefail`; проверено: успешный прогон `ci_exit=0`,
+  заглушка с `exit 1` даёт `ci_exit_on_fail=1`;
+- `bash tools/install-hooks.sh` ставит `pre-push`, который прогоняет
+  `tools/ci.sh`; проверено на `git push --dry-run`: вывод `CI-LOCAL OK`,
+  `push_exit=0`.
+
+Гейт проверяет только код выхода, счётчик `56/56` не используется: тест может
+напечатать «OK» и упасть — прогон всё равно остановится.
