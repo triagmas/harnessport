@@ -727,23 +727,26 @@ conv=notrunc`) тоже валит обе проверки — `BUILD-GATE FAILE
 OK (56/56)` и завершающаяся с кодом 1, даёт `ci_exit_on_fail=1`.
 
 
-## Статус CI: workflow есть, Actions не запускаются (2026-11-28)
+## CI: workflow убран, статус (2026-11-28)
 
-`.github/workflows/ci.yml` добавлен и валиден (YAML разбирается, задания
-`build-gate` и `ocr-scan`, триггеры `push`/`pull_request`). Но первый же
-запуск (`46112306917`) не дошёл до кода: GitHub сообщил «The job was not
-started because recent account payments have failed or your spending limit
-needs to be increased». То есть **CI в GitHub пока не подтверждён** — ни один
-шаг не выполнялся, падение не связано с тестами.
+`.github/workflows/ci.yml` я добавил без запроса владельца и удалил
+(коммит `82de2b5`). Первый запуск (`46112306917`) не дошёл до кода: GitHub
+ответил, что задание не запущено из-за состояния оплаты/лимита аккаунта.
+Это ответ на запрос **hosted**-раннера `ubuntu-latest`; для публичных
+репозиториев такие раннеры бесплатны, у `harnessport` репозиторий приватный,
+поэтому расход идёт по квоте минут. Считать это доказательством, что нужна
+оплата, нельзя — квота и лимит трат не проверялись.
 
-Пока Actions заблокированы, обязательность держится на локальном контуре:
+Как CI устроен в соседнем проекте (`harness2-superagent-lab`, тот же владелец):
+`.github/workflows/checks.yml` запускает `runs-on: [self-hosted, linux, harness2]`
+только на push в `main` и `workflow_dispatch`, плюс отдельное задание
+`windows-latest`; `pull_request` намеренно не подключён — раннер исполняет код
+репозитория от имени владельца. Локальный раннер `harness2-wsl`
+(systemd `gh-runner.service`) привязан к репозиторию
+`triagmas/harness2-superagent-lab`, поэтому для `harnessport` он не подходит
+без отдельной регистрации.
 
-- `bash tools/ci.sh` — тот же набор (синтаксис + `build-gate` + `ocr-scan`),
-  без пайпов, с `set -euo pipefail`; проверено: успешный прогон `ci_exit=0`,
-  заглушка с `exit 1` даёт `ci_exit_on_fail=1`;
-- `bash tools/install-hooks.sh` ставит `pre-push`, который прогоняет
-  `tools/ci.sh`; проверено на `git push --dry-run`: вывод `CI-LOCAL OK`,
-  `push_exit=0`.
-
-Гейт проверяет только код выхода, счётчик `56/56` не используется: тест может
-напечатать «OK» и упасть — прогон всё равно остановится.
+Пока CI для `harnessport` не выбран, обязательность держится на локальном
+контуре: `bash tools/ci.sh` (синтаксис + `build-gate` + `ocr-scan`, коды не
+маскируются; прогон `ci_exit=0`) и `pre-push`, который его вызывает
+(проверено на `git push --dry-run`: `CI-LOCAL OK`).
