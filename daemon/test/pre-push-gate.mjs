@@ -48,7 +48,7 @@ img.save(path)
 }
 
 // Готовит репозиторий с инструментами и хуком, возвращает корень и remote.
-function makeRepo(name) {
+function makeRepo(name, objectFormat = 'sha1') {
   const root = join(ROOT, name)
   const remote = join(ROOT, `${name}.git`)
   mkdirSync(join(root, 'tools'), { recursive: true })
@@ -56,10 +56,10 @@ function makeRepo(name) {
     copyFileSync(join(REPO, 'tools', file), join(root, 'tools', file))
   }
   const git = args => run('git', args, root)
-  git(['init', '-q', '-b', 'main'])
+  git(['init', '-q', '-b', 'main', ...(objectFormat === 'sha256' ? ['--object-format=sha256'] : [])])
   git(['config', 'user.email', 'test@example.invalid'])
   git(['config', 'user.name', 'pre-push test'])
-  run('git', ['init', '-q', '--bare', remote], ROOT)
+  run('git', ['init', '-q', '--bare', remote, ...(objectFormat === 'sha256' ? ['--object-format=sha256'] : [])], ROOT)
   git(['remote', 'add', 'origin', remote])
   writeFileSync(join(root, 'README.md'), '# test\n')
   git(['add', 'README.md'])
@@ -120,7 +120,46 @@ try {
     check('detached: новая ветка на remote не создана', remoteBranch.code !== 0)
   }
 
-  // 3. Чистый репозиторий: пуш проходит, хук не мешает.
+  // 3. Репозиторий с форматом объектов sha256: OID длиннее 40 символов,
+  // нулевой маркер удаления тоже. Хук обязан понять формат и не потерять OID.
+  const sha256Repo = makeRepo('sha256repo', 'sha256')
+  const sha256Support = sha256Repo.git(['rev-parse', '--show-object-format']).out.trim() === 'sha256'
+  check('sha256: репозиторий создан с нужным форматом', sha256Support,
+    sha256Repo.git(['rev-parse', '--show-object-format']).out.trim() || 'не поддерживается')
+  if (sha256Support) {
+    const sha256Leak = join(sha256Repo.root, 'sha256.png')
+    const drawnSha = drawImage(sha256Leak)
+    check('sha256: картинка с токеном создана', drawnSha)
+    if (drawnSha) {
+      sha256Repo.git(['add', 'sha256.png'])
+      sha256Repo.git(['commit', '-q', '-m', 'картинка в sha256-репозитории'])
+      const shaLeakSha = sha256Repo.git(['rev-parse', 'HEAD']).out.trim()
+      check('sha256: OID длиной 64', /^[0-9a-f]{64}$/.test(shaLeakSha), `${shaLeakSha.length} символов`)
+      sha256Repo.git(['reset', '-q', '--hard', 'HEAD~1'])
+      sha256Repo.git(['checkout', '-q', '--detach', shaLeakSha])
+      rmSync(sha256Leak, { force: true })
+      const shaPush = sha256Repo.git(['push', 'origin', 'HEAD:refs/heads/sha-branch'])
+      check('sha256: пуш с утечкой заблокирован', shaPush.code !== 0, `код ${shaPush.code}`)
+      check('sha256: OID из stdin дошёл до скана',
+        shaPush.out.includes('явных OID: 1') && /УТЕЧКА .*sha256\.png — OCR/.test(shaPush.out),
+        shaPush.out.split('\n').filter(line => line.includes('явных OID') || line.includes('УТЕЧКА')).join(' | ').slice(0, 120))
+      const shaRemote = run('git', ['rev-parse', '--verify', 'refs/heads/sha-branch'], sha256Repo.remote)
+      check('sha256: ветка на remote не создана', shaRemote.code !== 0)
+    }
+  }
+
+  // 4. Неожиданный ввод в stdin: хук обязан упасть, а не пропустить коммит.
+  const weird = makeRepo('weird')
+  const weirdRun = spawnSync('bash', [join(weird.root, '.git', 'hooks', 'pre-push')], {
+    cwd: weird.root,
+    input: 'refs/heads/main not-an-oid refs/heads/main ' + '0'.repeat(40) + '\n',
+    encoding: 'utf8',
+    env: { ...process.env, SCAN_SECRET_FILES: secretFile },
+  })
+  check('неожиданный OID: хук падает', weirdRun.status !== 0, `код ${weirdRun.status}`)
+  check('неожиданный OID: причина названа', (weirdRun.stderr ?? '').includes('неожиданный OID'), (weirdRun.stderr ?? '').trim().slice(0, 90))
+
+  // 5. Чистый репозиторий: пуш проходит, хук не мешает.
   const clean = makeRepo('clean')
   writeFileSync(join(clean.root, 'notes.md'), 'обычный текст\n')
   clean.git(['add', 'notes.md'])
@@ -129,7 +168,7 @@ try {
   check('чистый пуш проходит', cleanPush.code === 0, `код ${cleanPush.code}`)
   check('хук напечатал итог', cleanPush.out.includes('pre-push: утечек нет'))
 
-  // 4. Неполная проверка (нет tesseract) обязана блокировать пуш: код 2.
+  // 6. Неполная проверка (нет tesseract) обязана блокировать пуш: код 2.
   const broken = makeRepo('broken')
   writeFileSync(join(broken.root, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
   broken.git(['add', 'shot.png'])

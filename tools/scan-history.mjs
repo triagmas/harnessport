@@ -40,7 +40,17 @@ function git(args, maxBuffer = 64 * 1024 * 1024) {
 
 // Явные OID из аргументов: pre-push передаёт туда коммиты из своего stdin,
 // в том числе недостижимые из refs (пуш из detached HEAD в новую ветку).
-const EXPLICIT = process.argv.slice(2).filter(arg => arg !== '--ocr' && /^[0-9a-f]{7,40}$/i.test(arg))
+const objectFormat = (() => {
+  try { return git(['rev-parse', '--show-object-format']).toString().trim() } catch { return 'sha1' }
+})()
+const OID_RE = objectFormat === 'sha256' ? /^[0-9a-f]{64}$/i : /^[0-9a-f]{40}$/i
+const rawArgs = process.argv.slice(2).filter(arg => arg !== '--ocr')
+const BAD_ARGS = rawArgs.filter(arg => !OID_RE.test(arg))
+if (BAD_ARGS.length > 0) {
+  console.log(`неожиданные аргументы (формат объектов ${objectFormat}): ${BAD_ARGS.slice(0, 3).join(', ')}`)
+  process.exit(2)
+}
+const EXPLICIT = rawArgs
 
 // Все ссылки, которые реально опубликованы: ветки, теги, origin/*.
 const refs = git(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags', 'refs/remotes'])
