@@ -56,6 +56,28 @@ for (const object of objects) {
   if (!blobs.has(object.sha)) blobs.set(object.sha, object.path || '(без имени)')
 }
 
+// OCR путает похожие символы, поэтому сравниваем окно префикса с допуском
+// в одну-две замены: случайный текст таких совпадений не даёт.
+function ocrMatch(text, secret) {
+  const norm = text.replace(/\s+/g, '')
+  if (norm.includes(secret) || text.includes(secret)) return true
+  const pool = [...norm].join('')
+  for (const [length, allowed] of [[12, 1], [10, 2]]) {
+    if (secret.length < length) continue
+    for (let start = 0; start + length <= secret.length; start++) {
+      const window = secret.slice(start, start + length)
+      for (let i = 0; i + length <= pool.length; i++) {
+        let diff = 0
+        for (let j = 0; j < length && diff <= allowed; j++) {
+          if (pool[i + j] !== window[j]) diff++
+        }
+        if (diff <= allowed) return true
+      }
+    }
+  }
+  return false
+}
+
 const hits = []
 const incomplete = []
 let textCount = 0
@@ -101,9 +123,7 @@ try {
       }
       ocrCount++
       for (const secret of secrets) {
-        if (text.replace(/\s+/g, '').includes(secret.slice(0, 12))) {
-          hits.push({ sha, path, kind: 'OCR' })
-        }
+        if (ocrMatch(text, secret)) hits.push({ sha, path, kind: 'OCR' })
       }
       for (const pattern of PATTERNS) {
         if ([...text.matchAll(pattern.re)].length > 0) hits.push({ sha, path, kind: `OCR: ${pattern.name}` })

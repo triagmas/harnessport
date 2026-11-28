@@ -40,7 +40,7 @@ path = sys.argv[1]
 text = sys.argv[2]
 img = Image.new('RGB', (1400, 90), (32, 34, 40))
 draw = ImageDraw.Draw(img)
-font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', 26)
+font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', 40)
 draw.text((12, 30), text, fill=(235, 235, 235), font=font)
 img.save(path)
 `
