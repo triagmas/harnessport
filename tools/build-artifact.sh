@@ -3,6 +3,11 @@
 # В поставку идут только мок-скриншоты из allowlist: живые снимки содержат
 # реальные id сессий, пути и тексты, поэтому любые другие PNG отбрасываются,
 # а инвентарь архива сверяется с allowlist.
+#
+# Архив собирается и проверяется во временном каталоге внутри dist и только
+# после успешной проверки (allowlist + скан секретов с OCR) публикуется под
+# релизным именем. Так релизного файла не существует, пока он не проверен,
+# и параллельный процесс не заберёт недоделанный архив.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION")"
@@ -13,7 +18,10 @@ ITEMS=(VERSION run.sh daemon frontend docs packaging profiles tools SPEC.md ROAD
 
 mkdir -p "$DIST"
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+# Рабочий каталог рядом с dist: mv в пределах одной ФС — атомарная публикация.
+BUILD_DIR="$(mktemp -d "$DIST/.build-$NAME-XXXXXX")"
+cleanup() { rm -rf "$STAGE" "$BUILD_DIR"; }
+trap cleanup EXIT
 
 for item in "${ITEMS[@]}"; do
   [ -e "$ROOT/$item" ] || { echo "нет $item" >&2; exit 1; }
@@ -30,37 +38,47 @@ for shot in "${SHOT_ALLOWLIST[@]}"; do
   cp -a "$ROOT/$shot" "$STAGE/$shot"
 done
 
-tar -czf "$DIST/$NAME.tar.gz" -C "$STAGE" .
+# 1. Архив во временном каталоге, под релизным именем он ещё не существует.
+CANDIDATE="$BUILD_DIR/$NAME.tar.gz"
+tar -czf "$CANDIDATE" -C "$STAGE" .
 
-ACTUAL="$(tar -tzf "$DIST/$NAME.tar.gz" | grep -E '\.png$' | sed 's|^\./||' | sort || true)"
+# 2. Сверка allowlist по содержимому кандидата.
+ACTUAL="$(tar -tzf "$CANDIDATE" | grep -E '\.png$' | sed 's|^\./||' | sort || true)"
 EXPECTED="$(printf '%s\n' "${SHOT_ALLOWLIST[@]}" | sort)"
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "ОШИБКА: PNG в архиве не совпадают с allowlist" >&2
   diff <(printf '%s\n' "$EXPECTED") <(printf '%s\n' "$ACTUAL") >&2 || true
-  rm -f "$DIST/$NAME.tar.gz"
+  rm -rf "$BUILD_DIR"
   exit 1
 fi
 echo "PNG в архиве: $(printf '%s\n' "$ACTUAL" | grep -c .) (allowlist)"
 
-# Проверка на утечки прямо по собранному архиву: распаковываем и сканируем
-# с OCR. Код сканера не пропускаем через пайп (там был бы статус tail):
-# 0 — чисто, 1 — утечка, 2 — проверка неполная; 1 и 2 прерывают сборку.
-SCAN_LOG="$STAGE/scan.log"
-VERIFY="$(mktemp -d)"
-trap 'rm -rf "$STAGE" "$VERIFY"' EXIT
-tar -xzf "$DIST/$NAME.tar.gz" -C "$VERIFY"
+# 3. Скан секретов по распакованному кандидату. Код снимаем напрямую,
+# без пайпа: 0 — чисто, 1 — утечка, 2 — проверено не всё.
+SCAN_LOG="$BUILD_DIR/scan.log"
+VERIFY="$BUILD_DIR/unpacked"
+mkdir -p "$VERIFY"
+if ! tar -xzf "$CANDIDATE" -C "$VERIFY"; then
+  echo "ОШИБКА: не удалось распаковать кандидата для проверки" >&2
+  rm -rf "$BUILD_DIR"
+  exit 1
+fi
 set +e
 node "$ROOT/tools/scan-secrets.mjs" --ocr "$VERIFY" > "$SCAN_LOG" 2>&1
 SCAN_CODE=$?
 set -e
 cat "$SCAN_LOG"
+rm -rf "$VERIFY"
 if [ "$SCAN_CODE" -ne 0 ]; then
-  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
   echo "ОШИБКА: скан секретов вернул $SCAN_CODE (0 — чисто, 1 — утечка, 2 — проверено не всё)" >&2
+  rm -rf "$BUILD_DIR"
   exit 1
 fi
 echo "скан секретов: код 0 (текст + OCR)"
 
-sha256sum "$DIST/$NAME.tar.gz" > "$DIST/$NAME.sha256"
+# 4. Публикация: сначала архив, затем контрольная сумма, оба через mv.
+mv -f "$CANDIDATE" "$DIST/$NAME.tar.gz"
+( cd "$DIST" && sha256sum "$NAME.tar.gz" > ".$NAME.sha256.tmp" )
+mv -f "$DIST/.$NAME.sha256.tmp" "$DIST/$NAME.sha256"
 cat "$DIST/$NAME.sha256"
 echo "артефакт: $DIST/$NAME.tar.gz"

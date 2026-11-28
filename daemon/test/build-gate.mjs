@@ -1,0 +1,116 @@
+// Интеграционный тест гейта сборки: build-artifact.sh собирает архив во
+// временном каталоге и публикует его только после скана секретов с кодом 0.
+// Сканер подменяется заглушкой — настоящих токенов тест не читает и не ищет.
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const REPO = join(here, '..', '..')
+const results = []
+const check = (name, ok, extra) => {
+  results.push(Boolean(ok))
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`)
+}
+
+const ITEMS = ['VERSION', 'run.sh', 'daemon', 'frontend', 'docs', 'packaging', 'profiles', 'tools', 'SPEC.md', 'ROADMAP.md']
+
+// Копия репозитория без dist/.git/node_modules: сборка должна работать в ней.
+function makeRepo(scanCode) {
+  const root = mkdtempSync(join(tmpdir(), 'harnessport-build-'))
+  for (const item of ITEMS) {
+    if (!existsSync(join(REPO, item))) continue
+    cpSync(join(REPO, item), join(root, item), {
+      recursive: true,
+      filter: source => !source.includes('node_modules') && !source.includes('/.git'),
+    })
+  }
+  // Заглушка сканера: пишет, какие пути получила, и возвращает заданный код.
+  const stub = `import { writeFileSync } from 'node:fs'
+const target = process.argv.at(-1)
+writeFileSync(process.env.STUB_MARKER ?? '/tmp/stub-marker.txt', String(target ?? 'none'))
+const code = Number(process.env.STUB_CODE ?? '0')
+console.log('stub scanner: код ' + code)
+process.exit(code)
+`
+  writeFileSync(join(root, 'tools', 'scan-secrets.mjs'), stub)
+  return root
+}
+
+function build(root, code) {
+  const marker = join(root, 'stub-marker.txt')
+  const result = spawnSync('bash', [join(root, 'tools', 'build-artifact.sh')], {
+    env: { ...process.env, STUB_CODE: String(code), STUB_MARKER: marker },
+    encoding: 'utf8',
+  })
+  const dist = join(root, 'dist')
+  const entries = existsSync(dist) ? readdirSync(dist) : []
+  const version = readFileSync(join(root, 'VERSION'), 'utf8').trim()
+  return {
+    status: result.status,
+    out: `${result.stdout ?? ''}${result.stderr ?? ''}`,
+    entries,
+    archive: entries.filter(name => name.endsWith('.tar.gz')),
+    sums: entries.filter(name => name.endsWith('.sha256')),
+    leftovers: entries.filter(name => name.startsWith('.build-')),
+    marker: existsSync(marker) ? readFileSync(marker, 'utf8').trim() : '',
+    version,
+  }
+}
+
+const roots = []
+try {
+  // 1. Код 0: архив и .sha256 публикуются, временный каталог убран.
+  const okRoot = makeRepo(0)
+  roots.push(okRoot)
+  const ok = build(okRoot, 0)
+  check('код 0: сборка успешна', ok.status === 0, `код ${ok.status}`)
+  check('код 0: архив опубликован', ok.archive.length === 1, ok.entries.join(', '))
+  check('код 0: контрольная сумма опубликована', ok.sums.length === 1, ok.entries.join(', '))
+  check('код 0: временного каталога не осталось', ok.leftovers.length === 0, ok.leftovers.join(', '))
+  check('код 0: сканер получил распакованный архив', /unpacked$/.test(ok.marker), ok.marker)
+  check('код 0: имя архива релизное', ok.archive[0] === `dsh-wsl-${ok.version}.tar.gz`, ok.archive[0])
+  if (ok.sums.length === 1) {
+    const line = readFileSync(join(okRoot, 'dist', ok.sums[0]), 'utf8').trim()
+    check('код 0: сумма считает опубликованный архив', line.includes(`dsh-wsl-${ok.version}.tar.gz`), line.slice(0, 60))
+  }
+
+  // 2. Код 1 (утечка): ни архива, ни суммы, ни временного каталога.
+  const leakRoot = makeRepo(1)
+  roots.push(leakRoot)
+  const leak = build(leakRoot, 1)
+  check('код 1: сборка провалена', leak.status !== 0, `код ${leak.status}`)
+  check('код 1: архива нет', leak.archive.length === 0, leak.entries.join(', '))
+  check('код 1: суммы нет', leak.sums.length === 0, leak.entries.join(', '))
+  check('код 1: временного каталога не осталось', leak.leftovers.length === 0, leak.leftovers.join(', '))
+  check('код 1: причина названа', leak.out.includes('скан секретов вернул 1'), leak.out.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 100))
+
+  // 3. Код 2 (проверено не всё): то же самое.
+  const partialRoot = makeRepo(2)
+  roots.push(partialRoot)
+  const partial = build(partialRoot, 2)
+  check('код 2: сборка провалена', partial.status !== 0, `код ${partial.status}`)
+  check('код 2: архива нет', partial.archive.length === 0, partial.entries.join(', '))
+  check('код 2: суммы нет', partial.sums.length === 0, partial.entries.join(', '))
+  check('код 2: временного каталога не осталось', partial.leftovers.length === 0, partial.leftovers.join(', '))
+  check('код 2: причина названа', partial.out.includes('скан секретов вернул 2'), partial.out.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 100))
+
+  // 4. Ранее опубликованный архив не должен пережить проваленную сборку.
+  const staleRoot = makeRepo(0)
+  roots.push(staleRoot)
+  const first = build(staleRoot, 0)
+  check('повтор: первый архив собран', first.status === 0 && first.archive.length === 1)
+  const staleSum = join(staleRoot, 'dist', first.sums[0] ?? 'none')
+  const staleMtime = existsSync(staleSum) ? readFileSync(staleSum, 'utf8') : ''
+  const failed = build(staleRoot, 1)
+  check('повтор: провал не трогает прошлый архив', failed.status !== 0)
+  check('повтор: прошлая сумма не изменилась', existsSync(staleSum) && readFileSync(staleSum, 'utf8') === staleMtime)
+} finally {
+  for (const root of roots) rmSync(root, { recursive: true, force: true })
+}
+
+const passed = results.every(Boolean)
+console.log(`\n${passed ? 'BUILD-GATE OK' : 'BUILD-GATE FAILED'} (${results.filter(Boolean).length}/${results.length})`)
+process.exit(passed ? 0 : 1)
