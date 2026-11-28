@@ -75,7 +75,22 @@ try {
     check('без tesseract скан не притворяется чистым', noTesseract.code === 2, `код ${noTesseract.code}`)
     check('ошибка OCR названа', noTesseract.out.includes('tesseract не смог'))
 
-    // 4. Чистая картинка: код 0 — ложных срабатываний нет.
+    // 4. PNG больше лимита обхода — непроверенный файл, код 2, а не «чисто».
+    const bigDir = join(ROOT, 'big')
+    mkdirSync(bigDir)
+    const bigPng = join(bigDir, 'huge.png')
+    if (drawn) {
+      const { appendFileSync } = await import('node:fs')
+      const { readFileSync } = await import('node:fs')
+      appendFileSync(bigPng, readFileSync(leakPng))
+      // Дописываем валидный PNG до размера больше лимита (9 МиБ).
+      appendFileSync(bigPng, Buffer.alloc(9 * 1024 * 1024, 0x41))
+      const big = runScan(['--ocr', bigDir])
+      check('PNG больше лимита валит скан', big.code === 2, `код ${big.code}, размер ${Math.round(readFileSync(bigPng).length / 1024 / 1024)} МиБ`)
+      check('причина про лимит названа', big.out.includes('больше 8 МиБ') || big.out.includes('не проверено'), big.out.split('\n').filter(line => line.includes('не проверено')).join(' | ').slice(0, 120))
+    }
+
+    // 5. Чистая картинка: код 0 — ложных срабатываний нет.
     const cleanDir = join(ROOT, 'clean')
     mkdirSync(cleanDir)
     const cleanPng = join(cleanDir, 'screen.png')

@@ -44,9 +44,16 @@ const roots = ARGS.length > 0 ? ARGS : DEFAULT_ROOTS
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64'])
 const MAX_BYTES = 8 * 1024 * 1024
 
+// Файлы, которые обход не взял: они остаются непроверенными, и скан обязан
+// сказать об этом, а не отчитаться «чисто».
+const uncheckedFiles = []
+
 function walk(dir, out = []) {
   let entries
-  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return out }
+  try { entries = readdirSync(dir, { withFileTypes: true }) } catch (error) {
+    uncheckedFiles.push({ path: dir, reason: `каталог не читается: ${error.code ?? error.message}` })
+    return out
+  }
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue
@@ -56,7 +63,15 @@ function walk(dir, out = []) {
     if (!entry.isFile()) continue
     const path = join(dir, entry.name)
     // Собираем всё, а текстовое/PNG делим позже: иначе PNG не попадут в OCR.
-    try { if (statSync(path).size > MAX_BYTES) continue } catch { continue }
+    let size
+    try { size = statSync(path).size } catch (error) {
+      uncheckedFiles.push({ path, reason: `stat: ${error.code ?? error.message}` })
+      continue
+    }
+    if (size > MAX_BYTES) {
+      uncheckedFiles.push({ path, reason: `больше ${Math.round(MAX_BYTES / 1024 / 1024)} МиБ` })
+      continue
+    }
     out.push(path)
   }
   return out
@@ -161,6 +176,11 @@ function ocrMatch(text, secret) {
 // OCR скриншотов: PNG не читаются как текст, поэтому распознаём и ищем строки.
 let ocrCount = 0
 const ocrErrors = []
+
+// Пропущенные обходом файлы — тоже непроверенные: PNG в них мог остаться нечитанным.
+for (const item of uncheckedFiles) {
+  ocrErrors.push(`не проверено (${item.reason}): ${relative(REPO, item.path)}`)
+}
 // PNG без OCR — это непроверенный файл: молча пропускать нельзя.
 if (!WITH_OCR && pngFiles.length > 0) {
   ocrErrors.push(`PNG не проверены (${pngFiles.length}): запусти с --ocr`)
@@ -210,6 +230,9 @@ if (hits.length === 0) console.log('совпадений с настоящими
 for (const hit of hits) console.log(`УТЕЧКА ${hit.file}:${hit.line} (${hit.source}, ${hit.kind})`)
 if (patternHits.length === 0) console.log('шаблонов ключей не найдено')
 for (const hit of patternHits.slice(0, 20)) console.log(`ШАБЛОН ${hit.file}:${hit.line} — ${hit.name}`)
+if (uncheckedFiles.length > 0) {
+  console.log(`пропущено обходом: ${uncheckedFiles.length}`)
+}
 if (ocrErrors.length > 0) {
   console.log('ПРОВЕРКА НЕПОЛНАЯ:')
   for (const error of ocrErrors) console.log(`  ${error}`)
