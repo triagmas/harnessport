@@ -73,11 +73,38 @@ try {
   // 1. Полный исторический скан с OCR находит текстовый файл и PNG.
   const found = scan(['--ocr'])
   check('история: текст найден в удалённом файле', found.out.includes('leak.txt'), `код ${found.code}`)
-  check('история: PNG проверен через OCR', found.out.includes('(OCR: ') || /PNG: \d+ \(OCR: [1-9]/.test(found.out), found.out.split('\n').find(line => line.includes('PNG:')) ?? '')
+  // Ищем именно строку про картинку: наличие «OCR: » в сводке ничего не
+  // доказывает, а код 1 мог дать один только leak.txt.
+  const pngLeak = found.out.split('\n').find(line => line.startsWith('УТЕЧКА') && line.includes('docs/leak.png') && line.includes('OCR'))
+  check('история: PNG с токеном найден отдельной строкой', Boolean(pngLeak), pngLeak ?? found.out.split('\n').filter(line => line.startsWith('УТЕЧКА')).join(' | '))
   check('история: скан вернул 1', found.code === 1, `код ${found.code}`)
   check('история: значение токена в вывод не попало', !found.out.includes(TOKEN))
 
-  // 2. Без --ocr PNG считается непроверенным: код 2, а не «чисто».
+  // 2. Отдельный репозиторий только с картинкой: код 1 обязан прийти от PNG,
+  // текстового файла с токеном там нет.
+  const pngOnly = join(ROOT, 'png-only')
+  mkdirSync(pngOnly, { recursive: true })
+  const pngOnlyImage = join(pngOnly, 'only.png')
+  const drawnPngOnly = drawImage(pngOnlyImage, `token=${TOKEN}`)
+  if (drawnPngOnly) {
+    const runGit = args => spawnSync('git', args, { cwd: pngOnly, encoding: 'utf8' })
+    runGit(['init', '-q', '-b', 'main'])
+    runGit(['config', 'user.email', 'test@example.invalid'])
+    runGit(['config', 'user.name', 'png only'])
+    runGit(['add', 'only.png'])
+    runGit(['commit', '-q', '-m', 'картинка с токеном'])
+    const pngScan = spawnSync(process.execPath, [SCAN, '--ocr'], {
+      cwd: pngOnly,
+      env: { ...process.env, SCAN_SECRET_FILES: secretFile },
+      encoding: 'utf8',
+    })
+    const pngOut = `${pngScan.stdout ?? ''}${pngScan.stderr ?? ''}`
+    const pngLine = pngOut.split('\n').find(line => line.startsWith('УТЕЧКА') && line.includes('only.png') && line.includes('OCR'))
+    check('только PNG: утечка найдена на изображении', Boolean(pngLine), pngLine ?? pngOut.split('\n').slice(-3).join(' | '))
+    check('только PNG: код 1 без текстовых файлов', pngScan.status === 1, `код ${pngScan.status}`)
+  }
+
+  // 3. Без --ocr PNG считается непроверенным: код 2, а не «чисто».
   const noOcr = scan([])
   check('история без OCR: код 2', noOcr.code === 2, `код ${noOcr.code}`)
   check('история без OCR: причина названа', noOcr.out.includes('нужен --ocr'))

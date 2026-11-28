@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Устанавливает локальный pre-push хук, который прогоняет tools/ci.sh.
-# Нужно потому, что GitHub Actions на этом аккаунте не запускаются
-# (billing), а гейт сборки должен проверяться до пуша.
+# Ставит pre-push, который блокирует пуш при утечке секретов или неполной
+# проверке. Проверки: рабочее дерево (с OCR скриншотов) и вся история
+# (включая удалённые PNG через OCR). Код 1 и код 2 останавливают пуш.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOOK=".git/hooks/pre-push"
@@ -13,10 +13,16 @@ fi
 
 cat > "$HOOK" <<'HOOK_BODY'
 #!/usr/bin/env bash
-# Прогон CI-набора перед пушем. Коды выхода не маскируются.
+# Прогон проверок перед пушем. Коды сканеров не маскируются: 1 (утечка) и
+# 2 (проверено не всё) останавливают пуш.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-bash tools/ci.sh
+
+echo "pre-push: скан рабочего дерева"
+node tools/scan-secrets.mjs --ocr
+echo "pre-push: скан истории (с OCR)"
+node tools/scan-history.mjs --ocr
+echo "pre-push: утечек нет"
 HOOK_BODY
 chmod +x "$HOOK"
 echo "pre-push установлен: $HOOK"
