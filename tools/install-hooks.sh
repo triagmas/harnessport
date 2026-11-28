@@ -18,10 +18,20 @@ cat > "$HOOK" <<'HOOK_BODY'
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+# stdin хука: <local ref> <local sha> <remote ref> <remote sha>.
+# Собираем локальные OID, кроме удалений (нулевой sha): коммит из detached
+# HEAD, который пушат в новую ветку, может быть недостижим из refs.
+pushes=()
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  case "$local_sha" in 0000000000000000000000000000000000000000) continue ;; esac
+  pushes+=("$local_sha")
+done
+
 echo "pre-push: скан рабочего дерева"
 node tools/scan-secrets.mjs --ocr
 echo "pre-push: скан истории (с OCR)"
-node tools/scan-history.mjs --ocr
+node tools/scan-history.mjs --ocr ${pushes[@]+"${pushes[@]}"}
 echo "pre-push: утечек нет"
 HOOK_BODY
 chmod +x "$HOOK"

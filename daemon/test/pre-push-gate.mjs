@@ -90,7 +90,37 @@ try {
     check('на remote ничего не уехало', remoteRefs.code !== 0)
   }
 
-  // 2. Чистый репозиторий: пуш проходит, хук не мешает.
+  // 2. Пуш из detached HEAD в новую ветку: коммит с утечкой недостижим из
+  // refs, поэтому проверка обязана взять OID из stdin хука.
+  const detached = makeRepo('detached')
+  const detachedLeak = join(detached.root, 'hidden.png')
+  const drawnDetached = drawImage(detachedLeak)
+  check('detached: картинка с токеном создана', drawnDetached)
+  if (drawnDetached) {
+    detached.git(['add', 'hidden.png'])
+    detached.git(['commit', '-q', '-m', 'скрытый коммит с картинкой'])
+    const leakSha = detached.git(['rev-parse', 'HEAD']).out.trim()
+    // Возвращаем main на базовый коммит: теперь коммит с утечкой недостижим
+    // ни из одной ветки/тега.
+    detached.git(['reset', '-q', '--hard', 'HEAD~1'])
+    const reachable = detached.git(['branch', '--contains', leakSha])
+    check('detached: коммит недостижим из ветвей', reachable.out.trim() === '', reachable.out.trim() || 'нигде')
+    detached.git(['checkout', '-q', '--detach', leakSha])
+    // Убираем файл из рабочего дерева: скан рабочего каталога чист, найти
+    // картинку можно только в коммите, OID которого пришёл из stdin.
+    rmSync(join(detached.root, 'hidden.png'), { force: true })
+    check('detached: рабочее дерево без файла', !existsSync(join(detached.root, 'hidden.png')))
+    const push = detached.git(['push', 'origin', 'HEAD:refs/heads/newbranch'])
+    const hookOut = push.out
+    check('detached: пуш заблокирован', push.code !== 0, `код ${push.code}`)
+    check('detached: утечка найдена по OID из stdin',
+      hookOut.includes('явных OID: 1') && /УТЕЧКА .*hidden\.png — OCR/.test(hookOut),
+      hookOut.split('\n').filter(line => line.includes('явных OID') || line.includes('УТЕЧКА')).join(' | ').slice(0, 120))
+    const remoteBranch = run('git', ['rev-parse', '--verify', 'refs/heads/newbranch'], detached.remote)
+    check('detached: новая ветка на remote не создана', remoteBranch.code !== 0)
+  }
+
+  // 3. Чистый репозиторий: пуш проходит, хук не мешает.
   const clean = makeRepo('clean')
   writeFileSync(join(clean.root, 'notes.md'), 'обычный текст\n')
   clean.git(['add', 'notes.md'])
@@ -99,7 +129,7 @@ try {
   check('чистый пуш проходит', cleanPush.code === 0, `код ${cleanPush.code}`)
   check('хук напечатал итог', cleanPush.out.includes('pre-push: утечек нет'))
 
-  // 3. Неполная проверка (нет tesseract) обязана блокировать пуш: код 2.
+  // 4. Неполная проверка (нет tesseract) обязана блокировать пуш: код 2.
   const broken = makeRepo('broken')
   writeFileSync(join(broken.root, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
   broken.git(['add', 'shot.png'])

@@ -38,15 +38,21 @@ function git(args, maxBuffer = 64 * 1024 * 1024) {
   return execFileSync('git', args, { maxBuffer })
 }
 
+// Явные OID из аргументов: pre-push передаёт туда коммиты из своего stdin,
+// в том числе недостижимые из refs (пуш из detached HEAD в новую ветку).
+const EXPLICIT = process.argv.slice(2).filter(arg => arg !== '--ocr' && /^[0-9a-f]{7,40}$/i.test(arg))
+
 // Все ссылки, которые реально опубликованы: ветки, теги, origin/*.
 const refs = git(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags', 'refs/remotes'])
   .toString().trim().split('\n').filter(ref => ref && !ref.endsWith('/HEAD'))
-if (refs.length === 0) {
+const revs = [...refs, ...EXPLICIT]
+if (revs.length === 0) {
   console.log('нет ссылок для проверки')
   process.exit(2)
 }
 
-const lines = git(['rev-list', '--objects', ...refs]).toString().trim().split('\n').filter(Boolean)
+if (EXPLICIT.length > 0) console.log(`явных OID: ${EXPLICIT.length}`)
+const lines = git(['rev-list', '--objects', ...revs]).toString().trim().split('\n').filter(Boolean)
 const objects = lines.map(line => {
   const [sha, ...rest] = line.split(' ')
   return { sha, path: rest.join(' ') }
@@ -144,7 +150,7 @@ try {
   rmSync(tmp, { recursive: true, force: true })
 }
 
-console.log(`ссылок: ${refs.length}; коммитов: ${git(['rev-list', '--count', ...refs]).toString().trim()}`)
+console.log(`ссылок: ${refs.length}; явных OID: ${EXPLICIT.length}; коммитов: ${git(['rev-list', '--count', ...revs]).toString().trim()}`)
 console.log(`объектов: ${objects.length}; уникальных blob'ов: ${blobs.size}`)
 console.log(`текст: ${textCount}; PNG: ${pngCount} (OCR: ${ocrCount}); бинарных прочих: ${otherCount}`)
 if (hits.length === 0) console.log('совпадений с токенами и шаблонами нет')
