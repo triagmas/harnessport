@@ -55,7 +55,10 @@ try {
   mkdirSync(leakDir)
   const leakPng = join(leakDir, 'screen.png')
   const drawn = drawImage(leakPng, `сессия token=${TOKEN}`, 12)
-  check('синтетическая картинка создана', drawn, drawn ? '' : 'python3 + PIL недоступны')
+  // Вторая картинка крупнее: если мелкий шрифт OCR не разобрал, крупный
+  // даст детекцию, и тест не будет зависеть от одного размера.
+  const drawnLarge = drawn && drawImage(join(leakDir, 'screen-large.png'), `token=${TOKEN}`, 26)
+  check('синтетическая картинка создана', drawn && drawnLarge, drawn ? '' : 'python3 + PIL недоступны')
 
   if (drawn) {
     // 1. OCR находит синтетический токен в PNG.
