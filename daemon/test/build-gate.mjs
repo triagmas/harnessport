@@ -152,6 +152,11 @@ try {
 
   // Подготовка к двум тестам на mv: в dist заранее лежат файлы текущей версии
   // (архив и сумма) и файлы другой версии — их откат трогать не должен.
+  // Байтовое сравнение: и для проверки, и для диагностики одно и то же.
+  function intactBytes(path, expected) {
+    try { return readFileSync(path).equals(expected) } catch { return false }
+  }
+
   function prepareDist(root) {
     const version = readFileSync(join(root, 'VERSION'), 'utf8').trim()
     const dist = join(root, 'dist')
@@ -160,13 +165,15 @@ try {
     const other = ['dsh-wsl-9.9.9.tar.gz', 'dsh-wsl-9.9.9.sha256']
     // У каждого файла своё содержимое: так незамеченная перезапись «другой
     // версии» не пройдёт проверку на одно лишь существование.
-    const contents = new Map()
+    // Храним именно байты: сравнение строк через utf8 могло бы «простить»
+    // невалидные последовательности или различия, скрытые trim в отчёте.
+    const bytes = new Map()
     for (const name of [...current, ...other]) {
-      const content = `stale:${name}\n`
+      const content = Buffer.from(`stale:${name}\n`)
       writeFileSync(join(dist, name), content)
-      contents.set(name, content)
+      bytes.set(name, content)
     }
-    return { dist, current, other, contents }
+    return { dist, current, other, bytes }
   }
 
   // Заглушка mv: пишет, что пытались переместить, и падает на заданном шаблоне.
@@ -204,8 +211,8 @@ exec /bin/mv "$@"
   check('сбой mv суммы: архива текущей версии нет', !existsSync(join(prepared.dist, prepared.current[0])), prepared.current[0])
   check('сбой mv суммы: суммы текущей версии нет', !existsSync(join(prepared.dist, prepared.current[1])), prepared.current[1])
   check('сбой mv суммы: другая версия не изменилась',
-    prepared.other.every(name => existsSync(join(prepared.dist, name)) && readFileSync(join(prepared.dist, name), 'utf8') === prepared.contents.get(name)),
-    prepared.other.map(name => `${name}:${existsSync(join(prepared.dist, name)) ? readFileSync(join(prepared.dist, name), 'utf8').trim() === prepared.contents.get(name).trim() : 'нет'}`).join(' '))
+    prepared.other.every(name => intactBytes(join(prepared.dist, name), prepared.bytes.get(name))),
+    prepared.other.map(name => `${name}:${intactBytes(join(prepared.dist, name), prepared.bytes.get(name))}`).join(' '))
   check('сбой mv суммы: нет временных каталогов', !readdirSync(prepared.dist).some(name => name.startsWith('.build-')), readdirSync(prepared.dist).join(', '))
   check('сбой mv суммы: причина названа', mvOut.includes('mv контрольной суммы'), mvOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 
@@ -227,8 +234,8 @@ exec /bin/mv "$@"
   check('сбой mv архива: архива текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[0])), preparedFirst.current[0])
   check('сбой mv архива: суммы текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[1])), preparedFirst.current[1])
   check('сбой mv архива: другая версия не изменилась',
-    preparedFirst.other.every(name => existsSync(join(preparedFirst.dist, name)) && readFileSync(join(preparedFirst.dist, name), 'utf8') === preparedFirst.contents.get(name)),
-    preparedFirst.other.map(name => `${name}:${existsSync(join(preparedFirst.dist, name)) ? readFileSync(join(preparedFirst.dist, name), 'utf8').trim() === preparedFirst.contents.get(name).trim() : 'нет'}`).join(' '))
+    preparedFirst.other.every(name => intactBytes(join(preparedFirst.dist, name), preparedFirst.bytes.get(name))),
+    preparedFirst.other.map(name => `${name}:${intactBytes(join(preparedFirst.dist, name), preparedFirst.bytes.get(name))}`).join(' '))
   check('сбой mv архива: нет временных каталогов', !readdirSync(preparedFirst.dist).some(name => name.startsWith('.build-')), readdirSync(preparedFirst.dist).join(', '))
   check('сбой mv архива: причина названа', firstOut.includes('mv архива'), firstOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 } finally {
