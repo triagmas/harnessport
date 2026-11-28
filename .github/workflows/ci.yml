@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  # Обязательная проверка: гейт сборки артефакта. Сканер подменяется
+  # заглушкой, поэтому ни dsh, ни токенов не требуется.
+  build-gate:
+    name: build-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Синтаксис скриптов
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in $(git ls-files '*.mjs'); do node --check "$file"; done
+          for file in $(git ls-files '*.sh'); do bash -n "$file"; done
+      - name: build-gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node daemon/test/build-gate.mjs
+
+  # OCR-скан: PNG читаются tesseract, картинки рисует python3 + Pillow.
+  ocr-scan:
+    name: ocr-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Зависимости OCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-rus fonts-dejavu-core python3-pil
+      - name: ocr-scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          node daemon/test/ocr-scan.mjs
