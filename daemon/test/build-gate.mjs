@@ -150,6 +150,15 @@ try {
   check('хеш напечатан, код 1: суммы нет', !lieEntries.some(name => name.endsWith('.sha256')), lieEntries.join(', '))
   check('хеш напечатан, код 1: назван код sha256sum', `${lying.stdout}${lying.stderr}`.includes('sha256sum код 1'))
 
+  // Демонстрация, зачем байты: два разных невалидных байта дают одинаковую
+  // строку после utf8-декодирования, но разные буферы.
+  {
+    const a = Buffer.from([0xff])
+    const b = Buffer.from([0xfe])
+    check('невалидный байт: строки совпадают', a.toString('utf8') === b.toString('utf8'))
+    check('невалидный байт: буферы различаются', !a.equals(b))
+  }
+
   // Подготовка к двум тестам на mv: в dist заранее лежат файлы текущей версии
   // (архив и сумма) и файлы другой версии — их откат трогать не должен.
   // Байтовое сравнение: и для проверки, и для диагностики одно и то же.
@@ -167,9 +176,12 @@ try {
     // версии» не пройдёт проверку на одно лишь существование.
     // Храним именно байты: сравнение строк через utf8 могло бы «простить»
     // невалидные последовательности или различия, скрытые trim в отчёте.
+    // Фикстура бинарная: в конце невалидный UTF-8 байт 0xFF. При сравнении
+    // через toString('utf8') такие байты схлопываются в U+FFFD, и подмена
+    // 0xFF→0xFE выглядела бы как равенство — Buffer.equals её видит.
     const bytes = new Map()
     for (const name of [...current, ...other]) {
-      const content = Buffer.from(`stale:${name}\n`)
+      const content = Buffer.concat([Buffer.from(`stale:${name}\n`), Buffer.from([0xff])])
       writeFileSync(join(dist, name), content)
       bytes.set(name, content)
     }
@@ -210,9 +222,11 @@ exec /bin/mv "$@"
   check('сбой mv суммы: сборка провалена', mvFail.status !== 0, `код ${mvFail.status}`)
   check('сбой mv суммы: архива текущей версии нет', !existsSync(join(prepared.dist, prepared.current[0])), prepared.current[0])
   check('сбой mv суммы: суммы текущей версии нет', !existsSync(join(prepared.dist, prepared.current[1])), prepared.current[1])
+  // Результат считается один раз на файл: вердикт и отчёт берут одно и то же.
+  const sumIntact = prepared.other.map(name => ({ name, ok: intactBytes(join(prepared.dist, name), prepared.bytes.get(name)) }))
   check('сбой mv суммы: другая версия не изменилась',
-    prepared.other.every(name => intactBytes(join(prepared.dist, name), prepared.bytes.get(name))),
-    prepared.other.map(name => `${name}:${intactBytes(join(prepared.dist, name), prepared.bytes.get(name))}`).join(' '))
+    sumIntact.every(entry => entry.ok),
+    sumIntact.map(entry => `${entry.name}:${entry.ok}`).join(' '))
   check('сбой mv суммы: нет временных каталогов', !readdirSync(prepared.dist).some(name => name.startsWith('.build-')), readdirSync(prepared.dist).join(', '))
   check('сбой mv суммы: причина названа', mvOut.includes('mv контрольной суммы'), mvOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 
@@ -233,9 +247,10 @@ exec /bin/mv "$@"
   check('сбой mv архива: сборка провалена', firstFail.status !== 0, `код ${firstFail.status}`)
   check('сбой mv архива: архива текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[0])), preparedFirst.current[0])
   check('сбой mv архива: суммы текущей версии нет', !existsSync(join(preparedFirst.dist, preparedFirst.current[1])), preparedFirst.current[1])
+  const firstIntact = preparedFirst.other.map(name => ({ name, ok: intactBytes(join(preparedFirst.dist, name), preparedFirst.bytes.get(name)) }))
   check('сбой mv архива: другая версия не изменилась',
-    preparedFirst.other.every(name => intactBytes(join(preparedFirst.dist, name), preparedFirst.bytes.get(name))),
-    preparedFirst.other.map(name => `${name}:${intactBytes(join(preparedFirst.dist, name), preparedFirst.bytes.get(name))}`).join(' '))
+    firstIntact.every(entry => entry.ok),
+    firstIntact.map(entry => `${entry.name}:${entry.ok}`).join(' '))
   check('сбой mv архива: нет временных каталогов', !readdirSync(preparedFirst.dist).some(name => name.startsWith('.build-')), readdirSync(preparedFirst.dist).join(', '))
   check('сбой mv архива: причина названа', firstOut.includes('mv архива'), firstOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 } finally {
