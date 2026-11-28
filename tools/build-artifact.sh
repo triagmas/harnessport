@@ -83,9 +83,25 @@ if [ "$SCAN_CODE" -ne 0 ]; then
 fi
 echo "скан секретов: код 0 (текст + OCR)"
 
-# 4. Публикация: сначала архив, затем контрольная сумма, оба через mv.
-mv -f "$CANDIDATE" "$DIST/$NAME.tar.gz"
-( cd "$DIST" && sha256sum "$NAME.tar.gz" > ".$NAME.sha256.tmp" )
-mv -f "$DIST/.$NAME.sha256.tmp" "$DIST/$NAME.sha256"
+# 4. Публикация с откатом. Сумма считается от кандидата до публикации,
+# поэтому сбой sha256sum не оставляет архив без контрольной суммы; если не
+# удался любой шаг, из dist убирается текущая версия целиком.
+# `|| true` обязателен: со set -e и pipefail сбой sha256sum иначе убьёт сборку
+# до нашего отката, и прошлые файлы останутся в dist.
+SUM_HEX="$(sha256sum "$CANDIDATE" 2>/dev/null | cut -d' ' -f1 || true)"
+if [ -z "$SUM_HEX" ]; then
+  echo "ОШИБКА: не удалось посчитать контрольную сумму" >&2
+  rm -rf "$BUILD_DIR"
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
+  exit 1
+fi
+printf '%s  %s\n' "$SUM_HEX" "$NAME.tar.gz" > "$BUILD_DIR/$NAME.sha256"
+rollback() {
+  echo "ОШИБКА: не удалось опубликовать $NAME ($1)" >&2
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
+  exit 1
+}
+mv -f "$CANDIDATE" "$DIST/$NAME.tar.gz" || rollback "mv архива"
+mv -f "$BUILD_DIR/$NAME.sha256" "$DIST/$NAME.sha256" || rollback "mv контрольной суммы"
 cat "$DIST/$NAME.sha256"
 echo "артефакт: $DIST/$NAME.tar.gz"

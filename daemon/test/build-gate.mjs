@@ -110,6 +110,27 @@ try {
     check(`код ${code} в заполненном dist: суммы не осталось`, after.sums.length === 0, after.entries.join(', '))
     check(`код ${code} в заполненном dist: нет временных каталогов`, after.leftovers.length === 0, after.leftovers.join(', '))
   }
+
+  // 5. Сбой sha256sum после успешной проверки: архив не остаётся без суммы,
+  // из dist убирается и текущая версия.
+  const sumRoot = makeRepo(0)
+  roots.push(sumRoot)
+  const published = build(sumRoot, 0)
+  check('сбой суммы: до сбоя архив и сумма на месте',
+    published.status === 0 && published.archive.length === 1 && published.sums.length === 1)
+  const fakeBin = join(sumRoot, 'fakebin')
+  mkdirSync(fakeBin)
+  writeFileSync(join(fakeBin, 'sha256sum'), '#!/bin/sh\nexit 1\n')
+  chmodSync(join(fakeBin, 'sha256sum'), 0o755)
+  const broken = spawnSync('bash', [join(sumRoot, 'tools', 'build-artifact.sh')], {
+    env: { ...process.env, STUB_CODE: '0', PATH: `${fakeBin}:${process.env.PATH}` },
+    encoding: 'utf8',
+  })
+  const sumEntries = existsSync(join(sumRoot, 'dist')) ? readdirSync(join(sumRoot, 'dist')) : []
+  check('сбой суммы: сборка провалена', broken.status !== 0, `код ${broken.status}`)
+  check('сбой суммы: архива не осталось', !sumEntries.some(name => name.endsWith('.tar.gz')), sumEntries.join(', '))
+  check('сбой суммы: суммы не осталось', !sumEntries.some(name => name.endsWith('.sha256')), sumEntries.join(', '))
+  check('сбой суммы: причина названа', `${broken.stdout}${broken.stderr}`.includes('контрольную сумму'))
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 }
