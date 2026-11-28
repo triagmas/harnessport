@@ -157,6 +157,23 @@ try {
     const b = Buffer.from([0xfe])
     check('невалидный байт: строки совпадают', a.toString('utf8') === b.toString('utf8'))
     check('невалидный байт: буферы различаются', !a.equals(b))
+
+    // Закрепляем саму функцию: на реальной фикстуре подменяем 0xFF на 0xFE
+    // в отдельном файле и требуем, чтобы intactBytes это заметил. Если кто-то
+    // вернёт внутри строковое сравнение, эти проверки упадут.
+    const scratch = mkdtempSync(join(tmpdir(), 'harnessport-bytes-'))
+    roots.push(scratch)
+    const original = Buffer.concat([Buffer.from(`fixture\n`), Buffer.from([0xff])])
+    const swapped = Buffer.from(original)
+    swapped[swapped.length - 1] = 0xfe
+    const originalPath = join(scratch, 'original.bin')
+    const swappedPath = join(scratch, 'swapped.bin')
+    writeFileSync(originalPath, original)
+    writeFileSync(swappedPath, swapped)
+    check('фикстура: UTF-8 строки равны',
+      readFileSync(originalPath, 'utf8') === readFileSync(swappedPath, 'utf8'))
+    check('intactBytes: подмена 0xFF→0xFE замечена', intactBytes(swappedPath, original) === false)
+    check('intactBytes: целый файл принят', intactBytes(originalPath, original) === true)
   }
 
   // Подготовка к двум тестам на mv: в dist заранее лежат файлы текущей версии
