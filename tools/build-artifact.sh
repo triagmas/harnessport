@@ -42,5 +42,25 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
 fi
 echo "PNG в архиве: $(printf '%s\n' "$ACTUAL" | grep -c .) (allowlist)"
 
-sha256sum "$DIST/$NAME.tar.gz" | tee "$DIST/$NAME.sha256"
+# Проверка на утечки прямо по собранному архиву: распаковываем и сканируем
+# с OCR. Код сканера не пропускаем через пайп (там был бы статус tail):
+# 0 — чисто, 1 — утечка, 2 — проверка неполная; 1 и 2 прерывают сборку.
+SCAN_LOG="$STAGE/scan.log"
+VERIFY="$(mktemp -d)"
+trap 'rm -rf "$STAGE" "$VERIFY"' EXIT
+tar -xzf "$DIST/$NAME.tar.gz" -C "$VERIFY"
+set +e
+node "$ROOT/tools/scan-secrets.mjs" --ocr "$VERIFY" > "$SCAN_LOG" 2>&1
+SCAN_CODE=$?
+set -e
+cat "$SCAN_LOG"
+if [ "$SCAN_CODE" -ne 0 ]; then
+  rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
+  echo "ОШИБКА: скан секретов вернул $SCAN_CODE (0 — чисто, 1 — утечка, 2 — проверено не всё)" >&2
+  exit 1
+fi
+echo "скан секретов: код 0 (текст + OCR)"
+
+sha256sum "$DIST/$NAME.tar.gz" > "$DIST/$NAME.sha256"
+cat "$DIST/$NAME.sha256"
 echo "артефакт: $DIST/$NAME.tar.gz"
