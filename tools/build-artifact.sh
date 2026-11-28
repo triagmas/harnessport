@@ -86,11 +86,16 @@ echo "скан секретов: код 0 (текст + OCR)"
 # 4. Публикация с откатом. Сумма считается от кандидата до публикации,
 # поэтому сбой sha256sum не оставляет архив без контрольной суммы; если не
 # удался любой шаг, из dist убирается текущая версия целиком.
-# `|| true` обязателен: со set -e и pipefail сбой sha256sum иначе убьёт сборку
-# до нашего отката, и прошлые файлы останутся в dist.
-SUM_HEX="$(sha256sum "$CANDIDATE" 2>/dev/null | cut -d' ' -f1 || true)"
-if [ -z "$SUM_HEX" ]; then
-  echo "ОШИБКА: не удалось посчитать контрольную сумму" >&2
+# Статус sha256sum проверяем явно: `|| true` маскировал бы ненулевой код,
+# если утилита успела что-то напечатать, и публикация прошла бы с мусором.
+SUM_FILE="$BUILD_DIR/sum.txt"
+set +e
+sha256sum "$CANDIDATE" > "$SUM_FILE" 2>/dev/null
+SUM_CODE=$?
+set -e
+SUM_HEX="$(cut -d' ' -f1 "$SUM_FILE" 2>/dev/null)"
+if [ "$SUM_CODE" -ne 0 ] || [ -z "$SUM_HEX" ]; then
+  echo "ОШИБКА: не удалось посчитать контрольную сумму (sha256sum код $SUM_CODE)" >&2
   rm -rf "$BUILD_DIR"
   rm -f "$DIST/$NAME.tar.gz" "$DIST/$NAME.sha256"
   exit 1

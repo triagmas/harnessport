@@ -131,6 +131,43 @@ try {
   check('сбой суммы: архива не осталось', !sumEntries.some(name => name.endsWith('.tar.gz')), sumEntries.join(', '))
   check('сбой суммы: суммы не осталось', !sumEntries.some(name => name.endsWith('.sha256')), sumEntries.join(', '))
   check('сбой суммы: причина названа', `${broken.stdout}${broken.stderr}`.includes('контрольную сумму'))
+
+  // 6. Заглушка печатает хеш, но завершается с кодом 1: `|| true` пропустил бы
+  // такую публикацию, поэтому статус проверяется отдельно.
+  const lyingRoot = makeRepo(0)
+  roots.push(lyingRoot)
+  const lyingBin = join(lyingRoot, 'liebin')
+  mkdirSync(lyingBin)
+  writeFileSync(join(lyingBin, 'sha256sum'), '#!/bin/sh\necho "deadbeef  $2"\nexit 1\n')
+  chmodSync(join(lyingBin, 'sha256sum'), 0o755)
+  const lying = spawnSync('bash', [join(lyingRoot, 'tools', 'build-artifact.sh')], {
+    env: { ...process.env, STUB_CODE: '0', PATH: `${lyingBin}:${process.env.PATH}` },
+    encoding: 'utf8',
+  })
+  const lieEntries = existsSync(join(lyingRoot, 'dist')) ? readdirSync(join(lyingRoot, 'dist')) : []
+  check('хеш напечатан, код 1: сборка провалена', lying.status !== 0, `код ${lying.status}`)
+  check('хеш напечатан, код 1: архива нет', !lieEntries.some(name => name.endsWith('.tar.gz')), lieEntries.join(', '))
+  check('хеш напечатан, код 1: суммы нет', !lieEntries.some(name => name.endsWith('.sha256')), lieEntries.join(', '))
+  check('хеш напечатан, код 1: назван код sha256sum', `${lying.stdout}${lying.stderr}`.includes('sha256sum код 1'))
+
+  // 7. Сбой второго mv: архив уже переехал, сумма — нет; откат убирает оба.
+  const mvRoot = makeRepo(0)
+  roots.push(mvRoot)
+  const mvBin = join(mvRoot, 'mvbin')
+  mkdirSync(mvBin)
+  writeFileSync(join(mvBin, 'mv'), '#!/bin/sh\ncase "$2" in *.sha256) exit 1 ;; esac\nexec /bin/mv "$@"\n')
+  chmodSync(join(mvBin, 'mv'), 0o755)
+  const mvFail = spawnSync('bash', [join(mvRoot, 'tools', 'build-artifact.sh')], {
+    env: { ...process.env, STUB_CODE: '0', PATH: `${mvBin}:${process.env.PATH}` },
+    encoding: 'utf8',
+  })
+  const mvEntries = existsSync(join(mvRoot, 'dist')) ? readdirSync(join(mvRoot, 'dist')) : []
+  const mvOut = `${mvFail.stdout}${mvFail.stderr}`
+  check('сбой mv суммы: сборка провалена', mvFail.status !== 0, `код ${mvFail.status}`)
+  check('сбой mv суммы: архив тоже убран', !mvEntries.some(name => name.endsWith('.tar.gz')), mvEntries.join(', '))
+  check('сбой mv суммы: суммы нет', !mvEntries.some(name => name.endsWith('.sha256')), mvEntries.join(', '))
+  check('сбой mv суммы: нет временных каталогов', !mvEntries.some(name => name.startsWith('.build-')), mvEntries.join(', '))
+  check('сбой mv суммы: причина названа', mvOut.includes('mv контрольной суммы'), mvOut.split('\n').filter(line => line.includes('ОШИБКА')).join(' | ').slice(0, 90))
 } finally {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 }
