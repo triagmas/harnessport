@@ -142,7 +142,7 @@ HarnessPort предлагает пользователю отдельное д�
 }
 ~~~
 
-Финальная schema должна определять engine compatibility, capabilities, API version, permissions, source/author и version range. Scoped permissions: environment.inspect, process.inspect, session.read, session.watch, session.send, process.start-stop, tool.observe, approval.respond, fs.read:scoped, network:scoped. Расширение прав — только по явному подтверждению.
+Финальная schema должна определять engine compatibility, capabilities, API version, permissions, source/author и version range. Scoped permissions: environment.inspect, process.inspect, session.read, session.watch, session.send, process.start-stop, tool.observe, tool.provide (только при отдельном grant), approval.respond, fs.read:scoped, network:scoped. Расширение прав — только по явному подтверждению.
 
 Runtime Provider имеет отдельный manifest kind и scoped permissions (`container.inspect`, `container.create`, `container.exec`, `container.stop`, `container.remove`) с подтверждением любых изменений. Сторонние адаптеры исполняются отдельно от Core с лимитами, проверенными IPC, таймаутами и типизированными ошибками. Падение одного адаптера не приводит к завершению Core или нативного агента. Механизм подписей/каталога/автоматического обновления — открытое решение, не разрешение на незаметную установку.
 
@@ -200,7 +200,7 @@ Runtime Provider имеет отдельный manifest kind и scoped permissio
 
 Модель относится к **конкретному движку/сессии**, а не к не связанному SDK-процессу. Unsupported model switch даёт явную ошибку. Нормализуемые события: message.user, message.assistant.delta/final, thinking, tool.call, tool.result, approval.request/resolved, question.request/resolved, turn.start/end, task.status, session.status, error.
 
-Произвольные native payload допускаются только как диагностическое поле с явным scope, не как обязательная схема UI. Возможность передачи инструментов/MCP агенту — отдельная capability и отдельная проверка прав; не обходить sandbox/permissions native runtime.
+**Утверждённая последовательность:** R1–R5 нормализуют native tool calls/results/approvals и публикуют ToolCatalog/capabilities/grants schemas через Core API для будущего UI. Активное предоставление дополнительных HarnessPort/MCP-инструментов реализуется в R7 как отдельная opt-in capability с permission/security gate, совместимостью по движку и отсутствием скрытого изменения native config. Произвольные native payload допускаются только как диагностическое поле с явным scope, не как обязательная схема UI. Нельзя обходить sandbox/permissions native runtime.
 
 ### 6.4 Task, Session и Goal (утверждено)
 
@@ -216,7 +216,7 @@ Public API не должен зависеть от UI framework. Ресурсн�
 - projects: list/resolve;
 - sessions: list/history/watch/resume/send/cancel;
 - tasks: create/list/status/cancel/results (сам scheduler позже);
-- models, tools, approvals, questions;
+- models, tools (каталог, capabilities, scoped grants; активное MCP provisioning только на R7), approvals, questions;
 - events: stream с cursor/replay/heartbeat и schemaVersion.
 
 Событие должно содержать protocolVersion, eventId, streamId, sequence/cursor, timestamp, environmentId, engineInstallationId, sessionId?, taskId?, type и typed payload. Core обязан передавать точную область действия команды, состояния offline/connecting/ready/working/waiting_approval/disconnected/failed, сведения о tool calls/results, approvals и детальные ошибки.
@@ -275,17 +275,17 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 
 ### 12.1 Согласованные и открытые решения владельца
 
-Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС, обязательная локальная контейнерная поддержка, Rust Core с независимыми адаптерами и семантика Task согласованы; активное tool provisioning ещё не утверждено.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
+Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС, обязательная локальная контейнерная поддержка, Rust Core с независимыми адаптерами, семантика Task и двухэтапная модель tools/MCP согласованы.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
 
 | Решение | Предлагаемый вариант для первого релиза | Что изменится при ином выборе |
 |---|---|---|
 | Где запускается Core? | **СОГЛАСОВАНО: portable Core Windows/Linux/macOS, Windows-first deployment.** WSL подключается как Linux-окружение через Connector по требованию; macOS и native Linux — обязательные локальные платформы v2 | Это меняет исходный WSL-first план: требуются portable packaging, платформенный discovery/IPC и реальные macOS/Linux tests; не означает автоматического доступа к Mac по сети |
 | Контейнеры? | **СОГЛАСОВАНО: локальный Docker/Podman как вариант развёртывания Core, изолированного запуска агентов и opt-in подключения уже существующих контейнеров с агентами**, с provider abstraction для других runtimes | Container discovery безопасен и пассивен; sandbox требует отдельной policy, images, mounts/secrets/network и измеримых security gates |
 | На чём реализовать Core? | **СОГЛАСОВАНО:** Rust Core, базовые Environment/Runtime компоненты на Rust, язык-независимые Engine Adapters; существующий DSH Node transport сохраняется до проверенной миграции (ADR-0002) | Полностью TypeScript и полностью Rust рассматривались, но не выбраны; реализации нужен отдельный R1 plan и ограниченный proof-of-concept |
-| Что значит «передавать инструменты» в R7? | Сначала **наблюдение и нормализация** tool.call/tool.result, approvals и статусов. Контракт capabilities для активного подключения MCP/tools заложить сейчас, реализацию с выдачей прав — отдельным security gate | Активное предоставление инструментов агентам сразу потребует MCP hosting, policy/permissions и изоляцию |
+| Что значит «передавать инструменты» в R7? | **СОГЛАСОВАНО:** R1–R5 — наблюдение, нормализация и Core ToolCatalog/permissions contract; R7 — отдельное opt-in предоставление HarnessPort/MCP tools с явными scoped grants и security gate | Активное предоставление с R1 отвергнуто; неподдерживаемые engine capabilities честно помечаются UNSUPPORTED |
 | Что такое Task в первом Backend API? | **СОГЛАСОВАНО:** один запрос на выполнение работы агентом с taskId/sessionRef/requestId и lifecycle; внутри допустимы многие internal steps/tool calls; Session хранит нативный диалог, Goal/Workflow объединяет несколько Task позднее | Одна Task не ограничена одним ответом LLM; внешний terminal-run не выдавать за HarnessPort-owned Task без корреляции |
 
-Только **активная выдача tools/MCP** в этой таблице остаётся предложением; её нельзя трактовать как утверждённую реализационную базу без ответа владельца.
+**Все решения из §12.1 согласованы на уровне архитектуры.** Это не отменяет утверждения SPEC/ROADMAP в R0 и отдельного implementation plan до кода. Остальные технические вопросы §12 остаются открытыми.
 
 ## 13. Порядок согласования
 
