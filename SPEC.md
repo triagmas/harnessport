@@ -37,7 +37,7 @@ Future customizable Frontend — отдельный этап
                   |
         Public Core API + Event Stream (versioned)
                   |
-  Portable Core: registry, sessions, tasks,
+  Rust Core (portable): registry, sessions, tasks,
                  approvals, tools, capabilities
                   |
  Environment Connectors: Windows | Linux | macOS
@@ -55,11 +55,11 @@ Future customizable Frontend — отдельный этап
 
 ### 3.1 Core / Control Plane
 
-Core владеет реестром окружений и установок, стабильной адресацией проектов/сессий, маршрутизацией запросов, разрешениями, задачами, обработкой событий и восстановлением подписок. **Core — переносимый компонент Windows/Linux/macOS; первая поставка и основное тестирование выполняются на Windows, но размещение Core не зашивается в протокол.** Он не должен находиться внутри WSL для подключения к ней. В будущем локальная установка на macOS/Linux должна использовать те же контракты и работать без Windows. **Core не парсит нативный JSONL/SQLite или wire-протокол конкретного движка** — это ответственность адаптера. Core сохраняет собственный registry, настройки и cursors, но не копирует без нужды полные приватные диалоги. Точный persistent store выбирается на этапе реализации.
+**Утверждённый язык Core — Rust (ADR-0002).** Core владеет реестром окружений и установок, стабильной адресацией проектов/сессий, маршрутизацией запросов, разрешениями, задачами, обработкой событий и восстановлением подписок. **Core — переносимый компонент Windows/Linux/macOS; первая поставка и основное тестирование выполняются на Windows, но размещение Core не зашивается в протокол.** Он не должен находиться внутри WSL для подключения к ней. В будущем локальная установка на macOS/Linux должна использовать те же контракты и работать без Windows. **Core не парсит нативный JSONL/SQLite или wire-протокол конкретного движка** — это ответственность адаптера. Core сохраняет собственный registry, настройки и cursors, но не копирует без нужды полные приватные диалоги. Точный persistent store выбирается на этапе реализации.
 
 ### 3.2 Environment Layer
 
-Абстракция вычислительной среды. В целевом v2 поддерживаются локальные хосты 'windows-host', 'linux-host', 'macos-host'; WSL-дистрибутив — экземпляр Linux environment ('wsl-distro') с отдельной идентичностью, discovery и способом запуска из Windows. 'container' — обязательный локальный тип environment для v2 (Docker/Podman Provider); 'remote-host' предусматривается контрактом, но реализуется позже. Общая логика Connector/Plugin Host должна переиспользоваться между ОС, а платформенные способы обнаружения и IPC — изолироваться.
+Абстракция вычислительной среды. В целевом v2 поддерживаются локальные хосты 'windows-host', 'linux-host', 'macos-host'; WSL-дистрибутив — экземпляр Linux environment ('wsl-distro') с отдельной идентичностью, discovery и способом запуска из Windows. 'container' — обязательный локальный тип environment для v2 (Docker/Podman Provider); 'remote-host' предусматривается контрактом, но реализуется позже. **Базовые Environment Connectors и Docker/Podman Runtime Providers реализуются на Rust**; сторонние плагины могут использовать другие языки через утверждённый IPC/SDK. Общая логика Connector/Plugin Host должна переиспользоваться между ОС, а платформенные способы обнаружения и IPC — изолироваться.
 
 Обязанности:
 
@@ -75,7 +75,7 @@ Core владеет реестром окружений и установок, �
 
 Первая четвёрка отдельно устанавливаемых пакетов: 'harnessport-dsh', 'harnessport-pi', 'harnessport-opencode', 'harnessport-codex'. Каждый находит **существующую** установку в выбранной среде, проверяет версию, использует штатные API/SDK/CLI или документированный read-only формат истории, перечисляет проекты и native sessions, сообщает capabilities, по возможности предоставляет live stream и отдаёт собственные ресурсы при отключении.
 
-DSH adapter использует уже проверенные SDK stdio bridge и web client v1 как исходную реализацию. Их нельзя удалять до покрытия эквивалентными регрессиями. Другие adapters не должны зависеть от DSH или OpenCode.
+Engine Adapters остаются язык-независимыми; первый DSH adapter может использовать существующий Node.js-код через процессный IPC. DSH adapter использует уже проверенные SDK stdio bridge и web client v1 как исходную реализацию. Их нельзя удалять до покрытия эквивалентными регрессиями. Другие adapters не должны зависеть от DSH или OpenCode.
 
 ### 3.4 Типы подключаемых интеграций
 
@@ -267,21 +267,21 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 4. Lease/ownership semantics для одновременной работы terminal + HarnessPort.
 5. Лицензия публичного проекта, semver/SDK policy, выбор CI без незапрошенного hosted runner.
 6. Детали выполнения локальных Docker/Podman sandbox, политика image trust и UX будущего интерфейса — отдельные решения; удалённые подключения — последующий этап.
-7. **Язык и packaging Core:** Rust/TypeScript/гибрид остаются на рассмотрении, см. [ADR-0002](docs/adr/0002-core-language-options.md). Не начинать перепись backend как будто Rust уже утверждён.
+7. **Язык Core утверждён:** Rust Core, базовые Environment Connectors и Docker/Podman Providers на Rust; язык-независимые Engine Adapters, см. [ADR-0002](docs/adr/0002-core-language-options.md). **Открыты** точные версии библиотек, упаковка runtime для JavaScript-адаптеров и результат ограниченного proof-of-concept; утверждение языка не разрешает кодовые изменения без R0 и implementation plan.
 
 ### 12.1 Согласованные и открытые решения владельца
 
-Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС и обязательная локальная контейнерная поддержка согласованы; выбор языка Core, Task semantics и tool provisioning ещё не утверждены.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
+Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС, обязательная локальная контейнерная поддержка и Rust Core с независимыми адаптерами согласованы; Task semantics и tool provisioning ещё не утверждены.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
 
 | Решение | Предлагаемый вариант для первого релиза | Что изменится при ином выборе |
 |---|---|---|
 | Где запускается Core? | **СОГЛАСОВАНО: portable Core Windows/Linux/macOS, Windows-first deployment.** WSL подключается как Linux-окружение через Connector по требованию; macOS и native Linux — обязательные локальные платформы v2 | Это меняет исходный WSL-first план: требуются portable packaging, платформенный discovery/IPC и реальные macOS/Linux tests; не означает автоматического доступа к Mac по сети |
 | Контейнеры? | **СОГЛАСОВАНО: локальный Docker/Podman как вариант развёртывания Core, изолированного запуска агентов и opt-in подключения уже существующих контейнеров с агентами**, с provider abstraction для других runtimes | Container discovery безопасен и пассивен; sandbox требует отдельной policy, images, mounts/secrets/network и измеримых security gates |
-| На чём реализовать Core? | **ПРЕДЛОЖЕНИЕ:** Rust Core и язык-независимые Engine Adapters (существующий DSH Node transport сохраняется через IPC); детали в ADR-0002 | Альтернативы: полный TypeScript/Node.js или полный Rust. Нужны решение владельца и ограниченный proof-of-concept |
+| На чём реализовать Core? | **СОГЛАСОВАНО:** Rust Core, базовые Environment/Runtime компоненты на Rust, язык-независимые Engine Adapters; существующий DSH Node transport сохраняется до проверенной миграции (ADR-0002) | Полностью TypeScript и полностью Rust рассматривались, но не выбраны; реализации нужен отдельный R1 plan и ограниченный proof-of-concept |
 | Что значит «передавать инструменты» в R7? | Сначала **наблюдение и нормализация** tool.call/tool.result, approvals и статусов. Контракт capabilities для активного подключения MCP/tools заложить сейчас, реализацию с выдачей прав — отдельным security gate | Активное предоставление инструментов агентам сразу потребует MCP hosting, policy/permissions и изоляцию |
 | Что такое Task в первом Backend API? | **Один явный запуск/ход агента** с taskId, sessionRef, requestId, состоянием, логом, result/cancel. Длительные цели, несколько ходов и orchestration — более высокий Goal/Workflow layer позднее | Multi-turn Task с самого начала усложнит persistence, retries и ownership |
 
-До ответа владельца эти варианты нельзя трактовать как утверждённую реализационную базу.
+Только **Task и активная выдача tools/MCP** в этой таблице остаются предложениями; их нельзя трактовать как утверждённую реализационную базу без ответа владельца.
 
 ## 13. Порядок согласования
 
