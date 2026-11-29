@@ -1,6 +1,6 @@
 # HarnessPort v2 — план разработки
 
-**Статус: PROPOSED, не утверждён к исполнению.** 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
+**Статус: PROPOSED, не утверждён к исполнению.** 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Правила AI-исполнителя: [AGENTS.md](AGENTS.md). Участие разработчиков: [CONTRIBUTING.md](CONTRIBUTING.md). Реестр решений: [docs/adr/README.md](docs/adr/README.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
 
 ## 0. Зафиксированное направление
 
@@ -38,11 +38,15 @@ R3–R5 могут идти независимо после общего кон�
 
 - [x] Проверить актуальный HEAD, дерево, основные модули и тесты (read-only).
 - [x] Зафиксировать архитектурные расхождения и зоны риска в ревизии.
+- [x] Подготовить в draft PR `README.md`, `AGENTS.md`, `CONTRIBUTING.md` и ADR с явно отмеченными открытыми решениями.
 - [ ] Принять SPEC v2, перечень KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE.
 - [ ] Утвердить последовательность внедрения, не изменяя исполняемый код.
+- [ ] Утвердить ADR-0002 (язык Core) и ADR-0003 (границы Task/tools); проектные рекомендации не считать решениями.
 - [ ] После утверждения разработать детальный implementation plan.
 
 ### R1 — Core + Plugin SDK contract (без нового UI)
+
+**Предусловие:** утверждённое R0 и решение по ADR-0002. Не создавать Rust workspace или новый Node Core только потому, что вариант языка предложен в переписке.
 
 - [ ] Определить типы Environment, EngineInstallation, Project, SessionRef, Task, Capability, Event.
 - [ ] Ввести обязательный capability negotiation и error codes.
@@ -136,4 +140,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope и обязательные локальные Docker/Podman согласованы; открыты scope tool provisioning и минимальная семантика Task (см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope и обязательные локальные Docker/Podman согласованы; открыты язык Core (ADR-0002), scope tool provisioning и минимальная семантика Task (ADR-0003) (см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
