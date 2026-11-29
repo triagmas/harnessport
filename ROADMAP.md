@@ -5,7 +5,7 @@
 ## 0. Зафиксированное направление
 
 - Платформа класса C: окружения, агенты, задачи, сессии.
-- В первую очередь два независимых слоя: **Environment Layer (Windows, Linux, macOS; WSL как Linux-окружение)** и **Engine Layer (DSH, Pi, OpenCode, Codex)**. Core переносим между этими ОС, первоначальный deployment — Windows.
+- В первую очередь два независимых слоя: **Environment Layer (Windows, Linux, macOS; WSL как Linux-окружение)** и **Engine Layer (DSH, Pi, OpenCode, Codex)**. **Утверждённый стек: Rust Core и базовые Environment/Runtime компоненты на Rust, язык-независимые Engine Adapters** (ADR-0002). Core переносим между этими ОС, первоначальный deployment — Windows.
 - Отдельные opt-in Engine Adapter плагины и, при необходимости, opt-in Live Bridge. Нативные агенты должны продолжать самостоятельную работу.
 - Новый **Frontend — позднее**, после отдельного UX-согласования. Core API, события, tools, approvals и tasks интерфейс уже должны предоставлять.
 - macOS и native Linux входят в обязательный локальный scope v2 (проверки на реальных ОС), хотя первый интеграционный стенд — Windows + WSL.
@@ -41,12 +41,13 @@ R3–R5 могут идти независимо после общего кон�
 - [x] Подготовить в draft PR `README.md`, `AGENTS.md`, `CONTRIBUTING.md` и ADR с явно отмеченными открытыми решениями.
 - [ ] Принять SPEC v2, перечень KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE.
 - [ ] Утвердить последовательность внедрения, не изменяя исполняемый код.
-- [ ] Утвердить ADR-0002 (язык Core) и ADR-0003 (границы Task/tools); проектные рекомендации не считать решениями.
+- [x] Утвердить ADR-0002: Rust Core + язык-независимые адаптеры; решение архитектурное, код ещё не разрешён.
+- [ ] Утвердить ADR-0003 (границы Task/tools); проектные рекомендации не считать решениями.
 - [ ] После утверждения разработать детальный implementation plan.
 
 ### R1 — Core + Plugin SDK contract (без нового UI)
 
-**Предусловие:** утверждённое R0 и решение по ADR-0002. Не создавать Rust workspace или новый Node Core только потому, что вариант языка предложен в переписке.
+**Предусловие:** утверждённое R0 и отдельный implementation plan/Issue. ADR-0002 уже утверждает Rust Core; он сам по себе не разрешает создавать Rust workspace, устанавливать зависимости или переписывать работающий Node daemon.
 
 - [ ] Определить типы Environment, EngineInstallation, Project, SessionRef, Task, Capability, Event.
 - [ ] Ввести обязательный capability negotiation и error codes.
@@ -140,4 +141,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope и обязательные локальные Docker/Podman согласованы; открыты язык Core (ADR-0002), scope tool provisioning и минимальная семантика Task (ADR-0003) (см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. Открыты scope tool provisioning и минимальная семантика Task (ADR-0003; см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
