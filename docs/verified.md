@@ -861,8 +861,8 @@ cookie → WebSocket демона → сообщения ровно как у `f
 Результат строгой проверки (ждём не первую дельту, а финальный кадр): события
 `agent/inbox/spliced`, `turn/start`, `step/start`, `system/message`,
 `user/message`, `request/header`, `request/context`, `session/title`; затем
-**финальный `assistant/message`** с текстом «работает.» (9 символов) и
-завершение хода (`turn/end` или `web_end`) — всё за 4 секунды. Черновик
+**финальный `assistant/message`** (9 символов, точное совпадение текста проба
+не проверяла) и завершение хода (`turn/end` или `web_end`) — всё за 4 секунды. Черновик
 `assistant-stream` тоже был (9 символов), но вердикт выносится по финальному
 кадру и закрытию хода.
 
