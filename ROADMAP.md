@@ -42,7 +42,8 @@ R3–R5 могут идти независимо после общего кон�
 - [ ] Принять SPEC v2, перечень KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE.
 - [ ] Утвердить последовательность внедрения, не изменяя исполняемый код.
 - [x] Утвердить ADR-0002: Rust Core + язык-независимые адаптеры; решение архитектурное, код ещё не разрешён.
-- [ ] Утвердить ADR-0003 (границы Task/tools); проектные рекомендации не считать решениями.
+- [x] Утвердить модель Task в ADR-0003: один запрос/запуск, Session — нативный диалог, Goal/Workflow — будущая композиция.
+- [ ] Утвердить tools/MCP provisioning в ADR-0003; эта часть остаётся Proposed.
 - [ ] После утверждения разработать детальный implementation plan.
 
 ### R1 — Core + Plugin SDK contract (без нового UI)
@@ -95,7 +96,7 @@ R3–R5 могут идти независимо после общего кон�
 - [ ] Ресурсы environments/engines/projects/sessions/tasks/models/tools/approvals/questions, а также runtimes/containers/execution-profiles.
 - [ ] Версионирование API, stream replay/cursor, typed errors, permissions.
 - [ ] Headless сценарий «выбрать среду → движок → проект → нативную сессию → открыть историю → подписаться → отправить/отменить (если поддержано)».
-- [ ] Task lifecycle и журналы; запрет на смешение model/tool/approval с чужой сессией. Предложение (не утверждено): один Task = один явный запуск/ход, multi-turn Goal позже.
+- [ ] Task lifecycle и журналы; запрет на смешение model/tool/approval с чужой сессией. **Утверждено:** один Task = один пользовательский запрос на выполнение (возможны многие внутренние шаги), Session = нативный диалог, multi-task Goal/Workflow позже. Не создавать фиктивную Task для наблюдаемого native terminal-run.
 - [ ] Нормализованные tool.call/tool.result и approvals для UI; активное предоставление MCP/tools агентам — отдельный permission/security gate, пока не утверждено владельцем.
 
 **Gate:** headless API client проходит весь сценарий; дизайн экранов пока не требуется.
@@ -141,4 +142,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. Открыты scope tool provisioning и минимальная семантика Task (ADR-0003; см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. **Семантика Task утверждена** (ADR-0003). Открыт только scope активного tool/MCP provisioning (ADR-0003; см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
