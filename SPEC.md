@@ -1,257 +1,239 @@
-# HarnessPort — спецификация
+# HarnessPort v2 — архитектурная спецификация
 
-## 1. Что делаем
+**Статус: DRAFT / FOR REVIEW.** Дата: 2026-11-29. Исходная база: master @ a154c85. Исполняемая версия остаётся **0.1.0** — документ описывает проект v2, а не уже готовую реализацию.
 
-Свой интерфейс над DeepSeek Harness, работающим в WSL. Три независимых слоя,
-каждый обновляется отдельно:
+Ревизия исходников и миграционные решения: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторические испытания: [docs/verified.md](docs/verified.md).
 
-    фронтенд  ──WS──▶  демон-шлюз  ──stdio JSON-RPC──▶  DSH в профиле harnessport
+## 1. Цель и границы
 
-DSH не патчится. Фронтенд не знает про DSH. Демон — единственный, кто знает оба.
+HarnessPort — независимая платформа обнаружения и управления уже установленными AI coding agents, окружениями, проектами, нативными сессиями и задачами. Движки сохраняют свои установки, конфигурации, учётные данные и собственную историю. HarnessPort не становится обязательным исполнителем и не требует OpenCode в качестве посредника.
 
-## 2. Границы
+**Главный сценарий:** пользователь работает в Pi/DSH/OpenCode/Codex из штатного терминала или приложения; HarnessPort находит их в разрешённых окружениях, показывает реальные проекты и диалоги, позволяет просматривать, возобновлять и (когда это поддерживается) взаимодействовать с одной живой сессией из нескольких интерфейсов.
 
-Входит (статус на 2026-11-24):
-- вход в аккаунт провайдера, показ лимитов (5 часов / неделя / месяц) —
-  **не сделано**: в DSH 0.2.2-rc.3 нет API таких окон. Аккаунт даёт OAuth-грант,
-  профиль, баланс кошелька и уведомления; usage — веб-страница
-  platform.deepseek.com/usage, не RPC. Токен Chat Completions лимитов не даёт;
-- выбор модели во фронтенде, передача ровно одного id дальше — сделано;
-- собственный магазин плагинов фронтенда — сделано;
-- каталог backend-плагинов DSH (host-часть) — сделано (генератор + UI).
+Цель — полноценная платформа (агенты, окружения, задачи), но реализация поэтапная. **Первая фаза — Windows + WSL и четыре движка: DSH, Pi, OpenCode, Codex.** Они установлены у владельца, но конкретные версии и доступные API ещё требуется проверить. Claude Code не входит в первый этап. Docker и удалённые серверы предусматриваются контрактом, но выполняются позже. Внешний вид и настройка фронтенда обсуждаются отдельно; сейчас готовится только API для него.
 
-Не входит:
-- правка установки DSH и его node_modules
-- DSH client-плагины в своём UI (см. §9)
-- многопользовательский режим, удалённый доступ
+## 2. Неприкосновенные принципы
 
-## 3. Проверенные факты
+1. **No forced install.** Платформа не устанавливает и не обновляет движки без отдельного согласия.
+2. **Native source of truth.** Оригинальная история остаётся у агента. Core хранит ссылки и служебные метаданные; импорт-копия не выдаётся за подключение к живой сессии.
+3. **Standalone PASS.** Pi, DSH, OpenCode и Codex работают без HarnessPort, после удаления адаптера и при его сбое.
+4. **Independent plugins.** Каждый Engine Adapter ставится отдельно. Дополнительный Bridge внутри агента — необязателен, с явным согласием.
+5. **Capability negotiation.** Просмотр, возобновление, live attach, отправка, отмена, approvals, модели и инструменты — отдельные возможности; недоступные операции честно маркируются.
+6. **Multi-view, safe control.** Много наблюдателей допустимы. Несколько одновременно отправляющих клиентов — только при штатной поддержке; иначе один controller/lease и read-only observers.
+7. **Frontend isolation.** UI знает только публичный Core API и нормализованные события, а не внутренние протоколы DSH/Pi/OpenCode/Codex.
+8. **Environment identity.** Идентификатор сессии всегда включает среду и установку движка, чтобы одинаковые native ID не смешивались.
+9. **Reversible.** Подключение не переписывает нативные файлы сессий, не патчит бинарники и не скрывает ошибки совместимости.
+10. **Evidence gates.** Этап считается сделанным лишь с воспроизводимыми проверками и явными ограничениями.
 
-Установка: ~/.local/lib/node_modules/@deepseek-ai/dsh, версия 0.2.2-rc.3
-Node: v22.23.5, pnpm 10.34.9
-Профили: ~/.dsh/profiles/<имя>  (есть web, headless, harnessport; прежнее имя dsh-wsl работает как алиас)
+## 3. Целевая архитектура
 
-Шаблоны профилей (из dsh-official-bundles, PROFILE_TEMPLATES):
-  acp          = [dsh-base, dsh-acp-app]
-  web          = [dsh-base, dsh-web-app]
-  headless     = [dsh-base, dsh-headless]
-  sdk          = [dsh-base, dsh-sdk-app]
-  sdk-minimal  = [dsh-sdk-minimal]
+~~~text
+Future customizable Frontend — отдельный этап
+                  |
+        Public Core API + Event Stream (versioned)
+                  |
+  HarnessPort Core: registry, sessions, tasks,
+                    approvals, tools, capabilities
+                  |
+       Environment Layer (Windows/WSL first)
+                  |
+     Isolated Engine Plugin Host (in environment)
+                  |
+         DSH | Pi | OpenCode | Codex
+                  |
+       Native API / optional Live Bridge
+~~~
 
-Создание своего профиля из шаблона (не штатного имени):
-  dsh --profile harnessport --from-default-profile sdk
-Установка в имя штатного профиля с --from-default-profile отклоняется.
+### 3.1 Core / Control Plane
 
-SDK wire protocol (dsh-sdk-protocol, newline-delimited JSON-RPC 2.0 по stdio):
-  клиент → сервер: initialize, session/prompt, session/query, session/resume,
-                   session/wait, session/working-directory/get,
-                   session/working-directory/set, shutdown
-  сервер → клиент: approval/request, user-question/ask, user-question.cancelled,
-                   session.event, session.status, session.query.completed,
-                   subagent.started, subagent.finished
+Core владеет реестром окружений и установок, стабильной адресацией проектов/сессий, маршрутизацией запросов, разрешениями, задачами, обработкой событий и восстановлением подписок. **Core не парсит нативный JSONL/SQLite или wire-протокол конкретного движка** — это ответственность адаптера. Core сохраняет собственный registry, настройки и cursors, но не копирует без нужды полные приватные диалоги. Точный persistent store выбирается на этапе реализации.
 
-InitializeParams: cwd, provider, model, reasoningEffort?, maxTokens?,
-                  approvalRequests?, capabilities.userQuestions?
+### 3.2 Environment Layer
 
-Транспорт: JsonRpcLineTransport вендорен как JS в daemon/src/transport.mjs
-(MIT, transport.LICENSE), VENDORED_FROM = 0.2.2-rc.3. При старте демон сверяет
-`dsh --version` с этой константой; несовпадение → FATAL и exit 1.
+Абстракция вычислительной среды. Сначала типы 'windows-host' и 'wsl-distro', затем 'linux-host', 'container', 'remote-host'.
 
-ВНИМАНИЕ: npm-версия @deepseek-ai/dsh-sdk-protocol = 0.0.1-rc.1,
-установленная = 0.2.2-rc.3. Ставить из npm нельзя — типы разойдутся с рантаймом.
+Обязанности:
 
-Модель должна быть объявлена в конфиге профиля. Иначе pi-ai бросает
-UNKNOWN_MODEL на resolveCallConfig; демон показывает это явным кодом
-`UNKNOWN_MODEL` (текст pi-ai: «has no configured model»).
+- обнаружение только разрешённых локальных окружений, их состояния и stable environmentId;
+- определение доступных executables/processes/services, версий и корней конфигурации **без публикации секретов**;
+- запуск изолированного plugin-host или подключение к нему; отдельные статусы installed/running/reachable/authenticated;
+- environment-aware сопоставление Windows/WSL путей, без ошибочного склеивания одинаковых каталогов разных сред;
+- восстановление связи, сообщение об offline, scope команд по environmentId.
 
-Роль инструкции (pi-ai, openai-completions):
-  instructionRole = model.reasoning && compat.supportsDeveloperRole
-                    ? "developer" : "system"
-  detectCompat для незнакомого baseURL даёт supportsDeveloperRole = true.
-  reasoning наследуется из base?.reasoning при совпадении с каталожной записью;
-  без каталожного совпадения и без reasoningEfforts — false.
-  Наблюдённая роль в перехваченном теле — system.
+**Ограничения первой фазы:** только выбранные Windows/WSL; никакого сканирования LAN/Internet и автоматических изменений native config. Контракт не должен предполагать общую файловую систему или localhost для будущих удалённых узлов.
 
-Гейтвей: на запуск генерируется секрет, ребёнку уходит через HARNESSPORT_GW_KEY (и старое DSH_WSL_GW_KEY);
-POST /v1/chat/completions принимает только точный `Bearer <секрет>`, иначе 401
-и апстрим не вызывается. Клиентский Authorization не пробрасывается.
+### 3.3 Engine Layer
 
-Сессия: демон переиспользует sessionId между WS-подключениями; reload UI
-не создаёт новую сессию. Pending approval переживает замену сокета: демон
-переносит его до destroy, UI склеивает повтор по approvalId.
+Первая четвёрка отдельно устанавливаемых пакетов: 'harnessport-dsh', 'harnessport-pi', 'harnessport-opencode', 'harnessport-codex'. Каждый находит **существующую** установку в выбранной среде, проверяет версию, использует штатные API/SDK/CLI или документированный read-only формат истории, перечисляет проекты и native sessions, сообщает capabilities, по возможности предоставляет live stream и отдаёт собственные ресурсы при отключении.
 
-Замеры плагинов (scope @deepseek-ai установки): 91 пакет с dsh.client,
-20 с dsh.bundle.patch без dsh.client. По всему дереву ранее: 246 без client,
-22 с bundle, из них 2 с client.
+DSH adapter использует уже проверенные SDK stdio bridge и web client v1 как исходную реализацию. Их нельзя удалять до покрытия эквивалентными регрессиями. Другие adapters не должны зависеть от DSH или OpenCode.
 
-Лимиты: в dsh-deepseek-account 0.2.2-rc.3 API окон 5ч/нед/мес отсутствует.
-Доступны getState (status + links.usageUrl), getProfile, getBalance
-(кошельки recharge/bonus), getNotifications; usage — внешняя страница
-platform.deepseek.com/usage. Это Host-сервис для web UI; SDK-профиль его RPC
-не отдаёт, поэтому демон не может запросить баланс через текущий контракт.
+### 3.4 Два типа плагинов
 
-headless --json (для справки, не используем как основу):
-  флаги: --json, --session-id, --permission-mode, --approval-policy, --add-dir
-  события: session, status(turn_start/step_start/step_end/turn_end), thinking,
-           text, tool_call, tool_result, final, error
-  лимиты: строка события 8 КиБ, строка целиком 32 КиБ, final без лимита
-  ОГРАНИЧЕНИЕ: одна задача за запуск, без интерактивного продолжения,
-               живого канала approval нет.
+| Тип | Где ставится | Назначение | Обязательность |
+|---|---|---|---|
+| Engine Adapter | В plugin-host HarnessPort для выбранной среды | Discovery, история, native API | Только для нужного движка |
+| Live Bridge | В штатный extension mechanism движка или sidecar | Двусторонний live attach, если штатный API недостаточен | Строго необязателен; согласие отдельно |
 
-## 4. Гипотезы — итог
+Bridge не заменяет исполняемые файлы движка и не редактирует его внутренний код/управляемую историю. Установка фиксирует точные изменения, тестирует отключение, поддерживает rollback и fail-open. Без Bridge движок остаётся доступен с меньшими capabilities.
 
-| Гипотеза | Результат | Доказательство |
+## 4. Доменная модель
+
+| Сущность | Стабильные поля | Назначение |
 |---|---|---|
-| профиль harnessport поднимается и отвечает на initialize | да | docs/verified.md, этап 0 |
-| handshake с фиктивным apiKeyEnv проходит | да | этап 0, initialize + prompt |
-| models: [{id}] принимается без name/contextWindow | да | этап 1, dump-config |
-| реальное тело совпадает со статическим разбором | да | перехват 52 305 байт |
-| мёртвая client-половина не мешает host-части | **не проверена** | фильтр `dsh.client` исключает смешанные пакеты; загрузка host-части без client не тестировалась |
+| Environment | environmentId, type, locator, state, capabilities | Машина, WSL-дистрибутив, позже контейнер/сервер |
+| EngineInstallation | environmentId, engineId, installationId, executable, version, state | Конкретная копия движка |
+| EngineAdapter | adapterId, apiVersion, version, compatibility, permissions | Установленный плагин |
+| Project | projectId, environmentId, nativePath, engineRefs | Рабочий проект внутри среды |
+| SessionRef | environmentId, installationId, nativeSessionId, projectId, mode, state | Ссылка на нативный диалог, не его копия |
+| Task | taskId, environmentId, engineRef, sessionRef?, state, timestamps, outcome | Платформенная единица работы |
+| Capability | name, supported, reason?, limits? | Возможность конкретного адаптера |
+| Event | eventId, streamId, seq/cursor, at, type, subjectRef, payload | Сообщение для всех клиентов |
 
-Гипотеза о смешанных пакетах остаётся открытой: этап 5 проверял только
-отбор backend-only пакетов (у которых `dsh.client` нет вовсе).
+Нативные пути и ID используются без потери смысла и только в своём environment scope. Один и тот же path из Windows и WSL требует явного mapper, а не автоматического объединения сессий.
 
-## 5. Аутентификация
+## 5. Plugin SDK v1 — проект интерфейса
 
-Реализовано в daemon/src/server.mjs:
+### 5.1 Упаковка и разрешения
 
-1. демон слушает 127.0.0.1 явно (listen(port, "127.0.0.1"))
-2. при старте генерирует токен, пишет в файл 0600
-3. печатает URL с ?token=... (открытие браузера — вручную)
-4. GET / с верным токеном → HttpOnly SameSite=Strict cookie → 302 на чистый URL
-5. WebSocket аутентифицируется cookie; Origin сверяется целиком, не по префиксу;
-   sec-fetch-site: cross-site отклоняется
-6. только после успешной аутентификации демон спавнит dsh --profile harnessport
+Целевая форма отдельного манифеста (детали диапазонов версий ещё не утверждены):
 
-Почему cookie, а не заголовок: браузерный WebSocket API не позволяет задать
-произвольный заголовок при рукопожатии.
+~~~json
+{
+  "id": "harnessport-pi",
+  "kind": "engine-adapter",
+  "version": "0.1.0",
+  "sdkApi": "1",
+  "engine": "pi",
+  "entry": "adapter.mjs",
+  "permissions": ["process.inspect", "session.read"]
+}
+~~~
 
-Права агента по умолчанию workspace-write. Расширение — только через
-approval/request, который пользователь видит в интерфейсе.
+Финальная schema должна определять engine compatibility, capabilities, API version, permissions, source/author и version range. Scoped permissions: environment.inspect, process.inspect, session.read, session.watch, session.send, process.start-stop, tool.observe, approval.respond, fs.read:scoped, network:scoped. Расширение прав — только по явному подтверждению.
 
-Никогда: bind на IP WSL как обход localhostForwarding; токен в query для WS.
+Сторонние адаптеры исполняются отдельно от Core с лимитами, проверенными IPC, таймаутами и типизированными ошибками. Падение одного адаптера не приводит к завершению Core или нативного агента. Механизм подписей/каталога/автоматического обновления — открытое решение, не разрешение на незаметную установку.
 
-## 6. Контракты
+### 5.2 Предлагаемые операции
 
-### 6.1 демон ↔ DSH
-stdio, newline-delimited JSON-RPC 2.0. Демон — клиент, DSH — сервер.
-Спавн: dsh --profile harnessport
-Потоки: child.stdin ← запросы, child.stdout → ответы и уведомления.
-stdout DSH принадлежит только JSON-RPC (sdk-app это гарантирует).
+| Операция | Семантика |
+|---|---|
+| detect(environment) | Найти инсталляции, версии, статус и причины несовместимости |
+| getCapabilities(installation) | Сообщить поддерживаемые функции, ограничения и права |
+| listProjects(installation) | Перечислить native projects |
+| listSessions(project?, cursor?) | Перечислить native sessions с пагинацией |
+| getHistory(sessionRef, cursor?) | Прочитать историю без изменения оригинала |
+| watchSession(sessionRef, cursor?) | Подписаться на live events или ответить UNSUPPORTED |
+| resumeSession(sessionRef) | Возобновить исходную сессию, если поддерживается |
+| sendMessage(sessionRef, message, requestId) | Отправить в строго заданную native session с correlation |
+| cancel(sessionRef, requestId) | Отменить поддерживаемую операцию, не убивать чужой процесс |
+| respondApproval(approvalRef, decision) | Ответить на конкретный ожидающий запрос |
+| getModels() / getTools() | Доступные сведения движка, если API поддерживает |
+| dispose() | Закрыть только собственные соединения и ресурсы |
 
-### 6.2 демон ↔ фронтенд
-WebSocket, свой формат. Реализовано:
-  up:   prompt {text}, answer {approvalId, outcome}, model {model}, cancel
-  down: session {sessionId}, ready {pid, model, models}, limits {fiveHour, week,
-        month, account}, text, thinking, tool_call, tool_result,
-        approval_request, status, error, final
-Маппинг session.event → down-события живёт в демоне:
-  assistant/message → text, thinking; tool/call → tool_call;
-  tool/result → tool_result; turn/end → final; session.status → status.
+Не каждый адаптер обязан реализовать все операции. Унифицированные ошибки: NOT_INSTALLED, NOT_AUTHENTICATED, UNSUPPORTED, INCOMPATIBLE_VERSION, SESSION_NOT_FOUND, BUSY, DISCONNECTED, PERMISSION_REQUIRED, ENGINE_ERROR. Это **проект контракта**, подлежащий proof-of-concept на DSH/Pi; не выпускать его как стабильный SDK раньше контрактных тестов.
 
-### 6.3 демон ↔ апстрим (только тестовый маршрут)
-Реальный маршрут: DSH сам ходит к провайдеру `cliproxy` (proxy.zdeo.ru) с
-ключом `CLIPROXY_API_KEY` из окружения; демон в этом пути не участвует.
+Для сторонних разработчиков требуются формальные schemas/TypeScript types, mock adapter, validation, contract-test suite, документация и политика совместимости SDK.
 
-Тестовый маршрут: DSH ходит в демон (provider `dsh-wsl-gw`), демон — тонкий
-прокси к OpenAI Chat Completions:
-  POST /v1/chat/completions — принять, подставить ключ, пробросить SSE.
-  Путь /v1 у апстрима уже есть, поэтому у входящего он срезается.
-GET /v1/models НЕ реализуем: список моделей остаётся во фронтенде.
-Ключ апстрима задаётся только локально: HARNESSPORT_UPSTREAM_KEY или файл
-STATE/upstream.key с правами 0600 (иначе FATAL и exit 1). В чат, argv и
-репозиторий ключ не попадает.
-Проверено на моке; реальный вызов CLIProxy не проверен (ключа нет в окружении
-теста).
+## 6. Сессии и одновременное подключение
 
-## 7. Конфиг DSH
+### 6.1 Discovery → history → attach
 
-В ~/.dsh/profiles/harnessport/cordis.patch.yml (копия profiles/harnessport.patch.yml):
+1. Environment Layer определяет доступные установки, не изменяя их.
+2. Engine Adapter получает native project/session metadata и capabilities.
+3. Core создаёт SessionRef и индексирует метаданные; полная история запрашивается у источника.
+4. Frontend позже читает каталог, историю и поток через Core API.
+5. Если watch недоступен, показывается read-only history или честно помеченное обновление истории. Если доступен только import/fork, он не называется native live attach.
 
-- id: llm-pi-ai
-  config:
-    providers:
-      cliproxy:                        # реальный маршрут, тот же, что в профиле web
-        api: openai-completions
-        baseURL: https://proxy.zdeo.ru/v1
-        apiKeyEnv: CLIPROXY_API_KEY    # ключ из окружения, в чат не попадает
-        models: [gpt-6.2-sol]
-      dsh-wsl-gw:                      # только тесты: мок апстрима на демоне
-        api: openai-completions
-        baseURL: http://127.0.0.1:41800/v1
-        apiKeyEnv: HARNESSPORT_GW_KEY
-        models: [dsh-wsl-test]
+### 6.2 Live attach / multi-client
 
-По умолчанию демон поднимает provider cliproxy, model gpt-6.2-sol; тесты
-переопределяют HARNESSPORT_PROVIDER=dsh-wsl-gw и HARNESSPORT_MODEL=dsh-wsl-test.
+Целевое поведение: работающий в терминале Pi или иной агент остаётся живым; HarnessPort одновременно наблюдает прогресс, tool events и approvals, а при штатной поддержке отправляет сообщения в **ту же** сессию. Это **цель**, а не гарантированная возможность всех четырёх движков.
 
-Аккаунт DeepSeek (provider deepseek-account) проверен отдельным прогоном:
-initialize и listing моделей проходят, но запрос получает
-`402 Insufficient Balance` (`ACCOUNT_QUOTA`). Поэтому реальный маршрут —
-CLIProxy, а не публичный аккаунт.
+Несколько observers — да; несколько writers — только при подтверждённой engine-level поддержке. В остальных случаях один controller/lease, read-only остальные. Никогда не писать JSONL/SQLite параллельно в обход работающего агента.
 
-Если гейтвей требует system, но нужны уровни reasoning — ставить
-compat.supportsDeveloperRole: false, а не отказываться от reasoningEfforts.
+Повторное подключение должно восстановить stream/cursor, убрать дубли, не повторно отправить prompt без idempotency подтверждения, различать завершение хода и закрытие транспорта. Pending approvals/questions сохраняются до ответа или подтверждённой отмены.
 
-## 8. §8 решён: вариант A
+### 6.3 Модели, инструменты, подтверждения
 
-Решение (2026-11-23): статический список моделей в cordis.patch.yml.
-Демон не пишет в профиль DSH. Список для UI приходит из демона
-(HARNESSPORT_MODELS, по умолчанию gpt-6.2-sol) и обязан совпадать с профилем;
-дублирование осознанное. Смена модели перезапускает dsh (initialize привязан
-к модели на процесс), история при этом не переносится.
+Модель относится к **конкретному движку/сессии**, а не к не связанному SDK-процессу. Unsupported model switch даёт явную ошибку. Нормализуемые события: message.user, message.assistant.delta/final, thinking, tool.call, tool.result, approval.request/resolved, question.request/resolved, turn.start/end, task.status, session.status, error.
 
-## 9. Плагины: два независимых магазина
+Произвольные native payload допускаются только как диагностическое поле с явным scope, не как обязательная схема UI. Возможность передачи инструментов/MCP агенту — отдельная capability и отдельная проверка прав; не обходить sandbox/permissions native runtime.
 
-### Backend-каталог (DSH)
-Формат: index.json (format 1) + icons/, поля title, plugins[].name,
-plugins[].versions[] {version, source}, engines.dsh/node.
+## 7. Версионированный Core API для будущего UI
 
-В формате НЕТ поля client/host. Фильтр делает издатель индекса.
-Работающий механизм фильтра в UI — metadata.category и metadata.labels.
+Public API не должен зависеть от UI framework. Ресурсные группы (маршруты/сериализация окончательно определяются при контрактных тестах):
 
-Критерий отбора (реализован в tools/catalog.mjs):
-  1. есть dsh.bundle.patch
-  2. нет dsh.client
-  3. metadata.category = backend, labels = [no-ui]
-  4. engines.dsh и engines.node переносятся в индекс
+- environments: discover/list/status/connect;
+- engines: installations/adapters/capabilities;
+- projects: list/resolve;
+- sessions: list/history/watch/resume/send/cancel;
+- tasks: create/list/status/cancel/results (сам scheduler позже);
+- models, tools, approvals, questions;
+- events: stream с cursor/replay/heartbeat и schemaVersion.
 
-Замеры по установленному DSH: 91 пакет объявляет dsh.client, 20 — backend
-(bundle без client) в scope @deepseek-ai. Генератор проверен на фикстурах
-и на реальной установке: в индекс попадают ровно 20.
+Событие должно содержать protocolVersion, eventId, streamId, sequence/cursor, timestamp, environmentId, engineInstallationId, sessionId?, taskId?, type и typed payload. Core обязан передавать точную область действия команды, состояния offline/connecting/ready/working/waiting_approval/disconnected/failed, сведения о tool calls/results, approvals и детальные ошибки.
 
-Установка: dsh plugin --profile dsh-wsl add <пакет> (вручную; UI показывает
-команду, автоматизация — не сделана).
+Будущий UI будет настраиваемым (панели, плотность, темы, рабочие пространства), но **визуальная спецификация отложена**. Сейчас взаимодействие проверяется headless/API клиентом; старый frontend остаётся временным compatibility client. Нативные DSH/Pi/OpenCode/Codex события не просачиваются в публичную API-схему.
 
-Проверено только отбор backend-only пакетов. Загрузка host-части смешанного
-пакета (с `dsh.client`) без client-половины не проверялась: такие пакеты
-фильтр исключает, и в тестах они не участвуют.
+## 8. Безопасность
 
-### Frontend-каталог (свой)
-Свой формат: frontend/plugins/<id>/manifest.json
-  {id, name, version, description, compat.frontend, entry}
-Свой загрузчик в frontend/app.js: dynamic import, activate({mount}),
-установка в localStorage, снятие удаляет mount. Совместимость — по
-compat.frontend (^1.x). С DSH не связан ничем. Демо: hello.
+- На первом этапе Core доступен только на loopback. Открытие LAN/Internet и remote transport не включаются автоматически.
+- Сканирование только явно разрешённых сред и корней, без произвольного поиска по чужой сети или пользователям.
+- Штатные credentials остаются у движка. Токены, пароли, приватная история не попадают в журнал, UI event stream, PR или telemetry.
+- Команды исполняются с отдельными argv, без shell-конкатенации; на запуск, изменение установок, Bridge и расширение привилегий требуется согласие пользователя.
+- Подключение и отключение не меняют оригинальные сессии; падение plugin-host не прерывает уже работающий агент.
+- Существующие проверки секретов/OCR и local auth v1 сохраняются. Для Docker/remote сначала отдельная модель identity/authn/authz и защищённого транспорта, **потом** доступ извне.
 
-### Что проверено про конкретные плагины
-@mars-sea/dsh-commandcode-provider 0.19.0: dsh.bundle есть, dsh.client есть,
-  engines.node >=24.9 (наш 22.23.5 — не подходит), client требует react,
-  jsx-runtime, dsh-client-ui-primitives; RPC: remote.commandcode, credentials,
-  settings, prices, analytics, report
-dsh-opencode-go 0.4.7: dsh.bundle есть, dsh.client есть, engines.node
-  ^22.19.0 || >=24.0.0 (подходит); client требует react, jsx-runtime,
-  dsh-client-ui-primitives, dsh-client-store; RPC: remote.opencodeGoModels,
-  opencodeGoUsage, opencodeGoAccounts, opencodeGoAnalytics, credentials
+## 9. Совместимость с v1 и судьба компонентов
 
-Вывод: клиенты обоих зависят от RPC хоста, но это не доказывает
-неработоспособность клиента целиком. В нашей схеме client-половины не нужны.
+SDK stdio и web mux DSH — два транспорта одного будущего DSH adapter. Монолитный server.mjs выделяется в Core/API/adapters только после эквивалентных тестов. Legacy DSH_WSL_*, dsh-wsl profile/cookie и прочие алиасы не удалять без согласованного compatibility window.
 
-## 10. Открытые решения
+Сохраняются frontend/, frontend/plugins/hello, tools/catalog.mjs, profiles/, run.sh, packaging/, тесты, security scans, docs/verified.md и исторические скриншоты. Они могут перейти в legacy/test-only после полноценной замены, но не удаляются этим документом. Подробный KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE — в ревизии.
 
-1. Лимиты 5ч/нед/мес: API в DSH нет. Максимум — баланс кошелька через
-   OAuth-грант dsh-deepseek-account, но SDK-профиль этот RPC не отдаёт;
-   альтернатива — только ссылка на platform.deepseek.com/usage.
-2. Автоматизация установки backend-плагина из UI (сейчас команда dsh plugin).
-3. Перенос истории при смене модели (сейчас dsh перезапускается).
-4. Хранение токена реального аккаунта — файл 0600 или системный keyring.
+**Никакого разрешения на физическое удаление файлов, замену native credentials, профилей или истории это решение не даёт.** Дефекты v1 (версии/модели, mux lifecycle и др.) исправляются отдельно с reproduction/test. VERSION остаётся 0.1.0 до выпуска исполняемого v2.
+
+## 10. Не входит в первую реализацию
+
+- Дизайн нового frontend и mobile app; заимствование UX OpenChamber/T3/Paseo обсуждать отдельно.
+- Автоматическая установка/переустановка/настройка Pi, DSH, OpenCode, Codex.
+- Docker, SSH/remote, публичный URL, relay, multi-user auth.
+- Полноценный multi-agent scheduler до стабилизации session/adapter contracts.
+- Claude Code, платный hosted CI и незапрошенная публикация пакетов.
+- Массовая миграция нативных сессий, переписывание их формата, удаление legacy code.
+
+## 11. Контрольные критерии приёмки
+
+1. **Contract:** формальные schema/types для Environment/Engine/Session/Task, capability negotiation, events/error model; сторонний mock adapter проходит тесты без знания DSH.
+2. **Discovery:** в Windows + WSL найдены доступные среды и четыре движка, версии/права/статусы, без изменения native files.
+3. **History:** проекты и настоящие сессии каждого движка читаются в изолированном тесте; оригинальные файлы не модифицированы, native ID стабильны.
+4. **Attach:** для каждого движка документирован verified native live, verified optional Bridge live или честный fallback; нельзя обещать 4/4 live без доказательств.
+5. **Standalone:** после отключения адаптера/Bridge четыре исходных CLI работают, активные сессии и конфиги сохранены.
+6. **Core API:** headless клиент получает метаданные, историю, нормализованные events, tool calls, approvals, ошибки, reconnect и ограничения.
+7. **Compatibility:** существующие v1 регрессии воспроизводимы; новые изменения не удаляют рабочую функциональность, пока её замена не подтверждена.
+
+Каждый gate требует команды, exit code, версии среды и результат; тесты с реальными аккаунтами не должны касаться пользовательских задач без разрешения.
+
+## 12. Открытые решения
+
+1. Фактические версии и native attach API четырёх установленных движков, точные требования к Bridge.
+2. Реализация plugin-host/IPC и persistence, политика минимального кэша истории.
+3. Формат публичного пакета, проверка подписей и доверие к сторонним авторам.
+4. Lease/ownership semantics для одновременной работы terminal + HarnessPort.
+5. Лицензия публичного проекта, semver/SDK policy, выбор CI без незапрошенного hosted runner.
+6. Детали Docker/remote и UX будущего интерфейса — отдельные этапы.
+
+### 12.1 Три решения владельца, необходимые до implementation plan
+
+Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Следующие варианты — рекомендации, а не утверждённые решения.**
+
+| Решение | Предлагаемый вариант для первого релиза | Что изменится при ином выборе |
+|---|---|---|
+| Где запускается Core? | **WSL-first**, поскольку существующий Node daemon и DSH web уже там; Windows обнаруживается через отдельный environment connector. Windows-native Core — позднее | Windows-first потребует иной transport, packaging и доступ к Linux sessions |
+| Что значит «передавать инструменты» в R7? | Сначала **наблюдение и нормализация** tool.call/tool.result, approvals и статусов. Контракт capabilities для активного подключения MCP/tools заложить сейчас, реализацию с выдачей прав — отдельным security gate | Активное предоставление инструментов агентам сразу потребует MCP hosting, policy/permissions и изоляцию |
+| Что такое Task в первом Backend API? | **Один явный запуск/ход агента** с taskId, sessionRef, requestId, состоянием, логом, result/cancel. Длительные цели, несколько ходов и orchestration — более высокий Goal/Workflow layer позднее | Multi-turn Task с самого начала усложнит persistence, retries и ownership |
+
+До ответа владельца эти варианты нельзя трактовать как утверждённую реализационную базу.
+
+## 13. Порядок согласования
+
+Эта SPEC — дизайн для утверждения владельцем. После согласования составляется implementation plan, затем небольшие PR. Ни merge, ни удаление legacy кода, ни установки Bridge/движков документ автоматически не разрешает.
