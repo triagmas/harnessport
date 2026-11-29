@@ -19,6 +19,7 @@
 - По возможности безопасно наблюдать за живой сессией, возобновлять её и отправлять сообщения через подтверждённые engine capabilities. Live Bridge — отдельный opt-in.
 - Поддерживать Docker/Podman Runtime Providers, запуск новых задач в изолированных контейнерах и независимую работу нативных агентов.
 - Давать версионированный Core API/события будущему настраиваемому интерфейсу. Docker/remote и UI обсуждаются по собственным gates; удалённый доступ не включается автоматически.
+- **Утверждённый стек V2:** Rust Core, базовые Environment Connectors и Docker/Podman Runtime Providers на Rust; Engine Adapters — на любом языке через изолированный IPC. Существующий DSH Node transport сохраняется до проверенной замены ([ADR-0002](docs/adr/0002-core-language-options.md)).
 - Открыть язык-независимый Plugin SDK для адаптеров, Environment Connectors и Runtime Providers после проверки контрактов.
 
 См. [SPEC V2](SPEC.md), [ROADMAP V2](ROADMAP.md) и [архитектурные решения](docs/adr/README.md). На момент подготовки этих документов V2 обсуждается в отдельном **draft PR**, а `master` содержит исходные документы v1. Изменения V2 нельзя объявлять готовыми без соответствующих PR и тестов.
