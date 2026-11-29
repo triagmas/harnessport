@@ -10,7 +10,7 @@ HarnessPort — независимая платформа обнаружения
 
 **Главный сценарий:** пользователь работает в Pi/DSH/OpenCode/Codex из штатного терминала или приложения; HarnessPort находит их в разрешённых окружениях, показывает реальные проекты и диалоги, позволяет просматривать, возобновлять и (когда это поддерживается) взаимодействовать с одной живой сессией из нескольких интерфейсов.
 
-Цель — полноценная платформа (агенты, окружения, задачи), но реализация поэтапная. **Целевые локальные платформы v2 — Windows, Linux (включая дистрибутивы WSL) и macOS.** Первая проверяемая установка владельца — Windows + WSL; для macOS предусматривается отдельная реальная проверка, в том числе с участием пользователя Mac. **Первый набор Engine Adapters — DSH, Pi, OpenCode, Codex**, но поддержка конкретного движка на конкретной ОС подтверждается отдельно, а не предполагается автоматически. Четыре движка установлены у владельца, однако их версии и API ещё требуется проверить. Claude Code не входит в первый этап. Docker и удалённые серверы предусматриваются контрактом, но выполняются позже. Внешний вид и настройка фронтенда обсуждаются отдельно; сейчас готовится только API для него.
+Цель — полноценная платформа (агенты, окружения, задачи), но реализация поэтапная. **Целевые локальные платформы v2 — Windows, Linux (включая дистрибутивы WSL) и macOS.** Первая проверяемая установка владельца — Windows + WSL; для macOS предусматривается отдельная реальная проверка, в том числе с участием пользователя Mac. **Первый набор Engine Adapters — DSH, Pi, OpenCode, Codex**, но поддержка конкретного движка на конкретной ОС подтверждается отдельно, а не предполагается автоматически. Четыре движка установлены у владельца, однако их версии и API ещё требуется проверить. Claude Code не входит в первый этап. **Локальный контейнерный запуск обязателен для v2:** сначала Docker и Podman (если уже установлены), другие совместимые runtimes — через Provider SDK. Контейнер может изолировать запуск агента и, отдельно, использоваться для развёртывания Core; это разные сценарии. Удалённые серверы реализуются позднее. Внешний вид и настройка фронтенда обсуждаются отдельно; сейчас готовится только API для него.
 
 ## 2. Неприкосновенные принципы
 
@@ -25,6 +25,7 @@ HarnessPort — независимая платформа обнаружения
 9. **Reversible.** Подключение не переписывает нативные файлы сессий, не патчит бинарники и не скрывает ошибки совместимости.
 10. **Evidence gates.** Этап считается сделанным лишь с воспроизводимыми проверками и явными ограничениями.
 11. **Cross-platform first.** Core и Environment Connector проектируются переносимыми для Windows/Linux/macOS. WSL — Linux-окружение внутри Windows, а не отдельная четвёртая платформа; различаются host OS и environment instance.
+12. **Opt-in isolation.** Для нового запуска агент выбирает native или изолированное container environment; если совместимый контейнерный runtime доступен, безопасный sandbox — рекомендуемый вариант. Контейнеры не объявляются абсолютной защитой от скомпрометированного агента. Существующие native sessions продолжают работать напрямую и не мигрируют незаметно.
 
 ## 3. Целевая архитектура
 
@@ -39,6 +40,9 @@ Future customizable Frontend — отдельный этап
  Environment Connectors: Windows | Linux | macOS
    (WSL = Linux distro + WSL-specific transport)
                   |
+  Execution target: native | OCI container
+   (Docker/Podman Runtime Provider)
+                  |
      Isolated Engine Plugin Host (in environment)
                   |
          DSH | Pi | OpenCode | Codex
@@ -52,7 +56,7 @@ Core владеет реестром окружений и установок, �
 
 ### 3.2 Environment Layer
 
-Абстракция вычислительной среды. В целевом v2 поддерживаются локальные хосты 'windows-host', 'linux-host', 'macos-host'; WSL-дистрибутив — экземпляр Linux environment ('wsl-distro') с отдельной идентичностью, discovery и способом запуска из Windows. 'container' и 'remote-host' предусматриваются контрактом, но реализуются позже. Общая логика Connector/Plugin Host должна переиспользоваться между ОС, а платформенные способы обнаружения и IPC — изолироваться.
+Абстракция вычислительной среды. В целевом v2 поддерживаются локальные хосты 'windows-host', 'linux-host', 'macos-host'; WSL-дистрибутив — экземпляр Linux environment ('wsl-distro') с отдельной идентичностью, discovery и способом запуска из Windows. 'container' — обязательный локальный тип environment для v2 (Docker/Podman Provider); 'remote-host' предусматривается контрактом, но реализуется позже. Общая логика Connector/Plugin Host должна переиспользоваться между ОС, а платформенные способы обнаружения и IPC — изолироваться.
 
 Обязанности:
 
@@ -70,25 +74,38 @@ Core владеет реестром окружений и установок, �
 
 DSH adapter использует уже проверенные SDK stdio bridge и web client v1 как исходную реализацию. Их нельзя удалять до покрытия эквивалентными регрессиями. Другие adapters не должны зависеть от DSH или OpenCode.
 
-### 3.4 Два типа плагинов
+### 3.4 Типы подключаемых интеграций
 
 | Тип | Где ставится | Назначение | Обязательность |
 |---|---|---|---|
 | Engine Adapter | В plugin-host HarnessPort для выбранной среды | Discovery, история, native API | Только для нужного движка |
 | Live Bridge | В штатный extension mechanism движка или sidecar | Двусторонний live attach, если штатный API недостаточен | Строго необязателен; согласие отдельно |
+| Container Runtime Provider | В Environment Layer, с отдельными разрешениями | Обнаружение Docker/Podman, создание/подключение/завершение sandbox и контроль ограничений | Обязательный интерфейс v2; конкретный runtime не устанавливается автоматически |
 
 Bridge не заменяет исполняемые файлы движка и не редактирует его внутренний код/управляемую историю. Установка фиксирует точные изменения, тестирует отключение, поддерживает rollback и fail-open. Без Bridge движок остаётся доступен с меньшими capabilities.
+
+### 3.5 Контейнерный запуск и границы изоляции
+
+**Два независимых сценария:** (A) пользователь запускает сам HarnessPort Core внутри контейнера как вариант развёртывания; (B) Core/Connector запускает конкретную агентскую задачу в отдельном контейнере. **B — основной сценарий безопасности**, A сам по себе не изолирует агентов, запущенных вне этого контейнера. Вариант A не должен требовать монтирования всего пользовательского home или привилегированного доступа к хосту: для работы с нативными агентами нужен отдельный разрешённый Environment Connector.
+
+Локальные Runtime Providers v2: Docker и Podman. Различия API и платформенных реализаций скрыты за versioned provider contract; дополнительные OCI-совместимые контейнерные системы можно подключать позже, не изменяя Engine Adapter. Discovery runtime — read-only; создание image/container, pull и установка внутри него допускаются **только после явного выбора и подтверждения**. Платформа не ставит Docker/Podman и не изменяет host agents автоматически. В sandbox адаптер работает с агентом, доступным **внутри** контейнера; установка на хосте не объявляется автоматически доступной в image. Создаётся отдельная Environment/SessionRef identity, а не фиктивный live attach к исходной native session.
+
+По умолчанию новый sandbox получает непривилегированного пользователя, минимальные capabilities, ограничения CPU/RAM/PIDs, ephemeral writable layer, контролируемые mounts и отсутствие Docker/Podman socket внутри агентского контейнера. Только согласованный workspace разрешается писать; полный `$HOME`, системные директории и хранилища credentials нельзя монтировать по умолчанию. Сетевой egress (включая LLM provider), доступ к secrets, host devices/GPU и запись в рабочее дерево — отдельно выбираемые права. Если runtime не обеспечивает выбранное ограничение, запуск блокируется или явно переходит в менее защищённый профиль **только с подтверждением**, а не имитирует sandbox.
+
+Core и Environment Connector хранят разрешения и журнал решений; управление контейнерным daemon/socket остаётся в доверенном Runtime Provider, не передаётся агенту. Важно: контейнеры разделяют ядро хоста и **не гарантируют полной изоляции** от враждебного кода; для более сильной модели угроз позднее может понадобиться VM-based isolation. Удаление sandbox и очистка его собственных данных не удаляют разрешённые исходные проекты и нативные сессии.
 
 ## 4. Доменная модель
 
 | Сущность | Стабильные поля | Назначение |
 |---|---|---|
-| Environment | environmentId, type, hostOs, locator, state, capabilities | Windows/Linux/macOS хост или WSL-дистрибутив как Linux instance; позже контейнер/сервер |
+| Environment | environmentId, type, hostOs, locator, state, capabilities | Windows/Linux/macOS хост, WSL-дистрибутив или локальный контейнер как отдельный environment; удалённый сервер позже |
 | EngineInstallation | environmentId, engineId, installationId, executable, version, state | Конкретная копия движка |
 | EngineAdapter | adapterId, apiVersion, version, compatibility, permissions | Установленный плагин |
 | Project | projectId, environmentId, nativePath, engineRefs | Рабочий проект внутри среды |
 | SessionRef | environmentId, installationId, nativeSessionId, projectId, mode, state | Ссылка на нативный диалог, не его копия |
-| Task | taskId, environmentId, engineRef, sessionRef?, state, timestamps, outcome | Платформенная единица работы |
+| Task | taskId, environmentId, engineRef, sessionRef?, executionProfileId?, state, timestamps, outcome | Платформенная единица работы с явно выбранным native/sandbox target |
+| ExecutionProfile | profileId, mode, runtimeRef?, imageRef?, mounts, networkPolicy, limits, permissions | Воспроизводимые права и ограничения запуска |
+| ContainerInstance | environmentId, runtimeId, containerId, state, imageRef, profileId | Контейнер как отдельное окружение и область сессий |
 | Capability | name, supported, reason?, limits? | Возможность конкретного адаптера |
 | Event | eventId, streamId, seq/cursor, at, type, subjectRef, payload | Сообщение для всех клиентов |
 
@@ -114,7 +131,7 @@ Bridge не заменяет исполняемые файлы движка и �
 
 Финальная schema должна определять engine compatibility, capabilities, API version, permissions, source/author и version range. Scoped permissions: environment.inspect, process.inspect, session.read, session.watch, session.send, process.start-stop, tool.observe, approval.respond, fs.read:scoped, network:scoped. Расширение прав — только по явному подтверждению.
 
-Сторонние адаптеры исполняются отдельно от Core с лимитами, проверенными IPC, таймаутами и типизированными ошибками. Падение одного адаптера не приводит к завершению Core или нативного агента. Механизм подписей/каталога/автоматического обновления — открытое решение, не разрешение на незаметную установку.
+Runtime Provider имеет отдельный manifest kind и scoped permissions (`container.inspect`, `container.create`, `container.exec`, `container.stop`, `container.remove`) с подтверждением любых изменений. Сторонние адаптеры исполняются отдельно от Core с лимитами, проверенными IPC, таймаутами и типизированными ошибками. Падение одного адаптера не приводит к завершению Core или нативного агента. Механизм подписей/каталога/автоматического обновления — открытое решение, не разрешение на незаметную установку.
 
 ### 5.2 Предлагаемые операции
 
@@ -165,7 +182,8 @@ Bridge не заменяет исполняемые файлы движка и �
 
 Public API не должен зависеть от UI framework. Ресурсные группы (маршруты/сериализация окончательно определяются при контрактных тестах):
 
-- environments: discover/list/status/connect;
+- environments: discover/list/status/connect, включая локальные containers и host OS;
+- runtimes/containers/execution-profiles: detect/list, capabilities, launch/stop/status, sandbox policy и ограничения;
 - engines: installations/adapters/capabilities;
 - projects: list/resolve;
 - sessions: list/history/watch/resume/send/cancel;
@@ -184,7 +202,8 @@ Public API не должен зависеть от UI framework. Ресурсн�
 - Штатные credentials остаются у движка. Токены, пароли, приватная история не попадают в журнал, UI event stream, PR или telemetry.
 - Команды исполняются с отдельными argv, без shell-конкатенации; на запуск, изменение установок, Bridge и расширение привилегий требуется согласие пользователя.
 - Подключение и отключение не меняют оригинальные сессии; падение plugin-host не прерывает уже работающий агент.
-- Существующие проверки секретов/OCR и local auth v1 сохраняются. Для Docker/remote сначала отдельная модель identity/authn/authz и защищённого транспорта, **потом** доступ извне.
+- Существующие проверки секретов/OCR и local auth v1 сохраняются. Локальный Docker/Podman Provider имеет собственные узкие права и никогда не передаёт daemon socket или privileged mode агенту по умолчанию. Rootless, ограничения ресурсов, mounts, сеть и секреты проверяются фактически (не «по декларации»).
+- Для remote сначала отдельная модель identity/authn/authz и защищённого транспорта, **потом** доступ извне.
 
 ## 9. Совместимость с v1 и судьба компонентов
 
@@ -198,7 +217,7 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 
 - Дизайн нового frontend и mobile app; заимствование UX OpenChamber/T3/Paseo обсуждать отдельно.
 - Автоматическая установка/переустановка/настройка Pi, DSH, OpenCode, Codex.
-- Docker, SSH/remote, публичный URL, relay, multi-user auth.
+- Удалённые хосты и контейнеры, SSH/remote, публичный URL, relay, multi-user auth. **Локальные Docker/Podman и containerized execution Core/агентов входят в обязательный scope v2.**
 - Полноценный multi-agent scheduler до стабилизации session/adapter contracts.
 - Claude Code, платный hosted CI и незапрошенная публикация пакетов.
 - Массовая миграция нативных сессий, переписывание их формата, удаление legacy code.
@@ -212,6 +231,7 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 5. **Standalone:** после отключения адаптера/Bridge четыре исходных CLI работают, активные сессии и конфиги сохранены.
 6. **Core API:** headless клиент получает метаданные, историю, нормализованные events, tool calls, approvals, ошибки, reconnect и ограничения.
 7. **Compatibility:** существующие v1 регрессии воспроизводимы; новые изменения не удаляют рабочую функциональность, пока её замена не подтверждена.
+8. **Container sandbox:** обнаружены имеющиеся Docker/Podman (отсутствие обработано корректно), проверены отдельный sandbox агентской задачи и контейнерное развёртывание Core, ограниченные mounts/права/сеть/CPU/RAM, изоляция session IDs, безопасное завершение; проверено, что агент не получает socket/host credentials и standalone host engines не меняются. Гарантии реальной изоляции измеряются тестами, а не только настройками.
 
 Каждый gate требует команды, exit code, версии среды и результат; тесты с реальными аккаунтами не должны касаться пользовательских задач без разрешения.
 
@@ -222,15 +242,16 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 3. Формат публичного пакета, проверка подписей и доверие к сторонним авторам.
 4. Lease/ownership semantics для одновременной работы terminal + HarnessPort.
 5. Лицензия публичного проекта, semver/SDK policy, выбор CI без незапрошенного hosted runner.
-6. Детали Docker/remote и UX будущего интерфейса — отдельные этапы.
+6. Детали выполнения локальных Docker/Podman sandbox, политика image trust и UX будущего интерфейса — отдельные решения; удалённые подключения — последующий этап.
 
-### 12.1 Три решения владельца, необходимые до implementation plan
+### 12.1 Согласованные и открытые решения владельца
 
-Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core и перечень ОС согласованы; оставшиеся два варианта — рекомендации, ещё не утверждённые решения.**
+Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС и обязательная локальная контейнерная поддержка согласованы; оставшиеся два варианта — рекомендации, ещё не утверждённые решения.**
 
 | Решение | Предлагаемый вариант для первого релиза | Что изменится при ином выборе |
 |---|---|---|
 | Где запускается Core? | **СОГЛАСОВАНО: portable Core Windows/Linux/macOS, Windows-first deployment.** WSL подключается как Linux-окружение через Connector по требованию; macOS и native Linux — обязательные локальные платформы v2 | Это меняет исходный WSL-first план: требуются portable packaging, платформенный discovery/IPC и реальные macOS/Linux tests; не означает автоматического доступа к Mac по сети |
+| Контейнеры? | **СОГЛАСОВАНО: локальный Docker/Podman как вариант развёртывания Core и изолированного запуска агентов**, с provider abstraction для других runtimes | Container sandbox требует отдельной policy, images, mounts/secrets/network и измеримых security gates; не заменяет native engine discovery |
 | Что значит «передавать инструменты» в R7? | Сначала **наблюдение и нормализация** tool.call/tool.result, approvals и статусов. Контракт capabilities для активного подключения MCP/tools заложить сейчас, реализацию с выдачей прав — отдельным security gate | Активное предоставление инструментов агентам сразу потребует MCP hosting, policy/permissions и изоляцию |
 | Что такое Task в первом Backend API? | **Один явный запуск/ход агента** с taskId, sessionRef, requestId, состоянием, логом, result/cancel. Длительные цели, несколько ходов и orchestration — более высокий Goal/Workflow layer позднее | Multi-turn Task с самого начала усложнит persistence, retries и ownership |
 
