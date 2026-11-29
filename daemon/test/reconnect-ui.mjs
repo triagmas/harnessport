@@ -194,7 +194,14 @@ try {
   check('текст не задвоился', (await evaluate(`(document.getElementById('web-log').textContent.match(/альфа-бета/g) ?? []).length`)) === 1)
   check('запрос так и остался один', (await evaluate(`window.__sent().filter(m => m.type === 'web_prompt').length`)) === 1)
 } finally {
-  chrome?.kill()
+  // Сначала дожидаемся выхода Chrome: иначе он дописывает профиль и мешает rm.
+  if (chrome && chrome.exitCode === null) {
+    chrome.kill()
+    await Promise.race([
+      new Promise(resolve => chrome.once('exit', resolve)),
+      sleep(5000),
+    ])
+  }
   server.close()
   // Chrome не успевает отпустить файлы профиля: ждём и удаляем без падения.
   await sleep(500)
