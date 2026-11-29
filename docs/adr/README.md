@@ -8,7 +8,7 @@ ADR фиксируют **почему** принято решение, каки�
 |---|---|---|
 | [ADR-0001](0001-v2-platform-boundaries.md) | Платформа V2: окружения, агенты, контейнеры, native source of truth | Accepted (на уровне направления владельцем; документный PR ещё draft) |
 | [ADR-0002](0002-core-language-options.md) | Rust Core + язык-независимые адаптеры | Accepted — вариант C утверждён владельцем |
-| [ADR-0003](0003-task-and-tools-scope.md) | Семантика Task и полномочия инструментария | Partially Accepted — Task принят, tools/MCP открыты |
+| [ADR-0003](0003-task-and-tools-scope.md) | Task = запрос; Tools: R1–R5 наблюдение, R7 opt-in MCP provisioning | Accepted — оба решения утверждены владельцем |
 
 Исторические решения DeepSeek Harness UI v1 находятся в [../decisions.md](../decisions.md). Они не отменяются задним числом и не считаются универсальной архитектурой V2.
 
