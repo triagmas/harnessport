@@ -8,7 +8,8 @@
 - В первую очередь два независимых слоя: **Environment Layer (Windows, Linux, macOS; WSL как Linux-окружение)** и **Engine Layer (DSH, Pi, OpenCode, Codex)**. Core переносим между этими ОС, первоначальный deployment — Windows.
 - Отдельные opt-in Engine Adapter плагины и, при необходимости, opt-in Live Bridge. Нативные агенты должны продолжать самостоятельную работу.
 - Новый **Frontend — позднее**, после отдельного UX-согласования. Core API, события, tools, approvals и tasks интерфейс уже должны предоставлять.
-- macOS и native Linux входят в обязательный локальный scope v2 (проверки на реальных ОС), хотя первый интеграционный стенд — Windows + WSL. Docker/remote — следующие этапы, но без зависимости протоколов от общей файловой системы.
+- macOS и native Linux входят в обязательный локальный scope v2 (проверки на реальных ОС), хотя первый интеграционный стенд — Windows + WSL.
+- **Локальные контейнеры обязательны для v2**: Docker и Podman как отдельные Runtime Providers, native или sandboxed запуск задач на выбор, плюс контейнерное развёртывание Core. Другие OCI runtime — через расширяемый контракт. Remote — позже, без предположения общей файловой системы.
 - Публичный SDK для сторонних разработчиков после стабилизации контрактов, не после копирования UI OpenChamber или T3 Code.
 
 ## 1. Порядок и приёмка
@@ -19,16 +20,17 @@
 |---|---|---|---|
 | R0: Audit/Design | Ревизия v1, SPEC v2, migration inventory | Владелец проверил и утвердил документы; никакого удаления/изменения runtime | — |
 | R1: Core contracts | Типы, capabilities, events, ошибки, mock SDK | Независимый mock adapter проходит contract suite и безопасно деградирует при unsupported | R0 |
-| R2: Environment discovery | Windows/Linux/macOS Connectors, WSL Linux discovery/transport и plugin-host boundary | Windows + WSL E2E; реальные native Linux/macOS smoke/contract tests до v2 release; чужие файлы не затронуты | R1 |
+| R2: Environment discovery | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman discovery и plugin-host boundary | Windows + WSL E2E; Linux/macOS tests; локальные runtimes найдены без изменения их состояния | R1 |
 | R3: DSH adapter | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят | R1–R2 |
 | R4: Pi adapter | Обнаружение Pi и native session history | Проекты/диалоги, read-only history, capability-fenced resume/watch, Standalone PASS | R1–R2 |
 | R5: OpenCode + Codex | Отдельные адаптеры тех же контрактов | По каждому: detect, list, history; attach/fallback доказан независимо | R1–R2 |
 | R6: Live Attach/Bridge | Два интерфейса для одной сессии там, где API позволяет | Live events; без двойной записи; отключение Bridge не ломает CLI | R3–R5 |
 | R7: Task/Tools API | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
-| R8: Docker/Remote | Другие среды и защищённое подключение | Auth, identity, isolation, reconnection, no public exposure by default | R2–R7 |
+| R8a: Local Containers (v2 gate) | Docker/Podman Providers, отдельный sandbox для задач, контейнерный Core | Native/container modes; проверка mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
+| R8b: Remote (later) | SSH/remote hosts, remote containers, relay | Auth, identity, isolation, reconnection, no public exposure by default | R8a |
 | R9: New Frontend | Отдельная UX-концепция и настраиваемый UI | Дизайн утверждён, API integration tests и визуальная приёмка | R1–R7; UX согласовывается отдельно |
 
-R3–R5 могут идти независимо после общего контрактного gate и Windows+WSL подэтапа R2, но не должны параллельно менять общий SDK без ревью. Native Linux/macOS валидация R2 обязательна до v2 release, а не блокирует начальную разработку четырёх адаптеров в Windows/WSL. R9 не обязан ждать полноценного remote R8, если local API стабильный.
+R3–R5 могут идти независимо после общего контрактного gate и Windows+WSL подэтапа R2, но не должны параллельно менять общий SDK без ревью. Native Linux/macOS валидация R2 обязательна до v2 release, а не блокирует начальную разработку четырёх адаптеров в Windows/WSL. **R8a обязателен до выпуска v2**, но UI-прототип R9 можно начинать раньше, если Core API стабилен. Remote R8b не является блокером локального UI.
 
 ## 2. Подробности ближайших фаз
 
@@ -56,11 +58,12 @@ R3–R5 могут идти независимо после общего кон�
 - [ ] R2a: создать portable Core с Windows-first deployment и общим Connector contract; найти разрешённые WSL-дистрибутивы и локальные пути движков без установки/перезапуска.
 - [ ] R2a: реализовать WSL-specific discovery/launcher (Connector on-demand, без постоянного демона и без автоматического запуска остановленного WSL), Linux plugin-host и безопасный local IPC.
 - [ ] R2b: запустить Core/Connector локально на **реальном macOS** (с участием владельца Mac) и **обычном Linux**; проверить сборку, права, пути, discover/stop/reconnect и mock Engine Adapter.
+- [ ] R2c: обнаружить установленные Docker/Podman на Windows/Linux/macOS, их возможности и статусы без запуска/установки, сформировать Runtime Provider contract и identity контейнерного окружения.
 - [ ] Environment-aware path mapping, статусы и scope разрешений для Windows/Linux/macOS/WSL.
 - [ ] Создать изолированный plugin-host/transport; отключение не влияет на уже запущенные native процессы.
 - [ ] Провести read-only inventory четырёх установок владельца в Windows/WSL и их версий; не предполагать их наличие на Mac/Linux.
 
-**Gate:** среда Windows/WSL различается в API без смешения nativeSessionId; macOS/native Linux проходят локальные smoke/contract tests перед релизом v2; никаких изменений агента. Если Mac недоступен для проверки, статус BLOCKED, а не фиктивный PASS.
+**Gate:** среда Windows/WSL различается в API без смешения nativeSessionId; macOS/native Linux проходят локальные smoke/contract tests; Docker/Podman, если установлены, обнаруживаются read-only; никаких изменений агента. Если Mac недоступен для проверки, статус BLOCKED, а не фиктивный PASS. Sandbox execution проверяется отдельно на R8a.
 
 ### R3–R5 — четыре adapters
 
@@ -84,13 +87,29 @@ R3–R5 могут идти независимо после общего кон�
 
 ### R7 — Backend API для будущего Frontend
 
-- [ ] Ресурсы environments/engines/projects/sessions/tasks/models/tools/approvals/questions.
+- [ ] Ресурсы environments/engines/projects/sessions/tasks/models/tools/approvals/questions, а также runtimes/containers/execution-profiles.
 - [ ] Версионирование API, stream replay/cursor, typed errors, permissions.
 - [ ] Headless сценарий «выбрать среду → движок → проект → нативную сессию → открыть историю → подписаться → отправить/отменить (если поддержано)».
 - [ ] Task lifecycle и журналы; запрет на смешение model/tool/approval с чужой сессией. Предложение (не утверждено): один Task = один явный запуск/ход, multi-turn Goal позже.
 - [ ] Нормализованные tool.call/tool.result и approvals для UI; активное предоставление MCP/tools агентам — отдельный permission/security gate, пока не утверждено владельцем.
 
 **Gate:** headless API client проходит весь сценарий; дизайн экранов пока не требуется.
+
+### R8a — Локальный контейнерный запуск (обязательный v2 gate)
+
+- [ ] Runtime Provider API: Docker/Podman, capability negotiation, создание/запуск/наблюдение/остановка изолированных container environments; другие runtimes подключаются позже через тот же SDK.
+- [ ] Два сценария: (A) упаковка/запуск Core внутри контейнера без опасных host mounts; (B) отдельный sandbox container для новой агентской задачи. Не смешивать B с live attach существующей native session.
+- [ ] Опциональные и явно выбранные images с движками: отсутствие агента внутри sandbox не приводит к автоматической установке host engine или подмене native credentials.
+- [ ] Политика ExecutionProfile: минимальные права, non-root/rootless где доступно, контролируемые filesystem mounts, запрет daemon socket/privileged, отдельные network/secrets/GPU grants и ограничения CPU/RAM/PIDs.
+- [ ] Тесты отказа: недоступный runtime, запрет host filesystem, отсутствие network rights, неизвестное image, no-write workspace, остановка Core во время задачи, отсутствие leaks и корректное удаление собственного sandbox.
+- [ ] Поддерживаемые и фактически проверенные комбинации runtime×OS описать в capability matrix; явные unsupported/blocked вместо обещания изоляции.
+
+**Gate:** Docker и Podman Providers имеют подтверждённые contract tests; на доступных runtime end-to-end продемонстрированы безопасный запуск и завершение задачи внутри контейнера и отдельное контейнерное развёртывание Core. Настройки sandbox проверены фактически; не заявлять, что обычный контейнер — непроницаемая граница безопасности. До выпуска v2 обязательны соответствующие platform checks и обратимость.
+
+### R8b — Remote (позже, без блокировки локальной v2)
+
+- [ ] Защищённое подключение других хостов/remote containers с отдельными identity/authn/authz, без автоматического сканирования сети.
+- [ ] Связь и подписки устойчивы к offline/reconnect, без повторного запуска задач.
 
 ## 3. Сохранение старого кода и сроки удаления
 
@@ -116,4 +135,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core и Windows/Linux/macOS scope согласованы; открыты scope tool provisioning и минимальная семантика Task (см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope и обязательные локальные Docker/Podman согласованы; открыты scope tool provisioning и минимальная семантика Task (см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
