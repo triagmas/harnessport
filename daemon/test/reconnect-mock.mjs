@@ -72,6 +72,12 @@ const mockServer = createServer((req, res) => {
           sendItem({ type: 'event', event: { type: 'turn/start', data: {} } })
           sendItem({ type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'гамма' }] } } } })
           sendItem({ type: 'event', event: { type: 'turn/end', data: {} } })
+          // Настоящий поток может закрыться следом: это не новый ход и не
+          // повод присылать третий web_end.
+          setTimeout(() => {
+            if (followSocket?.readyState !== 1) return
+            followSocket.send(JSON.stringify({ type: 'end', streamId: counters.secondStreamId }))
+          }, 300)
         }, 200)
       }
       return
@@ -263,6 +269,10 @@ try {
   check('второй ход: подписок по-прежнему две', counters.follows === 2, String(counters.follows))
   const secondText = collect(second.frames).final
   check('второй ход: пришёл свой текст', secondText === 'гамма', secondText)
+
+  // Транспортный end после второго хода не должен порождать третий web_end.
+  await sleep(800)
+  check('закрытие потока не дало третьего web_end', second.ended.length === 2, String(second.ended.length))
   second.socket.close()
 } finally {
   daemon.kill()
