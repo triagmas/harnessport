@@ -116,7 +116,7 @@ HarnessPort предлагает пользователю отдельное д�
 | EngineAdapter | adapterId, apiVersion, version, compatibility, permissions | Установленный плагин |
 | Project | projectId, environmentId, nativePath, engineRefs | Рабочий проект внутри среды |
 | SessionRef | environmentId, installationId, nativeSessionId, projectId, mode, state | Ссылка на нативный диалог, не его копия |
-| Task | taskId, environmentId, engineRef, sessionRef?, executionProfileId?, state, timestamps, outcome | Платформенная единица работы с явно выбранным native/sandbox target |
+| Task | taskId, environmentId, engineRef, sessionRef?, requestId, executionProfileId?, state, timestamps, outcome | Один запрос на выполнение работы (включая много внутренних шагов), с явным native/sandbox target; не равно Session или Goal |
 | ExecutionProfile | profileId, mode, runtimeRef?, imageRef?, mounts, networkPolicy, limits, permissions | Воспроизводимые права и ограничения запуска |
 | ContainerInstance | environmentId, runtimeId, runtimeContext, containerId, state, imageRef, origin, controlMode, profileId? | Существующий external/observe или созданный HarnessPort sandbox; отдельная область агентов/сессий |
 | Capability | name, supported, reason?, limits? | Возможность конкретного адаптера |
@@ -202,6 +202,10 @@ Runtime Provider имеет отдельный manifest kind и scoped permissio
 
 Произвольные native payload допускаются только как диагностическое поле с явным scope, не как обязательная схема UI. Возможность передачи инструментов/MCP агенту — отдельная capability и отдельная проверка прав; не обходить sandbox/permissions native runtime.
 
+### 6.4 Task, Session и Goal (утверждено)
+
+`Session` — исходный длительный диалог в конкретном движке и окружении. `Task` — один адресованный агенту запрос на выполнение, который может включать много внутренних ходов и вызовов инструментов, иметь собственный `taskId`, `requestId`, lifecycle и outcome. Несколько Task могут относиться к одной Session; новый пользовательский запрос — новая Task. `Goal/Workflow` позднее объединяет несколько Task/Session в оркестрацию. Наблюдение за внешним terminal-run **не** создаёт фиктивной HarnessPort-owned Task без подтверждённой корреляции. Disconnect и retry не равны завершению и не должны дублировать запуск.
+
 ## 7. Версионированный Core API для будущего UI
 
 Public API не должен зависеть от UI framework. Ресурсные группы (маршруты/сериализация окончательно определяются при контрактных тестах):
@@ -271,7 +275,7 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 
 ### 12.1 Согласованные и открытые решения владельца
 
-Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС, обязательная локальная контейнерная поддержка и Rust Core с независимыми адаптерами согласованы; Task semantics и tool provisioning ещё не утверждены.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
+Независимая проверка документа выделила вопросы, которые меняют не детали кода, а состав ближайшей работы. **Расположение Core, перечень ОС, обязательная локальная контейнерная поддержка, Rust Core с независимыми адаптерами и семантика Task согласованы; активное tool provisioning ещё не утверждено.** Причины и альтернативы — в [ADR-0001](docs/adr/0001-v2-platform-boundaries.md), [ADR-0002](docs/adr/0002-core-language-options.md) и [ADR-0003](docs/adr/0003-task-and-tools-scope.md).
 
 | Решение | Предлагаемый вариант для первого релиза | Что изменится при ином выборе |
 |---|---|---|
@@ -279,9 +283,9 @@ SDK stdio и web mux DSH — два транспорта одного будущ
 | Контейнеры? | **СОГЛАСОВАНО: локальный Docker/Podman как вариант развёртывания Core, изолированного запуска агентов и opt-in подключения уже существующих контейнеров с агентами**, с provider abstraction для других runtimes | Container discovery безопасен и пассивен; sandbox требует отдельной policy, images, mounts/secrets/network и измеримых security gates |
 | На чём реализовать Core? | **СОГЛАСОВАНО:** Rust Core, базовые Environment/Runtime компоненты на Rust, язык-независимые Engine Adapters; существующий DSH Node transport сохраняется до проверенной миграции (ADR-0002) | Полностью TypeScript и полностью Rust рассматривались, но не выбраны; реализации нужен отдельный R1 plan и ограниченный proof-of-concept |
 | Что значит «передавать инструменты» в R7? | Сначала **наблюдение и нормализация** tool.call/tool.result, approvals и статусов. Контракт capabilities для активного подключения MCP/tools заложить сейчас, реализацию с выдачей прав — отдельным security gate | Активное предоставление инструментов агентам сразу потребует MCP hosting, policy/permissions и изоляцию |
-| Что такое Task в первом Backend API? | **Один явный запуск/ход агента** с taskId, sessionRef, requestId, состоянием, логом, result/cancel. Длительные цели, несколько ходов и orchestration — более высокий Goal/Workflow layer позднее | Multi-turn Task с самого начала усложнит persistence, retries и ownership |
+| Что такое Task в первом Backend API? | **СОГЛАСОВАНО:** один запрос на выполнение работы агентом с taskId/sessionRef/requestId и lifecycle; внутри допустимы многие internal steps/tool calls; Session хранит нативный диалог, Goal/Workflow объединяет несколько Task позднее | Одна Task не ограничена одним ответом LLM; внешний terminal-run не выдавать за HarnessPort-owned Task без корреляции |
 
-Только **Task и активная выдача tools/MCP** в этой таблице остаются предложениями; их нельзя трактовать как утверждённую реализационную базу без ответа владельца.
+Только **активная выдача tools/MCP** в этой таблице остаётся предложением; её нельзя трактовать как утверждённую реализационную базу без ответа владельца.
 
 ## 13. Порядок согласования
 
