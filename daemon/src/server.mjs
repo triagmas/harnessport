@@ -593,12 +593,24 @@ server.on('upgrade', (req, socket) => {
           try {
             const cookie = await webAuth()
             const mux = await openMux(WEB_BASE, cookie)
+            // Поток session/follow после завершения хода не закрывается, поэтому
+            // web_end сами не придёт: закрытием считаем turn/end. Флаг не даёт
+            // отправить его дважды, если поток всё-таки закроется.
+            let ended = false
+            const endOnce = () => {
+              if (ended) return
+              ended = true
+              send(socket, { type: 'web_end' })
+            }
             watcher = mux.stream('session/follow', {
               args: { request: { address: { kind: 'session', sessionId: msg.sessionId }, assistantStream: true } },
             }, {
-              onItem: frame => send(socket, { type: 'web_frame', frame }),
+              onItem: frame => {
+                send(socket, { type: 'web_frame', frame })
+                if (frame?.type === 'event' && frame.event?.type === 'turn/end') endOnce()
+              },
               onError: error => send(socket, { type: 'error', code: 'WEB_STREAM', message: error.message }),
-              onEnd: () => send(socket, { type: 'web_end' }),
+              onEnd: endOnce,
             })
           } catch (error) { send(socket, { type: 'error', code: 'WEB_STREAM', message: error.message }) }
         })()

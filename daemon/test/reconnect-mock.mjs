@@ -186,14 +186,16 @@ try {
     const socket = new WebSocket(`ws://127.0.0.1:${DAEMON_PORT}/`, { headers: { cookie, origin: `http://127.0.0.1:${DAEMON_PORT}` } })
     const frames = []
     const errors = []
+    const ended = []
     socket.on('message', raw => {
       let message
       try { message = JSON.parse(String(raw)) } catch { return }
       if (message.type === 'web_frame') frames.push(message.frame)
       else if (message.type === 'error') errors.push(message)
+      else if (message.type === 'web_end') ended.push(message)
     })
     return new Promise((resolve, reject) => {
-      socket.on('open', () => resolve({ socket, frames, errors }))
+      socket.on('open', () => resolve({ socket, frames, errors, ended }))
       socket.on('error', reject)
       setTimeout(() => reject(new Error('ws не открылся')), 10000)
     })
@@ -229,6 +231,7 @@ try {
   const after = collect(second.frames)
   check('после реконнекта пришёл финальный ответ', after.final === 'альфа-бета', after.final || '(пусто)')
   check('ход закрыт', after.ended)
+  check('демон прислал web_end на turn/end', second.ended.length === 1, String(second.ended.length))
   check('мок получил вторую подписку', counters.follows === 2, String(counters.follows))
   check('повторного запроса не было', counters.prompts === 1, String(counters.prompts))
   // Так же, как фронтенд: финальный кадр заменяет черновик, поэтому текст
