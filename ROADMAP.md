@@ -1,6 +1,6 @@
 # HarnessPort v2 — план разработки
 
-**Статус: PROPOSED, не утверждён к исполнению.** 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Правила AI-исполнителя: [AGENTS.md](AGENTS.md). Участие разработчиков: [CONTRIBUTING.md](CONTRIBUTING.md). Реестр решений: [docs/adr/README.md](docs/adr/README.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
+**Статус: ACCEPTED FOR PLANNING (владелец, 2026-11-30); исполнение НЕ разрешено.** Документный PR остаётся draft/unmerged. 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Правила AI-исполнителя: [AGENTS.md](AGENTS.md). Участие разработчиков: [CONTRIBUTING.md](CONTRIBUTING.md). Реестр решений: [docs/adr/README.md](docs/adr/README.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
 
 ## 0. Зафиксированное направление
 
@@ -39,16 +39,17 @@ R3–R5 могут идти независимо после общего кон�
 - [x] Проверить актуальный HEAD, дерево, основные модули и тесты (read-only).
 - [x] Зафиксировать архитектурные расхождения и зоны риска в ревизии.
 - [x] Подготовить в draft PR `README.md`, `AGENTS.md`, `CONTRIBUTING.md` и ADR с явно отмеченными открытыми решениями.
-- [ ] Принять SPEC v2, перечень KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE.
-- [ ] Утвердить последовательность внедрения, не изменяя исполняемый код.
+- [x] Принять SPEC v2 и перечень KEEP/REFACTOR/DEPRECATE/REMOVE CANDIDATE как основу разработки (2026-11-30); фактические удаления по-прежнему требуют отдельного разрешения.
+- [x] Утвердить последовательность R0–R9 как основу планирования без изменений исполняемого кода (2026-11-30).
 - [x] Утвердить ADR-0002: Rust Core + язык-независимые адаптеры; решение архитектурное, код ещё не разрешён.
 - [x] Утвердить модель Task в ADR-0003: один запрос/запуск, Session — нативный диалог, Goal/Workflow — будущая композиция.
 - [x] Утвердить tools/MCP provisioning в ADR-0003: R1–R5 ToolCatalog/events/permissions, R7 opt-in MCP с отдельным security gate.
-- [ ] После утверждения разработать детальный implementation plan.
+- [x] Подготовить отдельные [R1 Core/SDK plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) в draft PR.
+- [ ] Владелец проверяет и отдельно утверждает планы R1/R2, выбирает способ исполнения и разрешает конкретный Issue/этап до кода.
 
 ### R1 — Core + Plugin SDK contract (без нового UI)
 
-**Предусловие:** утверждённое R0 и отдельный implementation plan/Issue. ADR-0002 уже утверждает Rust Core; он сам по себе не разрешает создавать Rust workspace, устанавливать зависимости или переписывать работающий Node daemon.
+**Предусловие:** архитектура R0 принята для планирования; отдельный implementation plan/Issue **должен быть проверен и разрешён владельцем до кода**. ADR-0002 уже утверждает Rust Core; он сам по себе не разрешает создавать Rust workspace, устанавливать зависимости или переписывать работающий Node daemon.
 
 - [ ] Определить типы Environment, EngineInstallation, Project, SessionRef, Task, Capability, Event.
 - [ ] Ввести обязательный capability negotiation и error codes.
@@ -142,4 +143,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. **Task и двухэтапная модель tools/MCP утверждены** (ADR-0003). Остальные вопросы совместимости, лицензии, упаковки и CI остаются для отдельных решений (см. SPEC §12). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+SPEC V2 и ROADMAP V2 приняты владельцем **для планирования** 2026-11-30, но не merged и не разрешены к исполнению. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. **Task и двухэтапная модель tools/MCP утверждены** (ADR-0003). Остальные вопросы совместимости, лицензии, упаковки и CI остаются для отдельных решений (см. SPEC §12). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
