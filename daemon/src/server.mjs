@@ -594,8 +594,10 @@ server.on('upgrade', (req, socket) => {
             const cookie = await webAuth()
             const mux = await openMux(WEB_BASE, cookie)
             // Поток session/follow после завершения хода не закрывается, поэтому
-            // web_end сами не придёт: закрытием считаем turn/end. Флаг не даёт
-            // отправить его дважды, если поток всё-таки закроется.
+            // web_end сами не придёт: закрытием считаем turn/end. Флаг сбрасывается
+            // на новом turn/start — иначе второй ход в той же подписке остался бы
+            // без web_end. Если поток закроется сам, дубль для последнего хода
+            // подавляется тем же флагом.
             let ended = false
             const endOnce = () => {
               if (ended) return
@@ -607,7 +609,9 @@ server.on('upgrade', (req, socket) => {
             }, {
               onItem: frame => {
                 send(socket, { type: 'web_frame', frame })
-                if (frame?.type === 'event' && frame.event?.type === 'turn/end') endOnce()
+                if (frame?.type !== 'event') return
+                if (frame.event?.type === 'turn/start') ended = false
+                else if (frame.event?.type === 'turn/end') endOnce()
               },
               onError: error => send(socket, { type: 'error', code: 'WEB_STREAM', message: error.message }),
               onEnd: endOnce,

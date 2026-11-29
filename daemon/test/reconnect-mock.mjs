@@ -64,6 +64,16 @@ const mockServer = createServer((req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/session/prompt') {
       counters.prompts++
       rpc({ accepted: true })
+      // Второй запрос в той же подписке: отдельный ход, без новой подписки.
+      if (counters.prompts === 2) {
+        setTimeout(() => {
+          if (!followSocket) return
+          const sendItem = value => followSocket.send(JSON.stringify({ type: 'item', streamId: counters.secondStreamId, value }))
+          sendItem({ type: 'event', event: { type: 'turn/start', data: {} } })
+          sendItem({ type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'гамма' }] } } } })
+          sendItem({ type: 'event', event: { type: 'turn/end', data: {} } })
+        }, 200)
+      }
       return
     }
     res.writeHead(404, { 'content-type': 'text/plain' }).end('not found')
@@ -85,9 +95,9 @@ wss.on('connection', socket => {
     if (message.type !== 'open' || message.endpoint !== 'session/follow') return
     const { streamId } = message
     const item = value => socket.send(JSON.stringify({ type: 'item', streamId, value }))
-    const end = () => socket.send(JSON.stringify({ type: 'end', streamId }))
     counters.follows++
     followSocket = socket
+    counters.secondStreamId = streamId
     if (counters.follows === 1) {
       // Первая подписка: состояние, начало потока и одна дельта. Дальше тишина:
       // продолжение придёт только после новой подписки.
@@ -100,7 +110,8 @@ wss.on('connection', socket => {
     item({ type: 'assistant-stream', frame: { type: 'delta', chunk: { type: 'text-delta', text: 'альфа-бета' } } })
     item({ type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'альфа-бета' }] } } } })
     item({ type: 'event', event: { type: 'turn/end', data: {} } })
-    end()
+    // Поток не закрываем: настоящий session/follow живёт дальше, иначе второй
+    // ход в этой же подписке уже некуда присылать.
   })
 })
 
@@ -240,6 +251,18 @@ try {
   check('текст не задвоился', rendered === 'альфа-бета' && (rendered.match(/альфа-бета/g) ?? []).length === 1, rendered)
   const finals = second.frames.filter(frame => frame.type === 'event' && frame.event?.type === 'assistant/message')
   check('финальный кадр один', finals.length === 1, String(finals.length))
+
+  // Второй ход в ТОЙ ЖЕ подписке: web_end обязан прийти снова, без web_watch.
+  second.socket.send(JSON.stringify({ type: 'web_prompt', sessionId: SESSION, text: 'второй ход' }))
+  for (let i = 0; i < 100; i++) {
+    if (second.ended.length >= 2) break
+    await sleep(100)
+  }
+  check('второй ход: web_end пришёл снова', second.ended.length === 2, String(second.ended.length))
+  check('второй ход: запросов стало два', counters.prompts === 2, String(counters.prompts))
+  check('второй ход: подписок по-прежнему две', counters.follows === 2, String(counters.follows))
+  const secondText = collect(second.frames).final
+  check('второй ход: пришёл свой текст', secondText === 'гамма', secondText)
   second.socket.close()
 } finally {
   daemon.kill()
