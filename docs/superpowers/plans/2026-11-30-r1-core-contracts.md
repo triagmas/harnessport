@@ -138,4 +138,4 @@
 - [ ] Не заявлять стабильный public SDK, реальное live attach, работающий DSH adapter или готовую Windows/macOS упаковку. Это R3–R9.
 - [ ] Владелец проверил доказательства и **отдельно разрешил** переход к R2. Следующий план: [`2026-11-30-r2-environment-connectors.md`](2026-11-30-r2-environment-connectors.md).
 
-**Execution method:** выбрать после утверждения этого плана; реализация не начинается публикацией документа.
+**Approval (2026-11-30):** владелец утвердил планы R1/R2 и отдельно разрешил R1 по варианту 2 (один исполнитель, итоговое ревью), см. [Issue #2](https://github.com/triagmas/harnessport/issues/2). **Execution status: BLOCKED** в текущем runtime (нет `rustc`/`cargo` и локального checkout); R1 gate не пройден, merge и R2 не разрешены.
