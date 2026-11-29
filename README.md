@@ -41,7 +41,7 @@
 - [SPEC.md](SPEC.md) — целевые контракты, ограничения и scope.
 - [ROADMAP.md](ROADMAP.md) — последовательность фаз и проверяемые gates.
 - [docs/adr/](docs/adr/README.md) — решения и неутверждённые альтернативы.
-- [R1 Core/SDK implementation plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment implementation plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) — планы на отдельное утверждение перед исполнением.
+- [R1 Core/SDK implementation plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment implementation plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) — планы утверждены владельцем 2026-11-30; реализация R1 отдельно разрешена по [Issue #2](https://github.com/triagmas/harnessport/issues/2), но пока заблокирована отсутствием checkout/Rust toolchain в текущем исполнителе; R2 не разрешён к исполнению.
 - [docs/decisions.md](docs/decisions.md) — исторические решения v1, не глобальный стандарт для V2.
 
 **Принцип:** ни одна идея в SPEC/ROADMAP сама по себе не разрешает разработчику или агенту устанавливать движки, менять native sessions, запускать чужие контейнеры, удалять legacy код либо объединять PR. Это отдельные решения владельца.
