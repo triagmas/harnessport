@@ -149,7 +149,20 @@ function openSocket() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   ws = new WebSocket(`${proto}//${location.host}/`)
   globalThis.__dshWs = ws
-  ws.onopen = () => setStatus('соединение…', true)
+  ws.onopen = () => {
+    setStatus('соединение…', true)
+    // Подписка на поток web-сессии живёт в рамках сокета: после обрыва она
+    // теряется, и финальный ответ в лог не вернётся. Переподписываемся сами и
+    // убираем недорисованный черновик, иначе текст задвоится.
+    const selected = $('web-select')?.value
+    if (selected) {
+      if (webDraft) {
+        webDraft.remove()
+        webDraft = null
+      }
+      ws.send(JSON.stringify({ type: 'web_watch', sessionId: selected }))
+    }
+  }
   ws.onclose = () => {
     setStatus('офлайн', false)
     clearTimeout(reconnectTimer)
