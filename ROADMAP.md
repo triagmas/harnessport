@@ -43,7 +43,7 @@ R3–R5 могут идти независимо после общего кон�
 - [ ] Утвердить последовательность внедрения, не изменяя исполняемый код.
 - [x] Утвердить ADR-0002: Rust Core + язык-независимые адаптеры; решение архитектурное, код ещё не разрешён.
 - [x] Утвердить модель Task в ADR-0003: один запрос/запуск, Session — нативный диалог, Goal/Workflow — будущая композиция.
-- [ ] Утвердить tools/MCP provisioning в ADR-0003; эта часть остаётся Proposed.
+- [x] Утвердить tools/MCP provisioning в ADR-0003: R1–R5 ToolCatalog/events/permissions, R7 opt-in MCP с отдельным security gate.
 - [ ] После утверждения разработать детальный implementation plan.
 
 ### R1 — Core + Plugin SDK contract (без нового UI)
@@ -52,7 +52,7 @@ R3–R5 могут идти независимо после общего кон�
 
 - [ ] Определить типы Environment, EngineInstallation, Project, SessionRef, Task, Capability, Event.
 - [ ] Ввести обязательный capability negotiation и error codes.
-- [ ] Зафиксировать единый normalized event stream (текст, thinking, tools, approvals, вопросы, статусы, turn).
+- [ ] Зафиксировать единый normalized event stream (текст, thinking, tools, approvals, вопросы, статусы, turn), ToolCatalog/capability/grant schemas и typed tool permissions без активной выдачи инструментов на R1.
 - [ ] Ввести идентичность окружения/инсталляции/сессии и cursor/reconnect/idempotency semantics.
 - [ ] Задать manifest, permissions и IPC plugin-host, совместимые с Windows/Linux/macOS (WSL — Linux variant). Спроектировать uninstall/fail-open.
 - [ ] Реализовать mock adapter + contract tests для стороннего SDK; не объявлять SDK stable до DSH/Pi интеграции.
@@ -97,9 +97,9 @@ R3–R5 могут идти независимо после общего кон�
 - [ ] Версионирование API, stream replay/cursor, typed errors, permissions.
 - [ ] Headless сценарий «выбрать среду → движок → проект → нативную сессию → открыть историю → подписаться → отправить/отменить (если поддержано)».
 - [ ] Task lifecycle и журналы; запрет на смешение model/tool/approval с чужой сессией. **Утверждено:** один Task = один пользовательский запрос на выполнение (возможны многие внутренние шаги), Session = нативный диалог, multi-task Goal/Workflow позже. Не создавать фиктивную Task для наблюдаемого native terminal-run.
-- [ ] Нормализованные tool.call/tool.result и approvals для UI; активное предоставление MCP/tools агентам — отдельный permission/security gate, пока не утверждено владельцем.
+- [ ] **Утверждено:** реализовать opt-in предоставление дополнительных HarnessPort/MCP-инструментов через совместимые Engine Adapters; необходимы scoped grants, approval flow, аудит и отдельный permission/security gate. Не изменять native config без согласия и не обходить sandbox. Для несовместимых движков — явный UNSUPPORTED.
 
-**Gate:** headless API client проходит весь сценарий; дизайн экранов пока не требуется.
+**Gate:** headless API client проходит весь сценарий; ToolCatalog, native tool events и approvals доступны через Core API, а opt-in MCP provisioning проверен на поддерживаемом движке с тестами прав/отказов/отключения. Не обещать активный MCP для всех четырёх engines без доказательств. Дизайн экранов пока не требуется.
 
 ### R8a — Локальный контейнерный запуск (обязательный v2 gate)
 
@@ -142,4 +142,4 @@ R3–R5 могут идти независимо после общего кон�
 
 ## 6. Следующее решение владельца
 
-Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. **Семантика Task утверждена** (ADR-0003). Открыт только scope активного tool/MCP provisioning (ADR-0003; см. SPEC §12.1). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
+Утвердить или скорректировать SPEC v2 и этот ROADMAP. Расположение Core, Windows/Linux/macOS scope, обязательные локальные Docker/Podman и Rust Core + язык-независимые Engine Adapters (ADR-0002) согласованы. **Task и двухэтапная модель tools/MCP утверждены** (ADR-0003). Остальные вопросы совместимости, лицензии, упаковки и CI остаются для отдельных решений (см. SPEC §12). После утверждения — технический implementation plan для R1/R2, затем небольшие reviewable PR. Никакого автоматического merge.
