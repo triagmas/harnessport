@@ -164,16 +164,15 @@ impl CoreState {
 
     /// Запускает адаптер из манифеста с общим журналом идемпотентности.
     ///
-    /// Это единственный production-путь создания `ProcessAdapter`: адаптер
-    /// нельзя собрать без журнала Core, иначе повтор после разрыва транспорта
-    /// уйдёт в нативную сессию. Политику (capabilities/grants) вызывает тот,
-    /// кто знает установку.
+    /// Журнал передаётся прямо в конструктор (он обязателен), поэтому адаптер
+    /// не «донастраивается» после создания. Фабрика использует журнал Core;
+    /// вызывающий код вне Core может собрать адаптер только с явным журналом.
+    /// Политику (capabilities/grants) задаёт тот, кто знает установку.
     pub async fn start_adapter(
         &self,
         manifest: harnessport_protocol::ipc::PluginManifest,
     ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
-        let adapter = crate::plugin_process::ProcessAdapter::start(manifest).await?;
-        Ok(adapter.with_ledger(self.idempotency_ledger()))
+        crate::plugin_process::ProcessAdapter::start(manifest, self.idempotency_ledger()).await
     }
 
     /// То же, но из файла манифеста.
@@ -181,8 +180,8 @@ impl CoreState {
         &self,
         path: &std::path::Path,
     ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
-        let adapter = crate::plugin_process::ProcessAdapter::from_manifest_path(path).await?;
-        Ok(adapter.with_ledger(self.idempotency_ledger()))
+        crate::plugin_process::ProcessAdapter::from_manifest_path(path, self.idempotency_ledger())
+            .await
     }
 
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).

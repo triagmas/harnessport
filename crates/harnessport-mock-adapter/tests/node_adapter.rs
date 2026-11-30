@@ -6,6 +6,12 @@ use harnessport_protocol::errors::ErrorCode;
 use harnessport_protocol::identity::EnvironmentId;
 use harnessport_protocol::ipc::RequestScope;
 
+fn fresh_ledger() -> std::sync::Arc<tokio::sync::Mutex<harnessport_core::events::RequestLedger>> {
+    std::sync::Arc::new(tokio::sync::Mutex::new(
+        harnessport_core::events::RequestLedger::new(),
+    ))
+}
+
 fn repository_root() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -128,7 +134,7 @@ async fn node_adapter_starts_through_manifest_loading_path() {
     // относительный entry от каталога манифеста. Если относительный путь
     // сломан, тест обязан упасть, даже когда абсолютный запуск работает.
     let manifest_path = repository_root().join("adapters/node-mock/manifest.json");
-    let adapter = ProcessAdapter::from_manifest_path(&manifest_path)
+    let adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger())
         .await
         .expect("адаптер стартует по манифесту");
     let mut adapter = adapter;
@@ -165,7 +171,7 @@ async fn manifest_arguments_are_not_rewritten_to_paths() {
     let manifest_path = directory.join("manifest.json");
     std::fs::write(&manifest_path, manifest.to_string()).expect("манифест на диск");
 
-    let mut adapter = ProcessAdapter::from_manifest_path(&manifest_path)
+    let mut adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger())
         .await
         .expect("фикстура стартует по манифесту");
     let capabilities = adapter

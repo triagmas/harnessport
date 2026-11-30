@@ -13,6 +13,12 @@ use harnessport_protocol::identity::EnvironmentId;
 use harnessport_protocol::ipc::{MAX_FRAME_BYTES, PluginKind, PluginManifest};
 use std::path::PathBuf;
 
+fn fresh_ledger() -> std::sync::Arc<tokio::sync::Mutex<harnessport_core::events::RequestLedger>> {
+    std::sync::Arc::new(tokio::sync::Mutex::new(
+        harnessport_core::events::RequestLedger::new(),
+    ))
+}
+
 fn mock_manifest() -> PluginManifest {
     PluginManifest {
         id: "harnessport-mock-adapter".to_string(),
@@ -31,7 +37,7 @@ fn environment(id: &str) -> EnvironmentId {
 
 #[tokio::test]
 async fn mock_adapter_initializes_and_reports_capabilities() {
-    let mut adapter = ProcessAdapter::start(mock_manifest())
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
         .await
         .expect("адаптер стартует");
     let capabilities = adapter
@@ -53,7 +59,9 @@ async fn mock_adapter_initializes_and_reports_capabilities() {
 
 #[tokio::test]
 async fn mock_adapter_lists_sessions_and_history() {
-    let mut adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
     let sessions = adapter
         .list_sessions(environment("env-mock"))
         .await
@@ -141,7 +149,7 @@ async fn child_exit_returns_disconnected() {
 async fn incompatible_sdk_version_is_rejected() {
     let mut manifest = mock_manifest();
     manifest.sdk_api = "2".to_string();
-    let error = ProcessAdapter::start(manifest)
+    let error = ProcessAdapter::start(manifest, fresh_ledger())
         .await
         .expect_err("версия 2 несовместима");
     assert_eq!(error.code, ErrorCode::IncompatibleVersion);
@@ -166,7 +174,9 @@ async fn oversized_request_is_rejected_before_write() {
 
 #[tokio::test]
 async fn adapter_survives_rejected_call() {
-    let mut adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
     // Публичный call не пускает произвольные методы, включая мутирующие.
     let error = adapter
         .call("noSuchMethod", serde_json::json!({}))
@@ -186,7 +196,9 @@ async fn adapter_survives_rejected_call() {
 async fn raw_call_cannot_bypass_send_checks() {
     // Регрессия: раньше adapter.call("sendMessage", ...) уходил в child в обход
     // capability/grant/dedupe. Теперь публичный call — только read-only.
-    let adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
     let session = session_for("mock");
     let mut adapter = adapter.with_policy(
         harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
@@ -325,7 +337,7 @@ async fn send_is_unsupported_when_capability_is_false() {
     // Мок объявляет session.send=false — отправка обязана быть UNSUPPORTED,
     // даже если grant выдан.
     use harnessport_core::grants::GrantStore;
-    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -347,7 +359,7 @@ async fn send_is_unsupported_when_capability_is_false() {
 
 #[tokio::test]
 async fn send_without_grant_is_permission_required() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -367,7 +379,7 @@ async fn send_without_grant_is_permission_required() {
 
 #[tokio::test]
 async fn duplicate_request_id_is_not_resent() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -406,7 +418,7 @@ async fn duplicate_request_id_is_not_resent() {
 
 #[tokio::test]
 async fn session_of_another_engine_is_rejected() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("pi");
@@ -431,7 +443,9 @@ async fn child_does_not_inherit_core_credentials() {
     // Кладём «секрет» в окружение родителя и проверяем, что child его не видит.
     unsafe { std::env::set_var("HARNESSPORT_TEST_SECRET", "не-должен-утечь") };
     unsafe { std::env::set_var("DSH_TOKEN", "тоже-не-должен") };
-    let mut adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
     let env = adapter
         .call("env", serde_json::json!({}))
         .await
@@ -459,7 +473,7 @@ async fn send_with_default_policy_is_denied() {
     // должен получать ни одной отправки. На прежнем коде тест падал (запрос
     // уходил в мок). Пустая capability-политика честно даёт UNSUPPORTED;
     // PERMISSION_REQUIRED отдельно проверяет send_without_grant_is_permission_required.
-    let mut adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let mut adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let error = adapter

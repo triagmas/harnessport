@@ -316,15 +316,26 @@ pub struct ProcessAdapter {
 
 impl ProcessAdapter {
     /// Запускает адаптер по манифесту и проводит `initialize`.
-    pub async fn start(manifest: PluginManifest) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None).await
+    ///
+    /// Журнал идемпотентности обязателен на конструкторе.
+    ///
+    /// Так адаптер нельзя «донастроить» после создания и потерять общий журнал:
+    /// send-путь либо получает его явно, либо не собирается вовсе.
+    pub async fn start(
+        manifest: PluginManifest,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+    ) -> Result<Self, PortError> {
+        Self::start_resolved(manifest, None, ledger).await
     }
 
     /// Запускает адаптер из файла манифеста.
     ///
     /// Относительные пути в `entry` разрешаются от каталога манифеста: манифест
     /// должен работать из любого cwd, а не только из корня репозитория.
-    pub async fn from_manifest_path(path: &Path) -> Result<Self, PortError> {
+    pub async fn from_manifest_path(
+        path: &Path,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+    ) -> Result<Self, PortError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         let manifest: PluginManifest = serde_json::from_str(&text)
@@ -332,12 +343,13 @@ impl ProcessAdapter {
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
         let base = Some(resolve_manifest_base(path));
-        Self::start_resolved(manifest, base).await
+        Self::start_resolved(manifest, base, ledger).await
     }
 
     async fn start_resolved(
         manifest: PluginManifest,
         base: Option<std::path::PathBuf>,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
     ) -> Result<Self, PortError> {
         manifest.validate()?;
         // Никаких переписываний argv: литералы и флаги остаются как в манифесте.
@@ -377,7 +389,7 @@ impl ProcessAdapter {
             manifest,
             capabilities: CapabilitySet::new(),
             grants: GrantStore::new(),
-            ledger: Arc::new(AsyncMutex::new(RequestLedger::new())),
+            ledger,
         })
     }
 
@@ -385,12 +397,6 @@ impl ProcessAdapter {
     ///
     /// По умолчанию и возможностей, и grant-ов нет: adapter ообязан явно
     /// объявить capability, а пользователь — выдать scoped grant.
-    /// Подключает общий журнал идемпотентности (например, из `CoreState`).
-    pub fn with_ledger(mut self, ledger: Arc<AsyncMutex<RequestLedger>>) -> Self {
-        self.ledger = ledger;
-        self
-    }
-
     pub fn with_policy(mut self, capabilities: CapabilitySet, grants: GrantStore) -> Self {
         self.capabilities = capabilities;
         self.grants = grants;
