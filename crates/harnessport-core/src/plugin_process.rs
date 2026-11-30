@@ -36,6 +36,14 @@ pub struct PluginProcess {
 impl PluginProcess {
     /// Запускает плагин отдельными argv (без shell).
     pub async fn spawn(entry: &[String]) -> Result<Self, PortError> {
+        Self::spawn_in(entry, None).await
+    }
+
+    /// Запускает плагин с рабочим каталогом (обычно каталог манифеста).
+    ///
+    /// `entry` передаётся как есть: никакие аргументы не переписываются.
+    /// Относительные пути разрешает вызывающая сторона до вызова.
+    pub async fn spawn_in(entry: &[String], cwd: Option<&Path>) -> Result<Self, PortError> {
         if entry.is_empty() {
             return Err(PortError::new(
                 ErrorCode::EngineError,
@@ -58,6 +66,9 @@ impl PluginProcess {
             if let Ok(value) = std::env::var(name) {
                 command.env(name, value);
             }
+        }
+        if let Some(directory) = cwd {
+            command.current_dir(directory);
         }
         command
             .args(&entry[1..])
@@ -286,16 +297,19 @@ impl ProcessAdapter {
         base: Option<std::path::PathBuf>,
     ) -> Result<Self, PortError> {
         manifest.validate()?;
+        // Никаких переписываний argv: литералы и флаги остаются как в манифесте.
+        // Разрешается только относительный путь самого исполняемого файла:
+        // "node" — через PATH, "./bin/adapter" или "bin/adapter" — от каталога
+        // манифеста. Рабочий каталог child — тоже каталог манифеста.
         let mut entry = manifest.entry.clone();
         if let Some(base) = &base {
-            for part in entry.iter_mut().skip(1) {
-                // Пути от каталога манифеста: результат не зависит от cwd.
-                if std::path::Path::new(part.as_str()).is_relative() {
-                    *part = base.join(&*part).display().to_string();
-                }
+            let program = entry[0].clone();
+            let looks_like_path = program.contains('/') || program.contains('\\');
+            if looks_like_path && std::path::Path::new(&program).is_relative() {
+                entry[0] = base.join(&program).display().to_string();
             }
         }
-        let mut process = PluginProcess::spawn(&entry).await?;
+        let mut process = PluginProcess::spawn_in(&entry, base.as_deref()).await?;
         let init = process
             .call(
                 "initialize",
@@ -345,13 +359,14 @@ impl ProcessAdapter {
     /// иначе можно было бы обойти проверки capability/grant/dedupe из
     /// `send_message`. Для отправки есть типизированный метод порта.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
-        const READ_ONLY: [&str; 6] = [
+        const READ_ONLY: [&str; 7] = [
             "detect",
             "listSessions",
             "getHistory",
             "getCapabilities",
             "sendCount",
             "env",
+            "argv",
         ];
         if !READ_ONLY.contains(&method) {
             return Err(PortError::unsupported(format!(

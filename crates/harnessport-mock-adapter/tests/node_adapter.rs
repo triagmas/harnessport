@@ -134,3 +134,47 @@ async fn node_adapter_starts_through_manifest_loading_path() {
     );
     adapter.shutdown().await;
 }
+
+#[tokio::test]
+async fn manifest_arguments_are_not_rewritten_to_paths() {
+    // Манифест с литеральным аргументом и флагом: ни то, ни другое не должно
+    // превращаться в файловый путь при загрузке.
+    let directory = std::env::temp_dir().join(format!("manifest-args-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let adapter_dir = repository_root().join("adapters/node-mock");
+    let script = adapter_dir.join("index.mjs");
+    let manifest = serde_json::json!({
+        "id": "harnessport-node-mock-args",
+        "kind": "engine-adapter",
+        "version": "0.1.0",
+        "sdk_api": "1",
+        "engine": "node-mock",
+        // argv как есть: путь к скрипту относительный, литерал "production" и
+        // флаг --no-warnings не трогаем.
+        "entry": ["node", "--no-warnings", script.display().to_string(), "production"],
+        "permissions": ["session.read"],
+    });
+    let manifest_path = directory.join("manifest.json");
+    std::fs::write(&manifest_path, manifest.to_string()).expect("манифест на диск");
+
+    let mut adapter = ProcessAdapter::from_manifest_path(&manifest_path)
+        .await
+        .expect("адаптер стартует по манифесту");
+    let arguments = adapter
+        .call("argv", serde_json::json!({}))
+        .await
+        .expect("argv");
+    let values: Vec<&str> = arguments
+        .as_array()
+        .expect("массив")
+        .iter()
+        .filter_map(|item| item.as_str())
+        .collect();
+    assert_eq!(
+        values,
+        vec!["production"],
+        "литеральный аргумент не должен переписываться в путь: {values:?}"
+    );
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
