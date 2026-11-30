@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +25,9 @@ pub enum RegistryError {
         /// Версия в файле БД.
         found: i64,
     },
+    /// Схема повреждена или не соответствует объявленной версии.
+    #[error("invalid schema: {0}")]
+    SchemaInvalid(String),
     /// Ошибка SQLite.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -68,6 +71,13 @@ impl Registry {
             return Err(RegistryError::Incompatible { found });
         }
         registry.migrate()?;
+        if found == 1 {
+            registry.migrate_tasks_scope()?;
+        }
+        registry.verify_schema()?;
+        registry
+            .connection
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(registry)
     }
 
@@ -124,10 +134,11 @@ impl Registry {
 
             CREATE TABLE IF NOT EXISTS tasks (
                 task_id     TEXT PRIMARY KEY,
-                request_id  TEXT NOT NULL UNIQUE,
+                request_id  TEXT NOT NULL,
                 session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
                 state       TEXT NOT NULL,
-                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (session_key, request_id)
             );
 
             CREATE TABLE IF NOT EXISTS event_cursors (
@@ -266,7 +277,9 @@ impl Registry {
                                    native_session_id, project_id, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(identity) DO UPDATE SET
-                state=excluded.state, updated_at=datetime('now')",
+                state=excluded.state,
+                project_id=COALESCE(excluded.project_id, sessions.project_id),
+                updated_at=datetime('now')",
             params![
                 session.identity_key(),
                 session.installation.environment_id.as_str(),
@@ -345,6 +358,74 @@ impl Registry {
             )
             .optional()?;
         Ok(state)
+    }
+
+    /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
+    /// сессии. Таблица пересобирается, данные сохраняются.
+    fn migrate_tasks_scope(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch(
+            "BEGIN;
+             CREATE TABLE tasks_v2 (
+                 task_id     TEXT PRIMARY KEY,
+                 request_id  TEXT NOT NULL,
+                 session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                 state       TEXT NOT NULL,
+                 updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                 UNIQUE (session_key, request_id)
+             );
+             INSERT OR IGNORE INTO tasks_v2 (task_id, request_id, session_key, state, updated_at)
+                 SELECT task_id, request_id, session_key, state, updated_at FROM tasks;
+             DROP TABLE tasks;
+             ALTER TABLE tasks_v2 RENAME TO tasks;
+             COMMIT;",
+        )?;
+        Ok(())
+    }
+
+    /// Проверяет, что таблицы и колонки действительно есть.
+    ///
+    /// Ложный `user_version` (или чужая схема под тем же номером) отвергается
+    /// до любых записей, а не принимается молча.
+    fn verify_schema(&self) -> Result<(), RegistryError> {
+        const REQUIRED: [(&str, &[&str]); 4] = [
+            (
+                "sessions",
+                &[
+                    "identity",
+                    "environment_id",
+                    "engine_id",
+                    "installation_id",
+                    "native_session_id",
+                    "project_id",
+                    "state",
+                ],
+            ),
+            ("tasks", &["task_id", "request_id", "session_key", "state"]),
+            ("event_cursors", &["stream_id", "cursor"]),
+            (
+                "request_ledger",
+                &["environment_id", "installation_id", "request_id"],
+            ),
+        ];
+        for (table, columns) in REQUIRED {
+            let mut statement = self
+                .connection
+                .prepare(&format!("PRAGMA table_info({table})"))?;
+            let present: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            if present.is_empty() {
+                return Err(RegistryError::SchemaInvalid(format!("нет таблицы {table}")));
+            }
+            for column in columns {
+                if !present.iter().any(|item| item == column) {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "в {table} нет колонки {column}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Пытается «забронировать» requestId в области environment+installation.

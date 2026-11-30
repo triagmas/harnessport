@@ -113,6 +113,12 @@ impl PluginManifest {
                 "манифест: пустой id или version",
             ));
         }
+        if self.entry.is_empty() {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "манифест: пустой entry (нужна команда запуска)",
+            ));
+        }
         // Неизвестное разрешение нельзя «проигнорировать»: это либо опечатка,
         // либо попытка получить больше, чем Core умеет проверять.
         for permission in &self.permissions {
@@ -260,6 +266,23 @@ mod tests {
         };
         let error = manifest.validate().expect_err("версия 999 несовместима");
         assert_eq!(error.code, ErrorCode::IncompatibleVersion);
+    }
+
+    #[test]
+    fn empty_entry_is_rejected() {
+        let mut manifest = PluginManifest {
+            id: "harnessport-node-mock".to_string(),
+            kind: PluginKind::EngineAdapter,
+            version: "0.1.0".to_string(),
+            sdk_api: SDK_API_VERSION.to_string(),
+            engine: Some("node-mock".to_string()),
+            entry: Vec::new(),
+            permissions: vec![],
+        };
+        let error = manifest.validate().expect_err("пустой entry");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        manifest.entry = vec!["node".to_string()];
+        manifest.validate().expect("непустой entry");
     }
 
     #[test]

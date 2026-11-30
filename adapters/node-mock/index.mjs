@@ -46,7 +46,8 @@ function handle(request) {
   if (request.jsonrpc !== '2.0') {
     return error(id, 'INCOMPATIBLE_VERSION', 'jsonrpc must be 2.0');
   }
-  const environmentId = scope?.environment_id ?? 'env-unknown';
+  const environmentId =
+    scope?.environment_id ?? params?.environmentId ?? 'env-unknown';
   switch (method) {
     case 'initialize':
       return respond(id, { result: { sdkApi: SDK_API, pluginId: 'harnessport-node-mock' } });

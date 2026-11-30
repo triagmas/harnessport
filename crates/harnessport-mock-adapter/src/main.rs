@@ -19,6 +19,17 @@ fn main() {
             continue;
         }
         let should_exit = line.contains("\"method\":\"shutdown\"");
+        // Спецметод burst: два кадра одним write, второй не должен потеряться.
+        if line.contains("\"method\":\"burst\"") {
+            if let Ok(request) = serde_json::from_str::<Value>(&line) {
+                let id = request.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let first = ok(id, json!({ "burst": "first" }));
+                let second = ok(id + 1, json!({ "burst": "second" }));
+                let _ = write!(stdout, "{first}\n{second}\n");
+                let _ = stdout.flush();
+            }
+            continue;
+        }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(request) => {
                 if request.get("method").and_then(Value::as_str) == Some("sendMessage") {

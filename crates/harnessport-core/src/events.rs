@@ -100,7 +100,7 @@ impl EventLog {
     /// события: часть истории потеряна, нужен snapshot.
     pub fn replay_after(&self, cursor: u64) -> Result<Vec<EventEnvelope>, PortError> {
         if let Some(oldest) = self.oldest_sequence() {
-            if cursor + 1 < oldest {
+            if cursor.saturating_add(1) < oldest {
                 return Err(PortError::new(
                     ErrorCode::CursorGap,
                     format!(

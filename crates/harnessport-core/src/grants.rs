@@ -4,6 +4,7 @@
 //! установкой, сессией и задачей. Ничего не разрешено «по умолчанию», и grant
 //! на одно разрешение не даёт другого (`tool.observe` ≠ `tool.provide`).
 
+use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
@@ -22,11 +23,36 @@ pub struct GrantScope {
 }
 
 impl GrantScope {
+    /// Проверяет согласованность вложенного SessionRef с полями scope.
+    pub fn validate(&self) -> Result<(), PortError> {
+        if let Some(session) = &self.session_ref {
+            let installation = &session.installation;
+            if installation.environment_id != self.environment_id {
+                return Err(PortError::new(
+                    ErrorCode::PermissionRequired,
+                    "grant.environment_id не совпадает с environment сессии",
+                ));
+            }
+            if let Some(installation_id) = &self.installation_id {
+                if installation_id != &installation.installation_id {
+                    return Err(PortError::new(
+                        ErrorCode::PermissionRequired,
+                        "grant.installation_id не совпадает с установкой сессии",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Покрывает ли grant указанный запрос.
     ///
     /// Чем уже grant, тем меньше запросов он покрывает: запрос без сессии не
     /// попадает под grant, выданный на конкретную сессию.
     pub fn covers(&self, requested: &GrantScope) -> bool {
+        if self.validate().is_err() || requested.validate().is_err() {
+            return false;
+        }
         if self.environment_id != requested.environment_id {
             return false;
         }
@@ -36,8 +62,12 @@ impl GrantScope {
             }
         }
         if let Some(session) = &self.session_ref {
-            if Some(session) != requested.session_ref.as_ref() {
-                return false;
+            // Сравнение по стабильному ключу: project_id — метаданные и может
+            // появиться позже, не превращая сессию в другую.
+            match &requested.session_ref {
+                Some(requested_session)
+                    if requested_session.identity_key() == session.identity_key() => {}
+                _ => return false,
             }
         }
         if let Some(task) = &self.task_id {

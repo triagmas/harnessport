@@ -478,3 +478,27 @@ async fn send_with_default_policy_is_denied() {
     assert_eq!(count.as_u64(), Some(0), "мок не получил ни одной отправки");
     adapter.shutdown().await;
 }
+#[tokio::test]
+async fn second_frame_in_one_write_is_not_lost() {
+    let mut process = PluginProcess::spawn_path(&PathBuf::from(env!(
+        "CARGO_BIN_EXE_harnessport-mock-adapter"
+    )))
+    .await
+    .expect("мок стартует");
+    // burst отдаёт два кадра одним write; первый — ответ на burst,
+    // второй — уже готовый ответ на следующий вызов.
+    let first = process
+        .call("burst", serde_json::json!({}))
+        .await
+        .expect("первый кадр");
+    assert_eq!(first.get("burst").and_then(|v| v.as_str()), Some("first"));
+    let second = process
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("второй кадр из того же write");
+    assert_eq!(
+        second.get("burst").and_then(|v| v.as_str()),
+        Some("second"),
+        "второй кадр прочитан, а не потерян"
+    );
+}

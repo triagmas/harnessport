@@ -134,3 +134,11 @@ fn request_scope_key_keeps_field_boundaries() {
     // Точный повтор — тот же ключ.
     assert_eq!(left, request_scope_key("env", "a|b", "c"));
 }
+
+#[test]
+fn cursor_at_u64_max_does_not_overflow() {
+    let mut log = EventLog::new(10);
+    log.append(event("a", "1")).expect("append");
+    let events = log.replay_after(u64::MAX).expect("без переполнения");
+    assert!(events.is_empty(), "после максимального cursor событий нет");
+}

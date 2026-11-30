@@ -272,3 +272,108 @@ fn incompatible_schema_version_fails_closed() {
     assert_eq!(count, 1, "данные не удалены");
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
+
+#[test]
+fn task_request_id_is_scoped_by_session_installation() {
+    // Два движка могут независимо принять одинаковый requestId.
+    let registry = Registry::in_memory().expect("реестр");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("окружение");
+    let first = session_with("env-a", "install-1", "native-1");
+    let second = session_with("env-a", "install-2", "native-1");
+    registry
+        .upsert_session(&first, "running")
+        .expect("сессия 1");
+    registry
+        .upsert_session(&second, "running")
+        .expect("сессия 2");
+
+    registry
+        .upsert_task(&task_for(&first, "task-1", "request-1"), "new")
+        .expect("задача 1");
+    registry
+        .upsert_task(&task_for(&second, "task-2", "request-1"), "new")
+        .expect("та же строка в другой установке — отдельная задача");
+
+    // А в рамках одной сессии requestId по-прежнему уникален.
+    let error = registry
+        .upsert_task(&task_for(&first, "task-3", "request-1"), "new")
+        .expect_err("дубль requestId в той же установке");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::Sqlite(_)
+    ));
+}
+
+#[test]
+fn upsert_session_updates_project_id() {
+    let registry = Registry::in_memory().expect("реестр");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("окружение");
+    let mut session = session_with("env-a", "install-1", "native-1");
+    registry
+        .upsert_session(&session, "running")
+        .expect("без проекта");
+    session.project_id = Some("project-42".to_string());
+    registry
+        .upsert_session(&session, "running")
+        .expect("проект обнаружен позже");
+    let stored = registry
+        .list_sessions()
+        .expect("список")
+        .into_iter()
+        .find(|item| item.session.identity_key() == session.identity_key())
+        .expect("сессия");
+    assert_eq!(
+        stored.session.project_id.as_deref(),
+        Some("project-42"),
+        "project_id должен обновляться, а не теряться"
+    );
+}
+
+#[test]
+fn bogus_schema_with_current_version_is_rejected() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    {
+        // Таблица tasks с чужими колонками и честный user_version=2.
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "CREATE TABLE sessions (identity TEXT PRIMARY KEY);
+                 CREATE TABLE tasks (wrong TEXT);
+                 CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
+                 CREATE TABLE request_ledger (environment_id TEXT);
+                 PRAGMA user_version = 2;",
+            )
+            .expect("схема");
+    }
+    let error = Registry::open(&path).expect_err("повреждённая схема");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::SchemaInvalid(_)
+    ));
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+fn session_with(environment: &str, installation: &str, native: &str) -> SessionRef {
+    SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new(environment).expect("id"),
+            engine_id: "dsh".to_string(),
+            installation_id: installation.to_string(),
+        },
+        native_session_id: native.to_string(),
+        project_id: None,
+    }
+}
+
+fn task_for(session: &SessionRef, task_id: &str, request_id: &str) -> TaskRef {
+    TaskRef {
+        task_id: task_id.to_string(),
+        request_id: request_id.to_string(),
+        session_ref: session.clone(),
+    }
+}

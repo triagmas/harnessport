@@ -105,8 +105,35 @@ pub struct ScopeRef {
 }
 
 impl ScopeRef {
+    /// Проверяет согласованность scope с вложенным `SessionRef`.
+    ///
+    /// Внешние `environment_id`/`installation_id` не могут противоречить
+    /// установке внутри сессии: иначе один grant покрывает чужую сессию.
+    pub fn validate(&self) -> Result<(), PortError> {
+        if let Some(session) = &self.session_ref {
+            let installation = &session.installation;
+            if installation.environment_id != self.environment_id {
+                return Err(PortError::permission_required(
+                    "scope.environment_id не совпадает с environment сессии",
+                ));
+            }
+            if let Some(installation_id) = &self.installation_id {
+                if installation_id != &installation.installation_id {
+                    return Err(PortError::permission_required(
+                        "scope.installation_id не совпадает с установкой сессии",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Является ли `other` подмножеством этого scope (по адресации).
     pub fn covers(&self, other: &ScopeRef) -> bool {
+        // Несогласованный scope не покрывает ничего: fail-closed.
+        if self.validate().is_err() || other.validate().is_err() {
+            return false;
+        }
         if self.environment_id != other.environment_id {
             return false;
         }
@@ -211,6 +238,16 @@ impl ToolCatalog {
                     "инструмент не объявлен",
                 )
             })?;
+
+        // Инструмент должен принадлежать той установке, от имени которой
+        // запрашивается право: иначе grant чужой установки откроет tool.
+        if let Some(installation) = &requested.installation_id {
+            if &tool.owner_installation.installation_id != installation {
+                return Err(PortError::permission_required(
+                    "инструмент принадлежит другой установке движка",
+                ));
+            }
+        }
 
         let required = tool.capability.as_str();
         let allowed = grants.iter().any(|grant| {

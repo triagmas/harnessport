@@ -88,6 +88,14 @@ async fn node_adapter_lists_and_reads_sessions() {
         .and_then(|value| value.as_array())
         .expect("sessions");
     assert_eq!(sessions.len(), 1);
+    // Core передаёт область в scope; Node-адаптер читает именно её.
+    assert_eq!(
+        sessions[0]
+            .pointer("/installation/environment_id")
+            .and_then(|value| value.as_str()),
+        Some("env-node"),
+        "окружение пришло из scope, а не угадано"
+    );
     let history = process
         .call_scoped("getHistory", serde_json::json!({}), Some(scope()))
         .await

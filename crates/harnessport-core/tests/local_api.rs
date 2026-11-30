@@ -535,3 +535,35 @@ async fn request_ids_that_break_url_round_trip_are_rejected() {
     assert!(fetched.starts_with("HTTP/1.1 200"), "{fetched}");
     assert!(fetched.contains("\"accepted\":true"), "{fetched}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn insecure_state_directory_leaves_no_registry_file() {
+    use std::os::unix::fs::symlink;
+    let real = TempDir::new();
+    let holder = TempDir::new();
+    let linked = holder.0.join("state-link");
+    symlink(&real.0, &linked).expect("symlink каталога");
+
+    // Каталог-симлинк отвергается до создания SQLite: побочных файлов нет.
+    CoreState::new(&linked).expect_err("небезопасный каталог состояния");
+    assert!(
+        !real.0.join("registry.sqlite").exists(),
+        "реестр не должен создаваться до проверки каталога"
+    );
+}
+
+#[tokio::test]
+async fn scoped_replay_does_not_report_false_gap() {
+    // Общий журнал вытеснил события, но scoped replay не должен отдавать 409:
+    // курсор относится к подмножеству окружения.
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+    let response = request(
+        address,
+        &get("/v1/events?cursor=0&environment_id=env-mock", Some(&token)),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"gap\":false"), "{response}");
+}

@@ -44,8 +44,10 @@ impl CoreState {
     /// Файл, а не память: scoped requestId, задачи и курсоры должны переживать
     /// перезапуск Core (B2).
     pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
-        std::fs::create_dir_all(state_dir)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        // Сначала безопасность каталога состояния: CoreAuth открывает state dir
+        // без симлинков и падает до любых побочных файлов. Только потом SQLite,
+        // чтобы небезопасный путь не оставлял после себя registry.sqlite.
+        let auth = CoreAuth::load_or_create(state_dir)?;
         let registry = Registry::open(&state_dir.join("registry.sqlite")).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
@@ -60,7 +62,7 @@ impl CoreState {
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
             capabilities: Vec::new(),
             requests: Arc::new(Mutex::new(RequestLedger::new())),
-            auth: Arc::new(CoreAuth::load_or_create(state_dir)?),
+            auth: Arc::new(auth),
         })
     }
 
@@ -90,6 +92,44 @@ impl CoreState {
                 // Ошибка БД: не считаем запрос принятым, снимаем RAM-бронь.
                 let mut requests = self.requests.lock().expect("requests");
                 let _ = requests.release(&key);
+                Err(PortError::new(ErrorCode::EngineError, error.to_string()))
+            }
+        }
+    }
+
+    /// Асинхронная бронь для HTTP: синхронный SQLite не держит async-воркер.
+    pub async fn claim_request_async(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, PortError> {
+        let requests = Arc::clone(&self.requests);
+        let registry = Arc::clone(&self.registry);
+        let (environment, installation, request) = (
+            environment_id.to_string(),
+            installation_id.to_string(),
+            request_id.to_string(),
+        );
+        let key = request_scope_key(&environment, &installation, &request);
+        {
+            let mut ledger = requests.lock().expect("requests");
+            if !ledger.claim(&key) {
+                return Ok(false);
+            }
+        }
+        let outcome = tokio::task::spawn_blocking(move || {
+            let registry = registry.lock().expect("registry");
+            registry.claim_request(&environment, &installation, &request)
+        })
+        .await
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        match outcome {
+            Ok(true) => Ok(true),
+            Ok(false) => Ok(false),
+            Err(error) => {
+                let mut ledger = requests.lock().expect("requests");
+                let _ = ledger.release(&key);
                 Err(PortError::new(ErrorCode::EngineError, error.to_string()))
             }
         }
@@ -339,20 +379,37 @@ async fn request_status(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    let registry = state.registry.lock().expect("registry");
-    match registry.has_request(&environment_id, &installation_id, &request_id) {
-        Ok(true) => Json(json!({
-            "accepted": true,
-            "requestId": request_id,
-            "environmentId": environment_id,
-            "installationId": installation_id,
-        }))
-        .into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "accepted": false, "requestId": request_id })),
-        )
+    let registry_handle = Arc::clone(&state.registry);
+    let lookup = (
+        environment_id.clone(),
+        installation_id.clone(),
+        request_id.clone(),
+    );
+    let found = tokio::task::spawn_blocking(move || {
+        let registry = registry_handle.lock().expect("registry");
+        registry.has_request(&lookup.0, &lookup.1, &lookup.2)
+    })
+    .await;
+    match found {
+        Ok(inner) => match inner {
+            Ok(true) => Json(json!({
+                "accepted": true,
+                "requestId": request_id,
+                "environmentId": environment_id,
+                "installationId": installation_id,
+            }))
             .into_response(),
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "accepted": false, "requestId": request_id })),
+            )
+                .into_response(),
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+            )
+                .into_response(),
+        },
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(PortError::new(ErrorCode::EngineError, error.to_string())),
@@ -375,13 +432,20 @@ async fn events(
         }
     }
     let log = state.events.lock().expect("events");
+    // При фильтре по окружению курсор относится к подмножеству событий, поэтому
+    // вытеснение в общем журнале не должно давать 409: отдаём доступное окно и
+    // явный маркер gap, чтобы подписчик решил сам. Без фильтра gap — ошибка.
     let replay = match log.replay_after(query.cursor) {
-        Ok(events) => events,
+        Ok(events) => (events, false),
+        Err(_) if query.environment_id.is_some() => {
+            (log.replay_after(u64::MAX).unwrap_or_default(), true)
+        }
         Err(error) => {
             // Дыра в истории: подписчик обязан пересинхронизироваться.
             return (StatusCode::CONFLICT, Json(error)).into_response();
         }
     };
+    let (replay, gap) = replay;
     // Область: запрошенное окружение не должно получать события других сред.
     let replay: Vec<_> = match query.environment_id.as_deref() {
         Some(requested) => replay
@@ -402,7 +466,7 @@ async fn events(
         .collect();
     frames.push(Ok(SseEvent::default()
         .event("cursor")
-        .data(json!({ "cursor": cursor }).to_string())));
+        .data(json!({ "cursor": cursor, "gap": gap }).to_string())));
     Sse::new(futures_util::stream::iter(frames))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()

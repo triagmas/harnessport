@@ -220,3 +220,60 @@ fn tool_owner_installation_must_match() {
         .validate_owner("tool-1", &installation("env-a"))
         .expect("своя установка");
 }
+
+#[test]
+fn authorize_rejects_tool_of_another_installation() {
+    use harnessport_protocol::capability::{
+        ScopeRef, ToolCatalog, ToolDescriptor, ToolGrantDescriptor,
+    };
+
+    let owner = EngineInstallationRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: "dsh".to_string(),
+        installation_id: "install-1".to_string(),
+    };
+    let other = EngineInstallationRef {
+        installation_id: "install-2".to_string(),
+        ..owner.clone()
+    };
+    let tool = ToolDescriptor::new("tool-1", owner, "tool.provide", json!({}));
+    let catalog: ToolCatalog = vec![tool].into();
+    let grant = ToolGrantDescriptor {
+        scope: ScopeRef {
+            environment_id: EnvironmentId::new("env-a").expect("id"),
+            installation_id: Some("install-2".to_string()),
+            session_ref: None,
+            task_id: None,
+        },
+        tool_id: "tool-1".to_string(),
+        permission: "tool.provide".to_string(),
+        expires_at: u64::MAX,
+    };
+    let scope = grant.scope.clone();
+    let error = catalog
+        .authorize("tool-1", &scope, &[grant], 1)
+        .expect_err("инструмент чужой установки");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+    let _ = other;
+}
+
+#[test]
+fn inconsistent_scope_does_not_cover_anything() {
+    use harnessport_protocol::capability::ScopeRef;
+    let scope = ScopeRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        installation_id: Some("install-1".to_string()),
+        session_ref: Some(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-b").expect("id"),
+                engine_id: "dsh".to_string(),
+                installation_id: "install-1".to_string(),
+            },
+            native_session_id: "native-1".to_string(),
+            project_id: None,
+        }),
+        task_id: None,
+    };
+    assert!(scope.validate().is_err(), "чужое окружение в сессии");
+    assert!(!scope.covers(&scope), "несогласованный scope fail-closed");
+}

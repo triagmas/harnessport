@@ -29,6 +29,8 @@ pub struct PluginProcess {
     child: Child,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
+    /// Байты, прочитанные сверх одного кадра: второй кадр не теряется.
+    pending: Vec<u8>,
     next_id: u64,
     call_timeout: Duration,
 }
@@ -92,6 +94,7 @@ impl PluginProcess {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            pending: Vec::new(),
             next_id: 1,
             call_timeout: DEFAULT_CALL_TIMEOUT,
         })
@@ -183,7 +186,7 @@ impl PluginProcess {
 
     /// Читает одну строку ответа, не позволяя кадру превысить лимит.
     async fn read_frame_line(&mut self) -> Result<String, PortError> {
-        let mut collected: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut collected: Vec<u8> = std::mem::take(&mut self.pending);
         let mut chunk = [0u8; 8 * 1024];
         loop {
             let read = tokio::io::AsyncReadExt::read(&mut self.stdout, &mut chunk)
@@ -197,7 +200,9 @@ impl PluginProcess {
             }
             collected.extend_from_slice(&chunk[..read]);
             if let Some(newline) = collected.iter().position(|byte| *byte == b'\n') {
-                collected.truncate(newline + 1);
+                // Хвост после нового кадра сохраняем: он уже прочитан из трубы.
+                let rest = collected.split_off(newline + 1);
+                self.pending = rest;
                 if collected.len() > MAX_FRAME_BYTES {
                     self.kill();
                     return Err(PortError::new(
@@ -397,10 +402,18 @@ impl PluginPort for ProcessAdapter {
         &mut self,
         environment_id: EnvironmentId,
     ) -> Result<Vec<Capability>, PortError> {
+        let scope = RequestScope {
+            environment_id: environment_id.clone(),
+            installation_id: None,
+            session_ref: None,
+            task_id: None,
+            request_id: None,
+        };
         let value = self
-            .call(
+            .call_raw(
                 "detect",
                 serde_json::json!({ "environmentId": environment_id.to_string() }),
+                Some(scope),
             )
             .await?;
         serde_json::from_value(value)
@@ -462,11 +475,11 @@ impl PluginPort for ProcessAdapter {
         }
 
         // 4. Идемпотентность: (environment, installation, requestId) не повторяется.
-        let request_key = format!(
-            "{}|{}|{}",
+        // Ключ с префиксами длины: иначе "a|b"+"c" и "a"+"b|c" схлопнутся.
+        let request_key = crate::events::request_scope_key(
             session.installation.environment_id.as_str(),
-            session.installation.installation_id,
-            request_id
+            session.installation.installation_id.as_str(),
+            request_id.as_str(),
         );
         if !self.ledger.claim(&request_key) {
             return Ok(serde_json::json!({
@@ -475,16 +488,22 @@ impl PluginPort for ProcessAdapter {
             }));
         }
 
-        self.call_raw(
-            "sendMessage",
-            serde_json::json!({
-                "sessionRef": session,
-                "text": text,
-                "requestId": request_id,
-            }),
-            Some(RequestScope::for_session(&session).with_request_id(request_id.clone())),
-        )
-        .await
+        let result = self
+            .call_raw(
+                "sendMessage",
+                serde_json::json!({
+                    "sessionRef": session,
+                    "text": text,
+                    "requestId": request_id,
+                }),
+                Some(RequestScope::for_session(&session).with_request_id(request_id.clone())),
+            )
+            .await;
+        if result.is_err() {
+            // Бронь снимается: неудачная отправка не должна блокировать повтор.
+            let _ = self.ledger.release(&request_key);
+        }
+        result
     }
 
     async fn shutdown(&mut self) {
