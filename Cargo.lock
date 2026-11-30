@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "harnessport-core"
+version = "0.1.0"
+dependencies = [
+ "harnessport-protocol",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "harnessport-protocol"
 version = "0.1.0"
 dependencies = [

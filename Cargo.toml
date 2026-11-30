@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/harnessport-protocol"]
+members = ["crates/harnessport-protocol", "crates/harnessport-core"]
 resolver = "3"
 
 [workspace.package]
