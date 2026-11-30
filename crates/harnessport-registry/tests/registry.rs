@@ -634,16 +634,55 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
     assert_eq!(registry.schema_version().expect("версия"), 4);
-    // Старая бронь сохранена с пустым engine и продолжает блокировать повтор.
+    // Backfill: в базе один движок для этой установки (dsh), поэтому бронь
+    // получила engine=dsh и блокирует повтор в новом send-пути.
     assert!(
         !registry
             .claim_request_scoped("env-a", "install-1", "", "request-old")
-            .expect("старая бронь")
+            .expect("бронь без движка")
+    );
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
+            .expect("backfill: повтор dsh блокируется")
+    );
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn legacy_claim_without_engine_blocks_every_engine() {
+    // Если однозначно восстановить движок нельзя, legacy-бронь (engine='')
+    // остаётся wildcard: at-most-once важнее возможной ложной дедупликации.
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    let registry = Registry::open(&path).expect("схема v4");
+    drop(registry);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute(
+                "INSERT INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id)
+                 VALUES ('env-a', 'install-1', '', 'request-legacy')",
+                [],
+            )
+            .expect("legacy row");
+    }
+    let registry = Registry::open(&path).expect("повторное открытие");
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-legacy")
+            .expect("dsh заблокирован legacy-бронью")
+    );
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "pi", "request-legacy")
+            .expect("pi заблокирован legacy-бронью")
     );
     assert!(
         registry
-            .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
-            .expect("новый движок — отдельная бронь")
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-new")
+            .expect("новый requestId бронируется")
     );
     std::fs::remove_dir_all(&directory).expect("очистка");
 }

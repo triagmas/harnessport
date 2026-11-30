@@ -788,3 +788,56 @@ async fn db_error_releases_ram_claim_so_retry_can_send() {
     adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[tokio::test]
+async fn legacy_claim_without_engine_blocks_retry_end_to_end() {
+    // Апгрейд: старая бронь (engine='') не знает движка. Повтор того же
+    // requestId через новый send-путь НЕ должен уйти в нативную сессию.
+    let directory = std::env::temp_dir().join(format!("dedupe-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    {
+        let connection =
+            rusqlite::Connection::open(directory.join("registry.sqlite")).expect("conn");
+        connection
+            .execute(
+                "INSERT INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id)
+                 VALUES ('env-mock', 'mock-install', '', 'req-legacy')",
+                [],
+            )
+            .expect("legacy claim");
+    }
+    let session = session_for("mock");
+    let mut adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let repeat = adapter
+        .send_message(session, "повтор".to_string(), "req-legacy".to_string())
+        .await
+        .expect("повтор");
+    assert_eq!(
+        repeat.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "legacy-бронь должна блокировать повтор: {repeat:?}"
+    );
+    assert_eq!(
+        repeat.get("status").and_then(|v| v.as_str()),
+        Some("outcome_unknown"),
+        "исход неизвестен, accepted не заявляем"
+    );
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(count.as_u64(), Some(0), "в сессию ничего не отправлено");
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}

@@ -185,7 +185,14 @@ impl Registry {
                      SELECT environment_id, installation_id, '', request_id, created_at
                      FROM request_ledger;
                  DROP TABLE request_ledger;
-                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
+                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;
+                 UPDATE request_ledger SET engine_id = COALESCE((
+                     SELECT MIN(s.engine_id) FROM sessions s
+                     WHERE s.environment_id = request_ledger.environment_id
+                       AND s.installation_id = request_ledger.installation_id
+                     GROUP BY s.engine_id HAVING COUNT(DISTINCT s.engine_id) = 1
+                 ), engine_id)
+                 WHERE engine_id = '';",
             )?;
             Ok(())
         })();
@@ -564,6 +571,36 @@ impl Registry {
             return Err(RegistryError::Invalid(
                 "request scope: пустые environment_id/installation_id".to_string(),
             ));
+        }
+        // Legacy-бронь (engine='') не знает движка: она должна блокировать
+        // любой, иначе апгрейд потерял бы at-most-once для старых requestId.
+        // Обратная цена — возможная ложная дедупликация для таких строк;
+        // она безопаснее повторной отправки в нативную сессию.
+        // Бронь без движка (engine='') блокирует любой движок; запрос без
+        // движка (HTTP) блокируется любой бронью того же requestId.
+        let already: bool = if engine_id.is_empty() {
+            self.connection.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM request_ledger
+                     WHERE environment_id = ?1 AND installation_id = ?2
+                       AND request_id = ?3
+                 )",
+                params![environment_id, installation_id, request_id],
+                |row| row.get(0),
+            )?
+        } else {
+            self.connection.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM request_ledger
+                     WHERE environment_id = ?1 AND installation_id = ?2
+                       AND request_id = ?3 AND engine_id IN ('', ?4)
+                 )",
+                params![environment_id, installation_id, request_id, engine_id],
+                |row| row.get(0),
+            )?
+        };
+        if already {
+            return Ok(false);
         }
         let changed = self.connection.execute(
             "INSERT OR IGNORE INTO request_ledger
