@@ -1,0 +1,420 @@
+//! Реестр метаданных на SQLite (R1.6).
+//!
+//! Здесь только адреса и состояния: окружения, установки, ссылки на нативные
+//! сессии, задачи и курсоры событий. Нативные диалоги, сообщения, credentials
+//! и содержимое истории в реестр не попадают и не дублируются.
+
+use harnessport_protocol::capability::Capability;
+use harnessport_protocol::identity::{
+    EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
+    HostOs, SessionRef,
+};
+use harnessport_protocol::task::TaskRef;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+/// Сбой реестра.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    /// Ошибка SQLite.
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Некорректные данные в реестре.
+    #[error("реестр: {0}")]
+    Invalid(String),
+}
+
+/// Запись о нативной сессии (адрес + состояние, без истории).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    /// Адрес сессии.
+    pub session: SessionRef,
+    /// Состояние, например `discovered`.
+    pub state: String,
+}
+
+impl SessionRecord {
+    /// Ключ идентичности для БД.
+    pub fn identity_key(&self) -> String {
+        self.session.identity_key()
+    }
+}
+
+/// Реестр метаданных.
+pub struct Registry {
+    connection: Connection,
+}
+
+impl Registry {
+    /// Открывает (или создаёт) реестр в файле и применяет схему.
+    pub fn open(path: &Path) -> Result<Self, RegistryError> {
+        let connection = Connection::open(path)?;
+        let registry = Self { connection };
+        registry.migrate()?;
+        Ok(registry)
+    }
+
+    /// Открывает реестр в памяти (для тестов).
+    pub fn in_memory() -> Result<Self, RegistryError> {
+        let connection = Connection::open_in_memory()?;
+        let registry = Self { connection };
+        registry.migrate()?;
+        Ok(registry)
+    }
+
+    fn migrate(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS environments (
+                id          TEXT PRIMARY KEY,
+                host_os     TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                locator     TEXT NOT NULL,
+                state       TEXT NOT NULL,
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS installations (
+                identity      TEXT PRIMARY KEY,
+                environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+                engine_id     TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                version       TEXT,
+                state         TEXT NOT NULL,
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                identity          TEXT PRIMARY KEY,
+                environment_id    TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+                engine_id         TEXT NOT NULL,
+                installation_id   TEXT NOT NULL,
+                native_session_id TEXT NOT NULL,
+                project_id        TEXT,
+                state             TEXT NOT NULL,
+                updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id     TEXT PRIMARY KEY,
+                request_id  TEXT NOT NULL UNIQUE,
+                session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                state       TEXT NOT NULL,
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS event_cursors (
+                stream_id TEXT PRIMARY KEY,
+                cursor    INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    /// Сколько таблиц создано (для проверки схемы в тестах).
+    pub fn table_names(&self) -> Result<Vec<String>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Все колонки таблицы (для проверки отсутствия полей с текстом диалогов).
+    pub fn columns(&self, table: &str) -> Result<Vec<String>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Сохраняет или обновляет окружение.
+    pub fn upsert_environment(
+        &self,
+        environment: &EnvironmentDescriptor,
+    ) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO environments (id, host_os, kind, locator, state)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                host_os=excluded.host_os, kind=excluded.kind,
+                locator=excluded.locator, state=excluded.state,
+                updated_at=datetime('now')",
+            params![
+                environment.id.as_str(),
+                host_os_text(environment.host_os),
+                kind_text(environment.kind),
+                environment.locator,
+                state_text(environment.state),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Список окружений.
+    pub fn list_environments(&self) -> Result<Vec<EnvironmentDescriptor>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, host_os, kind, locator, state FROM environments ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut environments = Vec::new();
+        for row in rows {
+            let (id, host_os, kind, locator, state) = row?;
+            environments.push(EnvironmentDescriptor {
+                id: EnvironmentId::new(id)
+                    .map_err(|error| RegistryError::Invalid(error.to_string()))?,
+                host_os: host_os_from(&host_os)?,
+                kind: kind_from(&kind)?,
+                locator,
+                state: state_from(&state)?,
+            });
+        }
+        Ok(environments)
+    }
+
+    /// Сохраняет установку движка.
+    pub fn upsert_installation(
+        &self,
+        installation: &EngineInstallationRef,
+        version: Option<&str>,
+        state: &str,
+    ) -> Result<(), RegistryError> {
+        installation
+            .validate()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO installations (identity, environment_id, engine_id, installation_id, version, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(identity) DO UPDATE SET
+                version=excluded.version, state=excluded.state,
+                updated_at=datetime('now')",
+            params![
+                installation_identity(installation),
+                installation.environment_id.as_str(),
+                installation.engine_id,
+                installation.installation_id,
+                version,
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Сохраняет или обновляет ссылку на нативную сессию.
+    pub fn upsert_session(&self, session: &SessionRef, state: &str) -> Result<(), RegistryError> {
+        session
+            .validate()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO sessions (identity, environment_id, engine_id, installation_id,
+                                   native_session_id, project_id, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(identity) DO UPDATE SET
+                state=excluded.state, updated_at=datetime('now')",
+            params![
+                session.identity_key(),
+                session.installation.environment_id.as_str(),
+                session.installation.engine_id,
+                session.installation.installation_id,
+                session.native_session_id,
+                session.project_id,
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Все сессии.
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, RegistryError> {
+        let mut statement = self.connection.prepare(
+            "SELECT environment_id, engine_id, installation_id, native_session_id, project_id, state
+             FROM sessions ORDER BY identity",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (environment_id, engine_id, installation_id, native_session_id, project_id, state) =
+                row?;
+            sessions.push(SessionRecord {
+                session: SessionRef {
+                    installation: EngineInstallationRef {
+                        environment_id: EnvironmentId::new(environment_id)
+                            .map_err(|error| RegistryError::Invalid(error.to_string()))?,
+                        engine_id,
+                        installation_id,
+                    },
+                    native_session_id,
+                    project_id,
+                },
+                state,
+            });
+        }
+        Ok(sessions)
+    }
+
+    /// Сохраняет или обновляет задачу.
+    pub fn upsert_task(&self, task: &TaskRef, state: &str) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO tasks (task_id, request_id, session_key, state)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                state=excluded.state, updated_at=datetime('now')",
+            params![
+                task.task_id,
+                task.request_id,
+                task.session_ref.identity_key(),
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Состояние задачи.
+    pub fn task_state(&self, task_id: &str) -> Result<Option<String>, RegistryError> {
+        let state = self
+            .connection
+            .query_row(
+                "SELECT state FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(state)
+    }
+
+    /// Задача по requestId (защита от повторной вставки).
+    pub fn task_by_request(&self, request_id: &str) -> Result<Option<String>, RegistryError> {
+        let task = self
+            .connection
+            .query_row(
+                "SELECT task_id FROM tasks WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(task)
+    }
+
+    /// Сохраняет позицию подписчика событий.
+    pub fn save_cursor(&self, stream_id: &str, cursor: u64) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO event_cursors (stream_id, cursor) VALUES (?1, ?2)
+             ON CONFLICT(stream_id) DO UPDATE SET cursor=excluded.cursor, updated_at=datetime('now')",
+            params![stream_id, cursor],
+        )?;
+        Ok(())
+    }
+
+    /// Позиция подписчика событий.
+    pub fn load_cursor(&self, stream_id: &str) -> Result<u64, RegistryError> {
+        let cursor = self
+            .connection
+            .query_row(
+                "SELECT cursor FROM event_cursors WHERE stream_id = ?1",
+                params![stream_id],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?;
+        Ok(cursor.unwrap_or(0))
+    }
+}
+
+/// Ключ установки: environment + engine + installation.
+pub fn installation_identity(installation: &EngineInstallationRef) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}",
+        installation.environment_id.as_str().len(),
+        installation.environment_id.as_str(),
+        installation.engine_id.len(),
+        installation.engine_id,
+        installation.installation_id.len(),
+        installation.installation_id,
+    )
+}
+
+fn host_os_text(value: HostOs) -> &'static str {
+    match value {
+        HostOs::Windows => "windows",
+        HostOs::Linux => "linux",
+        HostOs::MacOs => "macos",
+    }
+}
+
+fn host_os_from(value: &str) -> Result<HostOs, RegistryError> {
+    match value {
+        "windows" => Ok(HostOs::Windows),
+        "linux" => Ok(HostOs::Linux),
+        "macos" => Ok(HostOs::MacOs),
+        other => Err(RegistryError::Invalid(format!("host_os {other}"))),
+    }
+}
+
+fn kind_text(value: EnvironmentKind) -> &'static str {
+    match value {
+        EnvironmentKind::Host => "host",
+        EnvironmentKind::WslDistro => "wsl_distro",
+        EnvironmentKind::Container => "container",
+    }
+}
+
+fn kind_from(value: &str) -> Result<EnvironmentKind, RegistryError> {
+    match value {
+        "host" => Ok(EnvironmentKind::Host),
+        "wsl_distro" => Ok(EnvironmentKind::WslDistro),
+        "container" => Ok(EnvironmentKind::Container),
+        other => Err(RegistryError::Invalid(format!("kind {other}"))),
+    }
+}
+
+fn state_text(value: EnvironmentState) -> &'static str {
+    match value {
+        EnvironmentState::Online => "online",
+        EnvironmentState::Offline => "offline",
+        EnvironmentState::Unknown => "unknown",
+    }
+}
+
+fn state_from(value: &str) -> Result<EnvironmentState, RegistryError> {
+    match value {
+        "online" => Ok(EnvironmentState::Online),
+        "offline" => Ok(EnvironmentState::Offline),
+        "unknown" => Ok(EnvironmentState::Unknown),
+        other => Err(RegistryError::Invalid(format!("state {other}"))),
+    }
+}
+
+/// Совместимость: capability сохраняется только как имя+поддержка (без секретов).
+pub fn capability_pair(capability: &Capability) -> (String, bool) {
+    (capability.name.clone(), capability.supported)
+}
