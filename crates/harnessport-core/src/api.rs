@@ -252,6 +252,33 @@ struct RequestClaim {
 /// Возвращает 201 на новую область, 409 `BUSY` на повтор. Забронированный
 /// requestId можно прочитать через `GET /v1/requests/...` (в том числе после
 /// перезапуска Core) — 201 не выдаёт себя за созданную задачу.
+/// Проверяет идентификатор области: он должен однозначно читаться из URL.
+fn validate_scope_id(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{field} не может быть пустым"));
+    }
+    if value != value.trim() {
+        return Err(format!("{field} не должен содержать пробелы по краям"));
+    }
+    if value == "." || value == ".." {
+        return Err(format!(
+            "{field} не может быть '.' или '..' (нормализуется URL)"
+        ));
+    }
+    if value
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err(format!(
+            "{field} не должен содержать '/', '\\' или управляющие символы"
+        ));
+    }
+    if value.chars().count() > 128 {
+        return Err(format!("{field} длиннее 128 символов"));
+    }
+    Ok(())
+}
+
 async fn claim_request_endpoint(
     State(state): State<CoreState>,
     headers: HeaderMap,
@@ -260,11 +287,16 @@ async fn claim_request_endpoint(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    if body.request_id.trim().is_empty() || body.installation_id.trim().is_empty() {
-        return bad_request("нужны request_id и installation_id");
-    }
-    if EnvironmentId::new(body.environment_id.clone()).is_err() {
-        return bad_request("некорректный environment_id");
+    // Идентификаторы должны переживать путь URL: клиенты нормализуют сегменты
+    // "." и "..", поэтому такие значения нельзя даже принимать в бронь.
+    for (field, value) in [
+        ("environment_id", body.environment_id.as_str()),
+        ("installation_id", body.installation_id.as_str()),
+        ("request_id", body.request_id.as_str()),
+    ] {
+        if let Err(message) = validate_scope_id(field, value) {
+            return bad_request(&message);
+        }
     }
     match state.claim_request(
         &body.environment_id,

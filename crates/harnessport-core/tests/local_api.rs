@@ -482,3 +482,34 @@ async fn ambiguous_request_fields_are_not_collapsed() {
     let duplicate = post_json(address, "/v1/requests", first, &token).await;
     assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
 }
+
+#[tokio::test]
+async fn request_ids_that_break_url_round_trip_are_rejected() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+
+    // "." и ".." нормализуются клиентом и до GET не доходят — принимать нельзя.
+    for request_id in [".", "..", "a/b", "a\\b", " пробел ", ""] {
+        let body = format!(
+            r#"{{"environment_id":"env-mock","installation_id":"install-1","request_id":"{request_id}"}}"#
+        );
+        let response = post_json(address, "/v1/requests", &body, &token).await;
+        assert!(
+            response.starts_with("HTTP/1.1 400"),
+            "request_id {request_id:?} должен отвергаться: {response}"
+        );
+    }
+
+    // Законные точки внутри сегмента нормализацию переживают: round-trip цел.
+    let body =
+        r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req.1..2"}"#;
+    let created = post_json(address, "/v1/requests", body, &token).await;
+    assert!(created.starts_with("HTTP/1.1 201"), "{created}");
+    let fetched = request(
+        address,
+        &get("/v1/requests/env-mock/install-1/req.1..2", Some(&token)),
+    )
+    .await;
+    assert!(fetched.starts_with("HTTP/1.1 200"), "{fetched}");
+    assert!(fetched.contains("\"accepted\":true"), "{fetched}");
+}
