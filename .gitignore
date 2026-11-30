@@ -10,3 +10,6 @@ daemon/.state/
 # сырые перехваченные тела — только локально, не в репозиторий
 daemon/test/*.raw.log
 *.log
+
+# Rust build artifacts
+/target/
