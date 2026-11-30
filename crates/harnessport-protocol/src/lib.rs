@@ -3,4 +3,7 @@
 //! Этот crate — единственный владелец wire/domain-типов V2. Он не знает про
 //! конкретные движки (DSH/Pi/OpenCode/Codex) и не читает нативные сессии.
 
+pub mod capability;
+pub mod errors;
 pub mod identity;
+pub mod task;
