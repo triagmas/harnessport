@@ -265,8 +265,37 @@ pub struct ProcessAdapter {
 impl ProcessAdapter {
     /// Запускает адаптер по манифесту и проводит `initialize`.
     pub async fn start(manifest: PluginManifest) -> Result<Self, PortError> {
+        Self::start_resolved(manifest, None).await
+    }
+
+    /// Запускает адаптер из файла манифеста.
+    ///
+    /// Относительные пути в `entry` разрешаются от каталога манифеста: манифест
+    /// должен работать из любого cwd, а не только из корня репозитория.
+    pub async fn from_manifest_path(path: &Path) -> Result<Self, PortError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let manifest: PluginManifest = serde_json::from_str(&text)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let base = path.parent().map(Path::to_path_buf);
+        Self::start_resolved(manifest, base).await
+    }
+
+    async fn start_resolved(
+        manifest: PluginManifest,
+        base: Option<std::path::PathBuf>,
+    ) -> Result<Self, PortError> {
         manifest.validate()?;
-        let mut process = PluginProcess::spawn(&manifest.entry).await?;
+        let mut entry = manifest.entry.clone();
+        if let Some(base) = &base {
+            for part in entry.iter_mut().skip(1) {
+                // Пути от каталога манифеста: результат не зависит от cwd.
+                if std::path::Path::new(part.as_str()).is_relative() {
+                    *part = base.join(&*part).display().to_string();
+                }
+            }
+        }
+        let mut process = PluginProcess::spawn(&entry).await?;
         let init = process
             .call(
                 "initialize",

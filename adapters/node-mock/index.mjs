@@ -51,13 +51,13 @@ function handle(request) {
     case 'initialize':
       return respond(id, { result: { sdkApi: SDK_API, pluginId: 'harnessport-node-mock' } });
     case 'detect':
-      return respond(id, { result: { capabilities: capabilities() } });
+      return respond(id, { result: capabilities() });
     case 'listSessions':
       return respond(id, { result: { sessions: [sessionRef(environmentId)] } });
     case 'getHistory':
       return respond(id, { result: { messages: [], source: 'node-mock' } });
     case 'getCapabilities':
-      return respond(id, { result: { capabilities: capabilities() } });
+      return respond(id, { result: capabilities() });
     case 'sendMessage': {
       if (SESSION_SEND_SUPPORTED !== true) {
         return error(id, 'UNSUPPORTED', 'session.send не поддержан node-моком');

@@ -1,6 +1,7 @@
 //! Контракт «Core ↔ адаптер на другом языке»: Node.js mock (B3).
 
-use harnessport_core::plugin_process::PluginProcess;
+use harnessport_core::plugin_process::{PluginProcess, ProcessAdapter};
+use harnessport_core::ports::plugin::PluginPort;
 use harnessport_protocol::errors::ErrorCode;
 use harnessport_protocol::identity::EnvironmentId;
 use harnessport_protocol::ipc::RequestScope;
@@ -51,10 +52,7 @@ async fn node_adapter_declares_read_only_capabilities() {
         .call_scoped("detect", serde_json::json!({}), Some(scope()))
         .await
         .expect("detect");
-    let capabilities = result
-        .get("capabilities")
-        .and_then(|value| value.as_array())
-        .expect("capabilities");
+    let capabilities = result.as_array().expect("capabilities — массив");
     let send = capabilities
         .iter()
         .find(|item| item.get("name").and_then(|v| v.as_str()) == Some("session.send"))
@@ -114,4 +112,25 @@ async fn node_adapter_manifest_passes_validation() {
     broken.permissions.push("root.everything".to_string());
     let error = broken.validate().expect_err("unknown permission");
     assert_eq!(error.code, ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn node_adapter_starts_through_manifest_loading_path() {
+    // Не собираем argv руками: Core читает manifest.json и разрешает
+    // относительный entry от каталога манифеста. Если относительный путь
+    // сломан, тест обязан упасть, даже когда абсолютный запуск работает.
+    let manifest_path = repository_root().join("adapters/node-mock/manifest.json");
+    let adapter = ProcessAdapter::from_manifest_path(&manifest_path)
+        .await
+        .expect("адаптер стартует по манифесту");
+    let mut adapter = adapter;
+    let caps = adapter
+        .detect(EnvironmentId::new("env-node").expect("id"))
+        .await
+        .expect("detect через манифест");
+    assert!(
+        caps.iter()
+            .any(|cap| cap.name == "session.send" && !cap.supported)
+    );
+    adapter.shutdown().await;
 }

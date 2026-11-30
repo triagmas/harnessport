@@ -4,6 +4,6 @@
   "version": "0.1.0",
   "sdk_api": "1",
   "engine": "node-mock",
-  "entry": ["node", "adapters/node-mock/index.mjs"],
+  "entry": ["node", "index.mjs"],
   "permissions": ["session.read", "session.watch"]
 }
