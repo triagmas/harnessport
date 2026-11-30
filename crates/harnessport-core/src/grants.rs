@@ -16,6 +16,9 @@ pub struct GrantScope {
     pub environment_id: EnvironmentId,
     /// Конкретная установка движка, если grant сужен.
     pub installation_id: Option<String>,
+    /// Конкретный движок: engine входит в идентичность установки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
     /// Конкретная нативная сессия, если grant сужен.
     pub session_ref: Option<SessionRef>,
     /// Конкретная задача, если grant сужен.
@@ -41,6 +44,14 @@ impl GrantScope {
                     ));
                 }
             }
+            if let Some(engine_id) = &self.engine_id {
+                if engine_id != &installation.engine_id {
+                    return Err(PortError::new(
+                        ErrorCode::PermissionRequired,
+                        "grant.engine_id не совпадает с движком сессии",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -55,6 +66,11 @@ impl GrantScope {
         }
         if self.environment_id != requested.environment_id {
             return false;
+        }
+        if let Some(engine) = &self.engine_id {
+            if Some(engine) != requested.engine_id.as_ref() {
+                return false;
+            }
         }
         if let Some(installation) = &self.installation_id {
             if Some(installation) != requested.installation_id.as_ref() {

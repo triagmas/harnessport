@@ -347,3 +347,60 @@ fn duplicate_tool_id_selects_the_owner_not_the_first() {
         .authorize("tool-1", &requested, &[grant], 1)
         .expect("владелец pi выбран, а не первый dsh");
 }
+
+#[test]
+fn grant_of_another_engine_does_not_authorize_tool() {
+    let catalog = ToolCatalog::from([ToolDescriptor::new(
+        "tool-1",
+        EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-a").expect("id"),
+            engine_id: "dsh".to_string(),
+            installation_id: "install-1".to_string(),
+        },
+        "tool.provide",
+        json!({}),
+    )]);
+    let requested = harnessport_protocol::capability::ScopeRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: Some("dsh".to_string()),
+        installation_id: Some("install-1".to_string()),
+        session_ref: None,
+        task_id: None,
+    };
+    // Grant выдан Pi на ту же установку и тот же tool_id.
+    let pi_grant = ToolGrantDescriptor {
+        scope: harnessport_protocol::capability::ScopeRef {
+            engine_id: Some("pi".to_string()),
+            ..requested.clone()
+        },
+        tool_id: "tool-1".to_string(),
+        permission: "tool.provide".to_string(),
+        expires_at: u64::MAX,
+    };
+    let error = catalog
+        .authorize("tool-1", &requested, &[pi_grant], 1)
+        .expect_err("grant pi не авторизует dsh tool");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+}
+
+#[test]
+fn nested_session_of_another_engine_is_inconsistent() {
+    use harnessport_protocol::identity::{EngineInstallationRef, SessionRef};
+    let scope = harnessport_protocol::capability::ScopeRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: Some("dsh".to_string()),
+        installation_id: Some("install-1".to_string()),
+        session_ref: Some(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-a").expect("id"),
+                engine_id: "pi".to_string(),
+                installation_id: "install-1".to_string(),
+            },
+            native_session_id: "native-1".to_string(),
+            project_id: None,
+        }),
+        task_id: None,
+    };
+    assert!(scope.validate().is_err(), "engine сессии не совпадает");
+    assert!(!scope.covers(&scope), "несогласованный scope fail-closed");
+}

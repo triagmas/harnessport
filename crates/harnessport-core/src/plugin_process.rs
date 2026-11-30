@@ -312,6 +312,8 @@ pub struct ProcessAdapter {
     // Общий журнал идемпотентности: переживает перезапуск адаптера, иначе
     // повтор после неопределённой IPC-ошибки уйдёт в нативную сессию снова.
     ledger: Arc<AsyncMutex<RequestLedger>>,
+    /// Постоянный журнал (SQLite): переживает перезапуск всего Core.
+    durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
 }
 
 impl ProcessAdapter {
@@ -324,8 +326,9 @@ impl ProcessAdapter {
     pub async fn start(
         manifest: PluginManifest,
         ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger).await
+        Self::start_resolved(manifest, None, ledger, durable).await
     }
 
     /// Запускает адаптер из файла манифеста.
@@ -335,6 +338,7 @@ impl ProcessAdapter {
     pub async fn from_manifest_path(
         path: &Path,
         ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
     ) -> Result<Self, PortError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
@@ -343,13 +347,14 @@ impl ProcessAdapter {
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
         let base = Some(resolve_manifest_base(path));
-        Self::start_resolved(manifest, base, ledger).await
+        Self::start_resolved(manifest, base, ledger, durable).await
     }
 
     async fn start_resolved(
         manifest: PluginManifest,
         base: Option<std::path::PathBuf>,
         ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
     ) -> Result<Self, PortError> {
         manifest.validate()?;
         // Никаких переписываний argv: литералы и флаги остаются как в манифесте.
@@ -390,6 +395,7 @@ impl ProcessAdapter {
             capabilities: CapabilitySet::new(),
             grants: GrantStore::new(),
             ledger,
+            durable,
         })
     }
 
@@ -512,6 +518,7 @@ impl PluginPort for ProcessAdapter {
         let scope = GrantScope {
             environment_id: session.installation.environment_id.clone(),
             installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
             session_ref: Some(session.clone()),
             task_id: None,
         };
@@ -532,14 +539,39 @@ impl PluginPort for ProcessAdapter {
             request_id.as_str(),
         );
         let mut ledger = self.ledger.lock().await;
-        if !ledger.claim(&request_key) {
+        let memory_known = !ledger.claim(&request_key);
+        drop(ledger);
+        if memory_known {
+            // Принят ли prompt движком — неизвестно; не утверждаем accepted.
             return Ok(serde_json::json!({
                 "deduplicated": true,
-                "status": "already_accepted",
+                "status": "outcome_unknown",
                 "requestId": request_id,
             }));
         }
-        drop(ledger);
+        if let Some(durable) = &self.durable {
+            let (environment, installation) = (
+                session.installation.environment_id.as_str().to_string(),
+                session.installation.installation_id.clone(),
+            );
+            let registry = durable.lock().expect("registry");
+            let claimed = registry.claim_request(&environment, &installation, &request_id);
+            drop(registry);
+            match claimed {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(serde_json::json!({
+                        "deduplicated": true,
+                        "status": "outcome_unknown",
+                        "requestId": request_id,
+                    }));
+                }
+                // Ошибка БД: не отправляем, исход неизвестен.
+                Err(error) => {
+                    return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
+                }
+            }
+        }
 
         let result = self
             .call_raw(

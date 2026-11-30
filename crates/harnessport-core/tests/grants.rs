@@ -31,6 +31,7 @@ fn scope(environment_id: &str) -> GrantScope {
     GrantScope {
         environment_id: environment(environment_id),
         installation_id: None,
+        engine_id: None,
         session_ref: None,
         task_id: None,
     }
@@ -141,4 +142,41 @@ fn wrong_installation_denies() {
     let mut other_install = scope("env-a");
     other_install.installation_id = Some("install-2".to_string());
     assert!(!store.allows("session.send", &other_install, now()));
+}
+
+#[test]
+fn grant_of_another_engine_does_not_cover() {
+    use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
+    let session = |engine: &str| SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-a").expect("id"),
+            engine_id: engine.to_string(),
+            installation_id: "install-1".to_string(),
+        },
+        native_session_id: "native-1".to_string(),
+        project_id: None,
+    };
+    let pi_grant = GrantScope {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        installation_id: Some("install-1".to_string()),
+        engine_id: Some("pi".to_string()),
+        session_ref: None,
+        task_id: None,
+    };
+    let dsh_request = GrantScope {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        installation_id: Some("install-1".to_string()),
+        engine_id: Some("dsh".to_string()),
+        session_ref: Some(session("dsh")),
+        task_id: None,
+    };
+    assert!(
+        !pi_grant.covers(&dsh_request),
+        "grant движка pi не должен покрывать dsh"
+    );
+    let dsh_grant = GrantScope {
+        engine_id: Some("dsh".to_string()),
+        ..pi_grant.clone()
+    };
+    assert!(dsh_grant.covers(&dsh_request), "тот же движок покрывает");
 }

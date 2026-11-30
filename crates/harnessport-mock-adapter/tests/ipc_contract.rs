@@ -37,7 +37,7 @@ fn environment(id: &str) -> EnvironmentId {
 
 #[tokio::test]
 async fn mock_adapter_initializes_and_reports_capabilities() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
         .await
         .expect("адаптер стартует");
     let capabilities = adapter
@@ -59,7 +59,7 @@ async fn mock_adapter_initializes_and_reports_capabilities() {
 
 #[tokio::test]
 async fn mock_adapter_lists_sessions_and_history() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
         .await
         .expect("старт");
     let sessions = adapter
@@ -149,7 +149,7 @@ async fn child_exit_returns_disconnected() {
 async fn incompatible_sdk_version_is_rejected() {
     let mut manifest = mock_manifest();
     manifest.sdk_api = "2".to_string();
-    let error = ProcessAdapter::start(manifest, fresh_ledger())
+    let error = ProcessAdapter::start(manifest, fresh_ledger(), None)
         .await
         .expect_err("версия 2 несовместима");
     assert_eq!(error.code, ErrorCode::IncompatibleVersion);
@@ -174,7 +174,7 @@ async fn oversized_request_is_rejected_before_write() {
 
 #[tokio::test]
 async fn adapter_survives_rejected_call() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
         .await
         .expect("старт");
     // Публичный call не пускает произвольные методы, включая мутирующие.
@@ -196,7 +196,7 @@ async fn adapter_survives_rejected_call() {
 async fn raw_call_cannot_bypass_send_checks() {
     // Регрессия: раньше adapter.call("sendMessage", ...) уходил в child в обход
     // capability/grant/dedupe. Теперь публичный call — только read-only.
-    let adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+    let adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -325,6 +325,7 @@ fn grants_for(
         scope: GrantScope {
             environment_id: session.installation.environment_id.clone(),
             installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
             session_ref: Some(session.clone()),
             task_id: None,
         },
@@ -337,7 +338,7 @@ async fn send_is_unsupported_when_capability_is_false() {
     // Мок объявляет session.send=false — отправка обязана быть UNSUPPORTED,
     // даже если grant выдан.
     use harnessport_core::grants::GrantStore;
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -359,7 +360,7 @@ async fn send_is_unsupported_when_capability_is_false() {
 
 #[tokio::test]
 async fn send_without_grant_is_permission_required() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -379,7 +380,7 @@ async fn send_without_grant_is_permission_required() {
 
 #[tokio::test]
 async fn duplicate_request_id_is_not_resent() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -418,7 +419,7 @@ async fn duplicate_request_id_is_not_resent() {
 
 #[tokio::test]
 async fn session_of_another_engine_is_rejected() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
+    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
         .await
         .expect("старт");
     let session = session_for("pi");
@@ -443,7 +444,7 @@ async fn child_does_not_inherit_core_credentials() {
     // Кладём «секрет» в окружение родителя и проверяем, что child его не видит.
     unsafe { std::env::set_var("HARNESSPORT_TEST_SECRET", "не-должен-утечь") };
     unsafe { std::env::set_var("DSH_TOKEN", "тоже-не-должен") };
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger())
+    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
         .await
         .expect("старт");
     let env = adapter
@@ -473,7 +474,7 @@ async fn send_with_default_policy_is_denied() {
     // должен получать ни одной отправки. На прежнем коде тест падал (запрос
     // уходил в мок). Пустая capability-политика честно даёт UNSUPPORTED;
     // PERMISSION_REQUIRED отдельно проверяет send_without_grant_is_permission_required.
-    let mut adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger())
+    let mut adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
         .await
         .expect("старт");
     let error = adapter
@@ -581,7 +582,7 @@ async fn deduplication_survives_adapter_restart() {
     );
     assert_eq!(
         repeat.get("status").and_then(|v| v.as_str()),
-        Some("already_accepted")
+        Some("outcome_unknown")
     );
     let count = second_adapter
         .call("sendCount", serde_json::json!({}))
@@ -593,4 +594,79 @@ async fn deduplication_survives_adapter_restart() {
         "второй процесс не получил повторную отправку"
     );
     second_adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn deduplication_survives_core_restart_with_same_state() {
+    // Нативный send принят, ACK потерян, Core перезапущен с тем же --state:
+    // тот же requestId не должен уйти в существующую сессию снова.
+    let directory =
+        std::env::temp_dir().join(format!("dedupe-core-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let session = session_for("mock");
+    let policy = || {
+        (
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        )
+    };
+
+    // Первый Core: отправка принята адаптером.
+    let first_state = harnessport_core::api::CoreState::new(&directory).expect("Core 1");
+    let (capabilities, grants) = policy();
+    let mut first_adapter = first_state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер 1")
+        .with_policy(capabilities, grants);
+    first_adapter
+        .send_message(
+            session.clone(),
+            "раз".to_string(),
+            "req-core-restart".to_string(),
+        )
+        .await
+        .expect("первая отправка");
+    first_adapter.shutdown().await;
+    drop(first_state);
+
+    // Второй Core на том же каталоге состояния.
+    let second_state = harnessport_core::api::CoreState::new(&directory).expect("Core 2");
+    let (capabilities, grants) = policy();
+    let mut second_adapter = second_state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер 2")
+        .with_policy(capabilities, grants);
+    let repeat = second_adapter
+        .send_message(
+            session.clone(),
+            "два".to_string(),
+            "req-core-restart".to_string(),
+        )
+        .await
+        .expect("повтор после перезапуска Core");
+    assert_eq!(
+        repeat.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "повтор после рестарта Core не должен уходить в сессию"
+    );
+    assert_eq!(
+        repeat.get("status").and_then(|v| v.as_str()),
+        Some("outcome_unknown"),
+        "исход первой отправки неизвестен — accepted не заявляем"
+    );
+    let count = second_adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(
+        count.as_u64(),
+        Some(0),
+        "второй процесс не получил отправку"
+    );
+    second_adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
 }

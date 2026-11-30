@@ -172,7 +172,12 @@ impl CoreState {
         &self,
         manifest: harnessport_protocol::ipc::PluginManifest,
     ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
-        crate::plugin_process::ProcessAdapter::start(manifest, self.idempotency_ledger()).await
+        crate::plugin_process::ProcessAdapter::start(
+            manifest,
+            self.idempotency_ledger(),
+            Some(Arc::clone(&self.registry)),
+        )
+        .await
     }
 
     /// То же, но из файла манифеста.
@@ -180,8 +185,12 @@ impl CoreState {
         &self,
         path: &std::path::Path,
     ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
-        crate::plugin_process::ProcessAdapter::from_manifest_path(path, self.idempotency_ledger())
-            .await
+        crate::plugin_process::ProcessAdapter::from_manifest_path(
+            path,
+            self.idempotency_ledger(),
+            Some(Arc::clone(&self.registry)),
+        )
+        .await
     }
 
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).

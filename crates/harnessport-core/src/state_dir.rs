@@ -99,6 +99,31 @@ impl StateDir {
                 fd = next;
             }
         }
+        // Существующий каталог тоже проверяем: 0700 создаём только для новых
+        // компонентов, а чужой/мир-записываемый каталог ломает threat model.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("fstat: {error}"),
+            ));
+        }
+        if stat.st_uid != unsafe { libc::geteuid() } {
+            unsafe { libc::close(fd) };
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "каталог состояния принадлежит другому пользователю",
+            ));
+        }
+        if stat.st_mode & 0o022 != 0 {
+            unsafe { libc::close(fd) };
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "каталог состояния доступен на запись группе/другим",
+            ));
+        }
         Ok(Self { fd })
     }
 

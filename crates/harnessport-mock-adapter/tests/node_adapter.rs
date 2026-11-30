@@ -134,7 +134,7 @@ async fn node_adapter_starts_through_manifest_loading_path() {
     // относительный entry от каталога манифеста. Если относительный путь
     // сломан, тест обязан упасть, даже когда абсолютный запуск работает.
     let manifest_path = repository_root().join("adapters/node-mock/manifest.json");
-    let adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger())
+    let adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger(), None)
         .await
         .expect("адаптер стартует по манифесту");
     let mut adapter = adapter;
@@ -171,7 +171,7 @@ async fn manifest_arguments_are_not_rewritten_to_paths() {
     let manifest_path = directory.join("manifest.json");
     std::fs::write(&manifest_path, manifest.to_string()).expect("манифест на диск");
 
-    let mut adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger())
+    let mut adapter = ProcessAdapter::from_manifest_path(&manifest_path, fresh_ledger(), None)
         .await
         .expect("фикстура стартует по манифесту");
     let capabilities = adapter

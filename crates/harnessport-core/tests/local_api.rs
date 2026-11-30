@@ -242,7 +242,13 @@ async fn creation_fails_closed_when_0600_cannot_be_enforced() {
     }
 
     let error = CoreState::new(&directory.0).expect_err("должен упасть до старта");
-    assert!(error.message.contains("0600"), "{}", error.message);
+    // На DrvFs каталог выглядит мир-записываемым, поэтому отказ приходит раньше
+    // — на проверке прав каталога; на POSIX без enforced chmod — на 0600.
+    assert!(
+        error.message.contains("0600") || error.message.contains("доступен на запись"),
+        "{}",
+        error.message
+    );
     assert!(
         !directory.0.join("api-token").exists(),
         "файл токена не остаётся в каталоге"
@@ -748,4 +754,27 @@ async fn state_dir_with_parent_dir_is_rejected() {
     let path = directory.0.join("nested").join("..").join("state");
     let error = CoreState::new(&path).expect_err("'..' в пути");
     assert_eq!(error.code, ErrorCode::EngineError);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn world_writable_existing_state_dir_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new();
+    let state = directory.0.join("state-0777");
+    std::fs::create_dir_all(&state).expect("tmp");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let error = CoreState::new(&state).expect_err("мир-записываемый каталог");
+    assert_eq!(error.code, ErrorCode::EngineError);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_only_existing_state_dir_is_accepted() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new();
+    let state = directory.0.join("state-0700");
+    std::fs::create_dir_all(&state).expect("tmp");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    CoreState::new(&state).expect("каталог владельца 0700");
 }
