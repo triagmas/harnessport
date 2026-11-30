@@ -95,7 +95,24 @@ pub(crate) fn create_owner_only_file<F>(path: &Path, write: F) -> Result<(), Por
 where
     F: FnOnce(&mut fs::File) -> Result<(), PortError>,
 {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt};
+    create_owner_only_file_checked(path, verify_owner_only, write)
+}
+
+/// Та же запись, но проверка прав подставляется.
+///
+/// Нужна, чтобы порядок «проверка → запись» проверялся детерминированно на
+/// любой Unix-ФС: тест подставляет заведомо отрицательную проверку и требует,
+/// чтобы писатель не был вызван. DrvFs-тест остаётся для реальной ФС.
+pub(crate) fn create_owner_only_file_checked<F, V>(
+    path: &Path,
+    verify: V,
+    write: F,
+) -> Result<(), PortError>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), PortError>,
+    V: FnOnce(&fs::Metadata) -> Result<(), PortError>,
+{
+    use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -106,29 +123,35 @@ where
     let metadata = file
         .metadata()
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
+    // Проверка вызывается ДО писателя: при отказе байты токена не пишутся.
+    if let Err(error) = verify(&metadata) {
         drop(file);
         let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    write(&mut file)?;
+    file.sync_all()
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
+}
+
+/// Проверяет права дескриптора и владельца.
+#[cfg(unix)]
+pub(crate) fn verify_owner_only(metadata: &fs::Metadata) -> Result<(), PortError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
         return Err(PortError::new(
             ErrorCode::EngineError,
             format!("файл токена открыт с правами {mode:o}: нужно 600"),
         ));
     }
-    // Дополнительно сверяем владельца процесса: чужой файл с 0600 не подходит.
     if metadata.uid() != libc_uid() {
-        drop(file);
-        let _ = fs::remove_file(path);
         return Err(PortError::new(
             ErrorCode::EngineError,
             "файл токена принадлежит другому пользователю",
         ));
     }
-
-    // Верификатор вызывается ДО писателя: сюда попадаем только с 0600 и своим uid.
-    write(&mut file)?;
-    file.sync_all()
-        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
+    Ok(())
 }
 
 /// Создаёт новый файл токена с правами владельца.
@@ -214,6 +237,60 @@ mod tests {
                 .unwrap_or(true);
         let _ = std::fs::remove_file(&probe);
         ok
+    }
+
+    #[test]
+    fn writer_is_never_called_when_verification_rejects() {
+        // Детерминированный тест порядка для обычного CI: проверка подставлена
+        // и всегда отказывает, писатель обязан остаться невызванным.
+        let directory = std::env::temp_dir().join(format!(
+            "harnessport-order-deterministic-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("tmp");
+        let path = directory.join("api-token");
+
+        let mut writer_called = false;
+        let error = create_owner_only_file_checked(
+            &path,
+            |_metadata| {
+                Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "подставной отказ проверки прав",
+                ))
+            },
+            |_file| {
+                writer_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("проверка отказала");
+
+        assert!(!writer_called, "писатель не должен вызываться");
+        assert!(
+            error.message.contains("подставной отказ"),
+            "{}",
+            error.message
+        );
+        assert!(!path.exists(), "файл удалён после отказа");
+
+        // Контроль: при успешной проверке писатель вызывается ровно один раз.
+        let mut ok_writer_called = false;
+        create_owner_only_file_checked(
+            &path,
+            |_metadata| Ok(()),
+            |_file| {
+                ok_writer_called = true;
+                Ok(())
+            },
+        )
+        .expect("проверка прошла");
+        assert!(
+            ok_writer_called,
+            "при успешной проверке писатель вызывается"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
