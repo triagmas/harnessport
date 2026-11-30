@@ -5,7 +5,7 @@
 //! ответах: R1 проверяет контракт, а не интеграцию.
 
 use crate::auth::CoreAuth;
-use crate::events::{EventLog, RequestLedger};
+use crate::events::{EventLog, RequestLedger, request_scope_key};
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -75,7 +75,7 @@ impl CoreState {
         installation_id: &str,
         request_id: &str,
     ) -> Result<bool, PortError> {
-        let key = format!("{environment_id}|{installation_id}|{request_id}");
+        let key = request_scope_key(environment_id, installation_id, request_id);
         {
             let mut requests = self.requests.lock().expect("requests");
             if !requests.claim(&key) {

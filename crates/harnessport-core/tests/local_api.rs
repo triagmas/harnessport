@@ -457,3 +457,28 @@ async fn post_json(address: SocketAddr, path: &str, body: &str, token: &str) -> 
     .await;
     String::from_utf8_lossy(&buffer).to_string()
 }
+
+#[tokio::test]
+async fn ambiguous_request_fields_are_not_collapsed() {
+    // "a|b"+"c" и "a"+"b|c" — разные запросы; RAM-ключ не должен их склеивать.
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+
+    let first = r#"{"environment_id":"env-mock","installation_id":"a|b","request_id":"c"}"#;
+    let second = r#"{"environment_id":"env-mock","installation_id":"a","request_id":"b|c"}"#;
+
+    let first_response = post_json(address, "/v1/tasks", first, &token).await;
+    assert!(
+        first_response.starts_with("HTTP/1.1 201"),
+        "{first_response}"
+    );
+    let second_response = post_json(address, "/v1/tasks", second, &token).await;
+    assert!(
+        second_response.starts_with("HTTP/1.1 201"),
+        "второй запрос с другой областью должен приниматься: {second_response}"
+    );
+
+    // А настоящий повтор первого по-прежнему 409.
+    let duplicate = post_json(address, "/v1/tasks", first, &token).await;
+    assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
+}

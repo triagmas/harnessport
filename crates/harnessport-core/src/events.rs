@@ -118,6 +118,22 @@ impl EventLog {
     }
 }
 
+/// Неоднозначный ключ области запроса: `environment|installation|request`.
+///
+/// Поля префиксованы длиной, иначе `"a|b"+"c"` и `"a"+"b|c"` дали бы один ключ,
+/// и RAM-реестр отклонил бы два разных запроса, которые SQLite различает.
+pub fn request_scope_key(environment_id: &str, installation_id: &str, request_id: &str) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}",
+        environment_id.len(),
+        environment_id,
+        installation_id.len(),
+        installation_id,
+        request_id.len(),
+        request_id,
+    )
+}
+
 /// Защита от повторной отправки одного запроса.
 #[derive(Debug, Clone, Default)]
 pub struct RequestLedger {

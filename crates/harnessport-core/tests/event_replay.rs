@@ -123,3 +123,14 @@ fn event_serializes_with_typed_payload_and_scope() {
     let restored: EventEnvelope = serde_json::from_str(&json).expect("десериализация");
     assert_eq!(restored.payload, envelope.payload);
 }
+
+#[test]
+fn request_scope_key_keeps_field_boundaries() {
+    use harnessport_core::events::request_scope_key;
+    // Без префикса длины эти две области дали бы один ключ.
+    let left = request_scope_key("env", "a|b", "c");
+    let right = request_scope_key("env", "a", "b|c");
+    assert_ne!(left, right, "границы полей должны сохраняться");
+    // Точный повтор — тот же ключ.
+    assert_eq!(left, request_scope_key("env", "a|b", "c"));
+}
