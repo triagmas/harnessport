@@ -85,45 +85,41 @@ impl PluginProcess {
     }
 
     /// Вызов метода плагина.
+    ///
+    /// Один общий deadline покрывает запись, flush и чтение ответа. Чтение
+    /// ограничено 1 МиБ ДО накопления памяти: кадр без перевода строки дольше
+    /// лимита отвергается, процесс-плагин убивается, Core продолжает работу.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
         let id = self.next_id;
         self.next_id += 1;
         let line = Request::new(id, method, params).to_line()?;
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
 
-        let mut buffer = String::new();
-        let read = timeout(self.call_timeout, self.stdout.read_line(&mut buffer)).await;
-        let bytes = match read {
+        let deadline = self.call_timeout;
+        let result = timeout(deadline, async {
+            self.stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            self.stdin
+                .flush()
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            self.read_frame_line().await
+        })
+        .await;
+
+        let buffer = match result {
             Err(_) => {
+                // Рвём только собственный child: чужие процессы не трогаем.
+                self.kill();
                 return Err(PortError::new(
                     ErrorCode::EngineError,
-                    format!("плагин не ответил за {:?}", self.call_timeout),
+                    format!("плагин не ответил за {deadline:?}, процесс остановлен"),
                 ));
             }
-            Ok(Err(error)) => {
-                return Err(PortError::new(ErrorCode::Disconnected, error.to_string()));
-            }
-            Ok(Ok(0)) => {
-                return Err(PortError::new(
-                    ErrorCode::Disconnected,
-                    "плагин закрыл stdout",
-                ));
-            }
-            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(buffer)) => buffer,
         };
-        if bytes > MAX_FRAME_BYTES {
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                format!("кадр {bytes} больше лимита {MAX_FRAME_BYTES}"),
-            ));
-        }
 
         let response: Response = harnessport_protocol::ipc::parse_response(&buffer)?;
         if response.id != id {
@@ -140,6 +136,50 @@ impl PluginProcess {
                 "ответ без result и без error",
             )),
         }
+    }
+
+    /// Читает одну строку ответа, не позволяя кадру превысить лимит.
+    async fn read_frame_line(&mut self) -> Result<String, PortError> {
+        let mut collected: Vec<u8> = Vec::with_capacity(8 * 1024);
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            let read = tokio::io::AsyncReadExt::read(&mut self.stdout, &mut chunk)
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            if read == 0 {
+                return Err(PortError::new(
+                    ErrorCode::Disconnected,
+                    "плагин закрыл stdout",
+                ));
+            }
+            collected.extend_from_slice(&chunk[..read]);
+            if let Some(newline) = collected.iter().position(|byte| *byte == b'\n') {
+                collected.truncate(newline + 1);
+                if collected.len() > MAX_FRAME_BYTES {
+                    self.kill();
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        format!("кадр {} больше лимита {MAX_FRAME_BYTES}", collected.len()),
+                    ));
+                }
+                return String::from_utf8(collected).map_err(|error| {
+                    PortError::new(ErrorCode::EngineError, format!("кадр не UTF-8: {error}"))
+                });
+            }
+            if collected.len() > MAX_FRAME_BYTES {
+                // Перевод строки так и не пришёл: дальше читать нечего.
+                self.kill();
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!("кадр больше лимита {MAX_FRAME_BYTES} (нет перевода строки)"),
+                ));
+            }
+        }
+    }
+
+    /// Останавливает собственный процесс плагина.
+    fn kill(&mut self) {
+        let _ = self.child.start_kill();
     }
 
     /// Пишет произвольную строку в stdin плагина (для контрактных тестов).

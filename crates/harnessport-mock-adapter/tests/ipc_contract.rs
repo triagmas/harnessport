@@ -179,3 +179,51 @@ async fn adapter_survives_unknown_method() {
     assert!(!capabilities.is_empty());
     adapter.shutdown().await;
 }
+
+// --- A1: недоверенный входящий кадр ---
+
+async fn spawn_process(entry: &[&str]) -> PluginProcess {
+    let argv: Vec<String> = entry.iter().map(|item| item.to_string()).collect();
+    PluginProcess::spawn(&argv).await.expect("child стартует")
+}
+
+#[tokio::test]
+async fn oversized_frame_without_newline_is_rejected_and_child_killed() {
+    // Child льёт байты без перевода строки и не завершается сам. Старая
+    // реализация копила их в память до собственного таймаута; новая обязана
+    // упереться в лимит 1 МиБ, не накопив его, и убить child.
+    let process = spawn_process(&["sh", "-c", "while :; do printf 'xxxxxxxxxxxxxxxx'; done"]).await;
+    let mut process = process.with_timeout(std::time::Duration::from_secs(5));
+    let error = process
+        .call("initialize", serde_json::json!({}))
+        .await
+        .expect_err("поток без перевода строки");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    assert!(error.message.contains("лимита"), "{}", error.message);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!process.is_running(), "child должен быть остановлен");
+}
+
+#[tokio::test]
+async fn late_response_hits_deadline_and_kills_only_own_child() {
+    let process = spawn_process(&["sh", "-c", "sleep 5; echo '{\"id\":1}'"]).await;
+    let mut process = process.with_timeout(std::time::Duration::from_millis(300));
+    let error = process
+        .call("initialize", serde_json::json!({}))
+        .await
+        .expect_err("ответа нет вовремя");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    assert!(error.message.contains("не ответил"), "{}", error.message);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!process.is_running(), "child остановлен по deadline");
+}
+
+#[tokio::test]
+async fn child_that_exits_without_answer_is_disconnected() {
+    let mut process = spawn_process(&["sh", "-c", "exit 0"]).await;
+    let error = process
+        .call("initialize", serde_json::json!({}))
+        .await
+        .expect_err("ответа не будет");
+    assert_eq!(error.code, ErrorCode::Disconnected);
+}
