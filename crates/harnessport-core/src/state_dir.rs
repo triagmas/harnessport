@@ -117,14 +117,42 @@ impl StateDir {
                 "каталог состояния принадлежит другому пользователю",
             ));
         }
-        if stat.st_mode & 0o022 != 0 {
-            unsafe { libc::close(fd) };
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                "каталог состояния доступен на запись группе/другим",
-            ));
+        // Уже существующий каталог нормализуем до owner-only: посторонние не
+        // должны читать метаданные сессий и не могут подменить файлы.
+        if stat.st_mode & 0o077 != 0 {
+            if unsafe { libc::fchmod(fd, 0o700) } != 0 {
+                let error = std::io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!("fchmod 0700: {error}"),
+                ));
+            }
+            let mut updated: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut updated) } != 0 || updated.st_mode & 0o077 != 0 {
+                unsafe { libc::close(fd) };
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "каталог состояния не удалось сделать owner-only (0700)",
+                ));
+            }
         }
         Ok(Self { fd })
+    }
+
+    /// Путь к файлу через закреплённый дескриптор каталога (Linux).
+    ///
+    /// Открытие через `/proc/self/fd/<fd>/...` резолвится от уже проверенного
+    /// каталога, а не от строкового пути: подмена entry в родителе не работает.
+    pub fn anchored_path(&self, name: &str) -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/{}", self.fd, name))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::path::PathBuf::from(name)
+        }
     }
 
     /// Дескриптор каталога.

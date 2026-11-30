@@ -133,6 +133,10 @@ impl ScopeRef {
                         "scope.engine_id не совпадает с движком сессии",
                     ));
                 }
+            } else if self.installation_id.is_some() {
+                return Err(PortError::permission_required(
+                    "installation-scoped scope обязан указывать engine_id",
+                ));
             }
         }
         Ok(())
@@ -149,6 +153,14 @@ impl ScopeRef {
         }
         // engine входит в идентичность установки: grant движка Pi не должен
         // покрывать инструмент dsh при совпадении installation_id.
+        // Установка без движка — неоднозначная область: grant на install-1
+        // покрыл бы и dsh, и pi. Fail-closed.
+        if self.installation_id.is_some() && self.engine_id.is_none() {
+            return false;
+        }
+        if other.installation_id.is_some() && other.engine_id.is_none() {
+            return false;
+        }
         if let Some(engine) = &self.engine_id {
             if Some(engine) != other.engine_id.as_ref() {
                 return false;

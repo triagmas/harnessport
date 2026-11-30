@@ -51,6 +51,11 @@ impl GrantScope {
                         "grant.engine_id не совпадает с движком сессии",
                     ));
                 }
+            } else if self.installation_id.is_some() {
+                return Err(PortError::new(
+                    ErrorCode::PermissionRequired,
+                    "installation-scoped grant обязан указывать engine_id",
+                ));
             }
         }
         Ok(())
@@ -65,6 +70,14 @@ impl GrantScope {
             return false;
         }
         if self.environment_id != requested.environment_id {
+            return false;
+        }
+        // installation-scoped grant без engine неоднозначен (dsh и pi с одним
+        // installation_id) — не покрывает ничего.
+        if self.installation_id.is_some() && self.engine_id.is_none() {
+            return false;
+        }
+        if requested.installation_id.is_some() && requested.engine_id.is_none() {
             return false;
         }
         if let Some(engine) = &self.engine_id {

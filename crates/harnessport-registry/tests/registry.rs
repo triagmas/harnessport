@@ -348,7 +348,7 @@ fn bogus_schema_with_current_version_is_rejected() {
                  CREATE TABLE tasks (wrong TEXT);
                  CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
                  CREATE TABLE request_ledger (environment_id TEXT);
-                 PRAGMA user_version = 3;",
+                 PRAGMA user_version = 4;",
             )
             .expect("схема");
     }
@@ -462,7 +462,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 3);
+    assert_eq!(registry.schema_version().expect("версия"), 4);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -595,4 +595,55 @@ fn task_lookup_is_scoped_by_installation() {
             .expect("lookup 3"),
         None
     );
+}
+
+#[test]
+fn v3_ledger_migration_keeps_rows_and_adds_engine() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 3;
+                 DROP TABLE request_ledger;
+                 CREATE TABLE request_ledger (
+                     environment_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     PRIMARY KEY (environment_id, installation_id, request_id));
+                 INSERT INTO request_ledger (environment_id, installation_id, request_id)
+                     VALUES ('env-a', 'install-1', 'request-old');",
+            )
+            .expect("v3 ledger");
+        // tasks уже в форме v3, чтобы не мешать миграции задач.
+        connection
+            .execute_batch(
+                "DROP TABLE tasks;
+                 CREATE TABLE tasks (
+                     task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+                     environment_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                     session_key TEXT NOT NULL REFERENCES sessions(identity),
+                     state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     UNIQUE (environment_id, installation_id, request_id));",
+            )
+            .expect("tasks v3");
+    }
+    let registry = Registry::open(&path).expect("миграция v3→v4");
+    assert_eq!(registry.schema_version().expect("версия"), 4);
+    // Старая бронь сохранена с пустым engine и продолжает блокировать повтор.
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "", "request-old")
+            .expect("старая бронь")
+    );
+    assert!(
+        registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
+            .expect("новый движок — отдельная бронь")
+    );
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }

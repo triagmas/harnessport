@@ -9,6 +9,7 @@ description = "Independent mock Engine Adapter process for HarnessPort R1 contra
 serde_json = { workspace = true }
 
 [dev-dependencies]
-harnessport-core = { path = "../harnessport-core" }
+harnessport-core = { path = "../harnessport-core", features = ["testing"] }
 harnessport-protocol = { path = "../harnessport-protocol" }
+rusqlite = { version = "0.37.0", features = ["bundled"] }
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "time", "process", "io-util"] }

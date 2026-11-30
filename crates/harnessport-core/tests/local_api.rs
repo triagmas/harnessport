@@ -245,7 +245,9 @@ async fn creation_fails_closed_when_0600_cannot_be_enforced() {
     // На DrvFs каталог выглядит мир-записываемым, поэтому отказ приходит раньше
     // — на проверке прав каталога; на POSIX без enforced chmod — на 0600.
     assert!(
-        error.message.contains("0600") || error.message.contains("доступен на запись"),
+        error.message.contains("0600")
+            || error.message.contains("доступен на запись")
+            || error.message.contains("owner-only"),
         "{}",
         error.message
     );
@@ -758,14 +760,22 @@ async fn state_dir_with_parent_dir_is_rejected() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn world_writable_existing_state_dir_is_rejected() {
+async fn world_writable_existing_state_dir_is_normalized_to_0700() {
     use std::os::unix::fs::PermissionsExt;
     let directory = TempDir::new();
     let state = directory.0.join("state-0777");
     std::fs::create_dir_all(&state).expect("tmp");
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-    let error = CoreState::new(&state).expect_err("мир-записываемый каталог");
-    assert_eq!(error.code, ErrorCode::EngineError);
+    CoreState::new(&state).expect("каталог нормализуется, а не отвергается");
+    let mode = std::fs::metadata(&state)
+        .expect("метаданные")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "права существующего каталога сведены к owner-only"
+    );
 }
 
 #[cfg(unix)]

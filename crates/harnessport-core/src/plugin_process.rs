@@ -326,9 +326,21 @@ impl ProcessAdapter {
     pub async fn start(
         manifest: PluginManifest,
         ledger: Arc<AsyncMutex<RequestLedger>>,
-        durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
+        durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger, durable).await
+        Self::start_resolved(manifest, None, ledger, Some(durable)).await
+    }
+
+    /// Память-только: без durable-брони. Только для тестов/read-only адаптеров.
+    ///
+    /// Публичный конструктор требует durable-хранилище: адаптер с `session.send`
+    /// иначе терял бы идемпотентность после полного перезапуска Core.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn start_memory_only(
+        manifest: PluginManifest,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+    ) -> Result<Self, PortError> {
+        Self::start_resolved(manifest, None, ledger, None).await
     }
 
     /// Запускает адаптер из файла манифеста.
@@ -338,7 +350,7 @@ impl ProcessAdapter {
     pub async fn from_manifest_path(
         path: &Path,
         ledger: Arc<AsyncMutex<RequestLedger>>,
-        durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
+        durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
     ) -> Result<Self, PortError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
@@ -347,7 +359,20 @@ impl ProcessAdapter {
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
         let base = Some(resolve_manifest_base(path));
-        Self::start_resolved(manifest, base, ledger, durable).await
+        Self::start_resolved(manifest, base, ledger, Some(durable)).await
+    }
+
+    /// Память-только вариант `from_manifest_path` (тесты/read-only).
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn from_manifest_path_memory_only(
+        path: &Path,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+    ) -> Result<Self, PortError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let manifest: PluginManifest = serde_json::from_str(&text)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        Self::start_resolved(manifest, Some(resolve_manifest_base(path)), ledger, None).await
     }
 
     async fn start_resolved(
@@ -531,11 +556,13 @@ impl PluginPort for ProcessAdapter {
             ));
         }
 
-        // 4. Идемпотентность: (environment, installation, requestId) не повторяется.
-        // Ключ с префиксами длины: иначе "a|b"+"c" и "a"+"b|c" схлопнутся.
-        let request_key = crate::events::request_scope_key(
+        // 4. Идемпотентность: (environment, installation, engine, requestId) не
+        // повторяется. engine обязателен: dsh и pi могут иметь один
+        // installation_id, и один requestId у них — разные запросы.
+        let request_key = crate::events::request_scope_key_scoped(
             session.installation.environment_id.as_str(),
             session.installation.installation_id.as_str(),
+            session.installation.engine_id.as_str(),
             request_id.as_str(),
         );
         let mut ledger = self.ledger.lock().await;
@@ -550,24 +577,38 @@ impl PluginPort for ProcessAdapter {
             }));
         }
         if let Some(durable) = &self.durable {
-            let (environment, installation) = (
+            let (environment, installation, engine, request) = (
                 session.installation.environment_id.as_str().to_string(),
                 session.installation.installation_id.clone(),
+                session.installation.engine_id.clone(),
+                request_id.clone(),
             );
-            let registry = durable.lock().expect("registry");
-            let claimed = registry.claim_request(&environment, &installation, &request_id);
-            drop(registry);
+            let registry = Arc::clone(durable);
+            // SQLite — в blocking pool: не держим async-воркер на диске.
+            let claimed = tokio::task::spawn_blocking(move || {
+                let registry = registry.lock().expect("registry");
+                registry.claim_request_scoped(&environment, &installation, &engine, &request)
+            })
+            .await;
             match claimed {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
                     return Ok(serde_json::json!({
                         "deduplicated": true,
                         "status": "outcome_unknown",
                         "requestId": request_id,
                     }));
                 }
-                // Ошибка БД: не отправляем, исход неизвестен.
+                // Ошибка/паника БД: снимаем только что взятую RAM-бронь, иначе
+                // восстановление даст ложный outcome_unknown без отправки.
+                Ok(Err(error)) => {
+                    let mut ledger = self.ledger.lock().await;
+                    let _ = ledger.release(&request_key);
+                    return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
+                }
                 Err(error) => {
+                    let mut ledger = self.ledger.lock().await;
+                    let _ = ledger.release(&request_key);
                     return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
                 }
             }

@@ -142,6 +142,29 @@ pub fn request_scope_key(environment_id: &str, installation_id: &str, request_id
     )
 }
 
+/// Ключ области запроса с движком: `engine` входит в идентичность установки.
+///
+/// Без него dsh и pi с одним `installation_id` и одинаковым `requestId`
+/// склеились бы, и второй реальный prompt не отправился бы.
+pub fn request_scope_key_scoped(
+    environment_id: &str,
+    installation_id: &str,
+    engine_id: &str,
+    request_id: &str,
+) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}|{}:{}",
+        environment_id.len(),
+        environment_id,
+        installation_id.len(),
+        installation_id,
+        engine_id.len(),
+        engine_id,
+        request_id.len(),
+        request_id,
+    )
+}
+
 /// Защита от повторной отправки одного запроса.
 #[derive(Debug, Clone, Default)]
 pub struct RequestLedger {

@@ -38,6 +38,8 @@ pub struct CoreState {
     pub requests: Arc<Mutex<RequestLedger>>,
     /// Авторизация.
     pub auth: Arc<CoreAuth>,
+    /// Закреплённый дескриптор каталога состояния (anchored SQLite).
+    _state_guard: Option<Arc<crate::state_dir::StateDir>>,
 }
 
 impl CoreState {
@@ -50,13 +52,13 @@ impl CoreState {
         // без симлинков и падает до любых побочных файлов. Только потом SQLite,
         // чтобы небезопасный путь не оставлял после себя registry.sqlite.
         let auth = CoreAuth::load_or_create(state_dir)?;
-        let registry_path = state_dir.join("registry.sqlite");
-        // Threat model: symlink проверяется по пути (lstat) до Connection::open.
-        // Между проверкой и открытием есть TOCTOU-окно; закрыть его можно только
-        // открытием SQLite через уже проверенный fd, что rusqlite по пути не даёт.
-        // Для R1 принято: каталог состояния принадлежит владельцу (0700), Core —
-        // единственный писатель; attacker с правом записи в каталог уже имеет
-        // доступ к токену. Гарантия no-follow действует для пути, не для raced fd.
+        // Закреплённый дескриптор каталога: SQLite открывается через
+        // `/proc/self/fd/<fd>/registry.sqlite`, а не по строковому пути, поэтому
+        // подмена entry в родителе между проверкой и open не срабатывает.
+        // Остаётся: symlink самого файла проверяется lstat-ом ниже, а предки
+        // должны быть доверенными (см. threat model в state_dir.rs).
+        let state_guard = crate::state_dir::StateDir::open(state_dir)?;
+        let registry_path = state_guard.anchored_path("registry.sqlite");
         // Листовая подмена файла симлинком: отказ до открытия SQLite.
         if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
             if metadata.file_type().is_symlink() {
@@ -82,6 +84,7 @@ impl CoreState {
             requests: Arc::new(Mutex::new(RequestLedger::new())),
             adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
             auth: Arc::new(auth),
+            _state_guard: Some(Arc::new(state_guard)),
         })
     }
 
@@ -175,7 +178,7 @@ impl CoreState {
         crate::plugin_process::ProcessAdapter::start(
             manifest,
             self.idempotency_ledger(),
-            Some(Arc::clone(&self.registry)),
+            Arc::clone(&self.registry),
         )
         .await
     }
@@ -188,7 +191,7 @@ impl CoreState {
         crate::plugin_process::ProcessAdapter::from_manifest_path(
             path,
             self.idempotency_ledger(),
-            Some(Arc::clone(&self.registry)),
+            Arc::clone(&self.registry),
         )
         .await
     }

@@ -132,6 +132,7 @@ fn narrower_session_scope_is_required() {
 fn wrong_installation_denies() {
     let mut exact = scope("env-a");
     exact.installation_id = Some("install-1".to_string());
+    exact.engine_id = Some("dsh".to_string());
     let store = GrantStore::from([grant(
         "session.send",
         exact.clone(),
@@ -141,6 +142,7 @@ fn wrong_installation_denies() {
 
     let mut other_install = scope("env-a");
     other_install.installation_id = Some("install-2".to_string());
+    other_install.engine_id = Some("dsh".to_string());
     assert!(!store.allows("session.send", &other_install, now()));
 }
 
@@ -179,4 +181,24 @@ fn grant_of_another_engine_does_not_cover() {
         ..pi_grant.clone()
     };
     assert!(dsh_grant.covers(&dsh_request), "тот же движок покрывает");
+}
+
+#[test]
+fn installation_scope_without_engine_is_fail_closed() {
+    // Старый JSON без engine_id: installation-scoped grant неоднозначен и не
+    // должен покрывать ни dsh, ни pi.
+    use harnessport_protocol::identity::EnvironmentId;
+    let legacy = GrantScope {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        installation_id: Some("install-1".to_string()),
+        engine_id: None,
+        session_ref: None,
+        task_id: None,
+    };
+    let mut dsh = legacy.clone();
+    dsh.engine_id = Some("dsh".to_string());
+    let mut pi = legacy.clone();
+    pi.engine_id = Some("pi".to_string());
+    assert!(!legacy.covers(&dsh), "grant без engine не покрывает dsh");
+    assert!(!legacy.covers(&pi), "grant без engine не покрывает pi");
 }

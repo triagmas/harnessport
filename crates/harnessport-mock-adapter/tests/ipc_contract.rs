@@ -37,7 +37,7 @@ fn environment(id: &str) -> EnvironmentId {
 
 #[tokio::test]
 async fn mock_adapter_initializes_and_reports_capabilities() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
         .expect("адаптер стартует");
     let capabilities = adapter
@@ -59,7 +59,7 @@ async fn mock_adapter_initializes_and_reports_capabilities() {
 
 #[tokio::test]
 async fn mock_adapter_lists_sessions_and_history() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
         .expect("старт");
     let sessions = adapter
@@ -149,7 +149,7 @@ async fn child_exit_returns_disconnected() {
 async fn incompatible_sdk_version_is_rejected() {
     let mut manifest = mock_manifest();
     manifest.sdk_api = "2".to_string();
-    let error = ProcessAdapter::start(manifest, fresh_ledger(), None)
+    let error = ProcessAdapter::start_memory_only(manifest, fresh_ledger())
         .await
         .expect_err("версия 2 несовместима");
     assert_eq!(error.code, ErrorCode::IncompatibleVersion);
@@ -174,7 +174,7 @@ async fn oversized_request_is_rejected_before_write() {
 
 #[tokio::test]
 async fn adapter_survives_rejected_call() {
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
         .expect("старт");
     // Публичный call не пускает произвольные методы, включая мутирующие.
@@ -196,7 +196,7 @@ async fn adapter_survives_rejected_call() {
 async fn raw_call_cannot_bypass_send_checks() {
     // Регрессия: раньше adapter.call("sendMessage", ...) уходил в child в обход
     // capability/grant/dedupe. Теперь публичный call — только read-only.
-    let adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -338,7 +338,7 @@ async fn send_is_unsupported_when_capability_is_false() {
     // Мок объявляет session.send=false — отправка обязана быть UNSUPPORTED,
     // даже если grant выдан.
     use harnessport_core::grants::GrantStore;
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -360,7 +360,7 @@ async fn send_is_unsupported_when_capability_is_false() {
 
 #[tokio::test]
 async fn send_without_grant_is_permission_required() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -380,7 +380,7 @@ async fn send_without_grant_is_permission_required() {
 
 #[tokio::test]
 async fn duplicate_request_id_is_not_resent() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("mock");
@@ -419,7 +419,7 @@ async fn duplicate_request_id_is_not_resent() {
 
 #[tokio::test]
 async fn session_of_another_engine_is_rejected() {
-    let adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let session = session_for("pi");
@@ -444,7 +444,7 @@ async fn child_does_not_inherit_core_credentials() {
     // Кладём «секрет» в окружение родителя и проверяем, что child его не видит.
     unsafe { std::env::set_var("HARNESSPORT_TEST_SECRET", "не-должен-утечь") };
     unsafe { std::env::set_var("DSH_TOKEN", "тоже-не-должен") };
-    let mut adapter = ProcessAdapter::start(mock_manifest(), fresh_ledger(), None)
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
         .expect("старт");
     let env = adapter
@@ -474,7 +474,7 @@ async fn send_with_default_policy_is_denied() {
     // должен получать ни одной отправки. На прежнем коде тест падал (запрос
     // уходил в мок). Пустая capability-политика честно даёт UNSUPPORTED;
     // PERMISSION_REQUIRED отдельно проверяет send_without_grant_is_permission_required.
-    let mut adapter = ProcessAdapter::start(mock_manifest_for_send(), fresh_ledger(), None)
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest_for_send(), fresh_ledger())
         .await
         .expect("старт");
     let error = adapter
@@ -668,5 +668,123 @@ async fn deduplication_survives_core_restart_with_same_state() {
         "второй процесс не получил отправку"
     );
     second_adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn same_request_id_in_two_engines_is_two_prompts() {
+    // Ключ дедупликации включает engine: dsh и pi с одним installation_id
+    // и одним requestId — разные запросы, второй не должен «схлопнуться».
+    let directory = std::env::temp_dir().join(format!("dedupe-engines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+
+    let session = |engine: &str| harnessport_protocol::identity::SessionRef {
+        installation: harnessport_protocol::identity::EngineInstallationRef {
+            environment_id: harnessport_protocol::identity::EnvironmentId::new("env-mock")
+                .expect("id"),
+            engine_id: engine.to_string(),
+            installation_id: "mock-install".to_string(),
+        },
+        native_session_id: format!("native-{engine}"),
+        project_id: None,
+    };
+    let manifest = |engine: &str| {
+        let mut manifest = mock_manifest_for_send();
+        manifest.engine = Some(engine.to_string());
+        manifest
+    };
+
+    let dsh = session("dsh");
+    let pi = session("pi");
+    let mut dsh_adapter = state
+        .start_adapter(manifest("dsh"))
+        .await
+        .expect("адаптер dsh")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&dsh),
+        );
+    let first = dsh_adapter
+        .send_message(dsh, "dsh".to_string(), "req-shared".to_string())
+        .await
+        .expect("dsh send");
+    assert_eq!(first.get("accepted").and_then(|v| v.as_bool()), Some(true));
+
+    let mut pi_adapter = state
+        .start_adapter(manifest("pi"))
+        .await
+        .expect("адаптер pi")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&pi),
+        );
+    let second = pi_adapter
+        .send_message(pi, "pi".to_string(), "req-shared".to_string())
+        .await
+        .expect("pi send");
+    assert_eq!(
+        second.get("accepted").and_then(|v| v.as_bool()),
+        Some(true),
+        "второй движок с тем же requestId не должен дедуплицироваться: {second:?}"
+    );
+    dsh_adapter.shutdown().await;
+    pi_adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn db_error_releases_ram_claim_so_retry_can_send() {
+    // SQLITE_BUSY на durable claim: отправки нет, RAM-бронь снята — после
+    // восстановления БД тот же requestId уходит впервые, а не «outcome_unknown».
+    let directory = std::env::temp_dir().join(format!("dedupe-busy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    let session = session_for("mock");
+    let mut adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+
+    let blocker = rusqlite::Connection::open(directory.join("registry.sqlite"))
+        .expect("блокирующее соединение");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("внешняя write-транзакция");
+
+    let error = adapter
+        .send_message(session.clone(), "раз".to_string(), "req-busy".to_string())
+        .await
+        .expect_err("БД занята — отправки нет");
+    assert!(
+        error.message.to_lowercase().contains("locked") || error.message.contains("busy"),
+        "ожидалась ошибка блокировки: {error:?}"
+    );
+
+    blocker
+        .execute_batch("ROLLBACK;")
+        .expect("снять блокировку");
+    drop(blocker);
+
+    let retry = adapter
+        .send_message(session, "раз".to_string(), "req-busy".to_string())
+        .await
+        .expect("после восстановления БД отправка проходит");
+    assert_eq!(
+        retry.get("accepted").and_then(|v| v.as_bool()),
+        Some(true),
+        "ложной брони быть не должно: {retry:?}"
+    );
+    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }

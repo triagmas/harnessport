@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -71,8 +71,11 @@ impl Registry {
             return Err(RegistryError::Incompatible { found });
         }
         registry.migrate()?;
-        if found > 0 && found < SCHEMA_VERSION {
+        if found == 1 || found == 2 {
             registry.migrate_tasks_scope()?;
+        }
+        if found > 0 && found < 4 {
+            registry.migrate_request_ledger_engine()?;
         }
         registry.verify_schema()?;
         registry
@@ -155,13 +158,47 @@ impl Registry {
             CREATE TABLE IF NOT EXISTS request_ledger (
                 environment_id  TEXT NOT NULL,
                 installation_id TEXT NOT NULL,
+                engine_id       TEXT NOT NULL DEFAULT '',
                 request_id      TEXT NOT NULL,
                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-                PRIMARY KEY (environment_id, installation_id, request_id)
+                PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
             );
             "#,
         )?;
         Ok(())
+    }
+
+    fn migrate_request_ledger_engine(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<(), RegistryError> {
+            self.connection.execute_batch(
+                "CREATE TABLE request_ledger_v4 (
+                     environment_id  TEXT NOT NULL,
+                     installation_id TEXT NOT NULL,
+                     engine_id       TEXT NOT NULL DEFAULT '',
+                     request_id      TEXT NOT NULL,
+                     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                     PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
+                 );
+                 INSERT INTO request_ledger_v4
+                     (environment_id, installation_id, engine_id, request_id, created_at)
+                     SELECT environment_id, installation_id, '', request_id, created_at
+                     FROM request_ledger;
+                 DROP TABLE request_ledger;
+                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
     }
 
     /// Сколько таблиц создано (для проверки схемы в тестах).
@@ -460,6 +497,15 @@ impl Registry {
                 ],
             ),
             (
+                "request_ledger",
+                &[
+                    "environment_id",
+                    "installation_id",
+                    "engine_id",
+                    "request_id",
+                ],
+            ),
+            (
                 "tasks",
                 &[
                     "task_id",
@@ -471,10 +517,6 @@ impl Registry {
                 ],
             ),
             ("event_cursors", &["stream_id", "cursor"]),
-            (
-                "request_ledger",
-                &["environment_id", "installation_id", "request_id"],
-            ),
         ];
         for (table, columns) in REQUIRED {
             let mut statement = self
@@ -507,15 +549,27 @@ impl Registry {
         installation_id: &str,
         request_id: &str,
     ) -> Result<bool, RegistryError> {
+        self.claim_request_scoped(environment_id, installation_id, "", request_id)
+    }
+
+    /// Бронь с явным движком: dsh и pi с одним installation_id различаются.
+    pub fn claim_request_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
         if environment_id.trim().is_empty() || installation_id.trim().is_empty() {
             return Err(RegistryError::Invalid(
                 "request scope: пустые environment_id/installation_id".to_string(),
             ));
         }
         let changed = self.connection.execute(
-            "INSERT OR IGNORE INTO request_ledger (environment_id, installation_id, request_id)
-             VALUES (?1, ?2, ?3)",
-            params![environment_id, installation_id, request_id],
+            "INSERT OR IGNORE INTO request_ledger
+                 (environment_id, installation_id, engine_id, request_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![environment_id, installation_id, engine_id, request_id],
         )?;
         Ok(changed == 1)
     }
