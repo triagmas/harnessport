@@ -107,6 +107,14 @@ fn handle(request: &Value, send_count: u64) -> Value {
             }),
         ),
         "sendMessage" => {
+            // Контракт B3: вызов обязан нести область (среда/установка/сессия).
+            if request.pointer("/scope/environment_id").is_none() {
+                return error(
+                    id,
+                    "ENGINE_ERROR",
+                    "sendMessage требует scope.environment_id",
+                );
+            }
             let request_id = params
                 .get("requestId")
                 .and_then(Value::as_str)

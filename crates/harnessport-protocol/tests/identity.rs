@@ -91,3 +91,30 @@ fn environment_descriptor_roundtrip() {
     let restored: EnvironmentDescriptor = serde_json::from_str(&json).expect("десериализация");
     assert_eq!(descriptor, restored);
 }
+
+#[test]
+fn project_id_does_not_change_identity_key() {
+    // Одна и та же нативная сессия: проект ещё не известен → потом обнаружен.
+    // Ключ обязан совпадать, иначе появится дубль сессии.
+    let mut session = harnessport_protocol::identity::SessionRef {
+        installation: harnessport_protocol::identity::EngineInstallationRef {
+            environment_id: harnessport_protocol::identity::EnvironmentId::new("env-a")
+                .expect("id"),
+            engine_id: "dsh".to_string(),
+            installation_id: "install-1".to_string(),
+        },
+        native_session_id: "native-1".to_string(),
+        project_id: None,
+    };
+    let without_project = session.identity_key();
+    session.project_id = Some("project-42".to_string());
+    let with_project = session.identity_key();
+    assert_eq!(
+        without_project, with_project,
+        "project_id — метаданные, ключ строится из environment+installation+nativeSession"
+    );
+    // А смена установки или нативной сессии ключ меняет.
+    let mut other = session.clone();
+    other.native_session_id = "native-2".to_string();
+    assert_ne!(with_project, other.identity_key());
+}

@@ -11,7 +11,7 @@ use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use harnessport_protocol::ipc::{
-    MAX_FRAME_BYTES, PluginManifest, Request, Response, SDK_API_VERSION,
+    MAX_FRAME_BYTES, PluginManifest, Request, RequestScope, Response, SDK_API_VERSION,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -108,9 +108,23 @@ impl PluginProcess {
     /// ограничено 1 МиБ ДО накопления памяти: кадр без перевода строки дольше
     /// лимита отвергается, процесс-плагин убивается, Core продолжает работу.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
+        self.call_scoped(method, params, None).await
+    }
+
+    /// Вызов с явной областью: плагин видит, к чему относится метод.
+    pub async fn call_scoped(
+        &mut self,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+    ) -> Result<Value, PortError> {
         let id = self.next_id;
         self.next_id += 1;
-        let line = Request::new(id, method, params).to_line()?;
+        let mut request = Request::new(id, method, params);
+        if let Some(scope) = scope {
+            request = request.with_scope(scope);
+        }
+        let line = request.to_line()?;
 
         let deadline = self.call_timeout;
         let result = timeout(deadline, async {
@@ -315,13 +329,18 @@ impl ProcessAdapter {
                 "метод {method} недоступен напрямую: используйте типизированный API порта"
             )));
         }
-        self.call_raw(method, params).await
+        self.call_raw(method, params, None).await
     }
 
     /// Сырой IPC-вызов: только для путей, прошедших проверки прав.
-    async fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
+    async fn call_raw(
+        &mut self,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+    ) -> Result<Value, PortError> {
         match self.process.as_mut() {
-            Some(process) => process.call(method, params).await,
+            Some(process) => process.call_scoped(method, params, scope).await,
             None => Err(PortError::new(
                 ErrorCode::Disconnected,
                 "адаптер остановлен",
@@ -420,6 +439,7 @@ impl PluginPort for ProcessAdapter {
                 "text": text,
                 "requestId": request_id,
             }),
+            Some(RequestScope::for_session(&session).with_request_id(request_id.clone())),
         )
         .await
     }

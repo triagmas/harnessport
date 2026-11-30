@@ -210,13 +210,13 @@ impl SessionRef {
     /// ключ нельзя «сдвинуть» разделителями внутри значений, поэтому сессии
     /// из разных окружений не склеиваются.
     pub fn identity_key(&self) -> String {
-        let project = self.project_id.as_deref().unwrap_or("");
+        // Ключ — только стабильные поля. `project_id` может появиться позже
+        // (обнаружен при чтении проекта) и не должен создавать новую сессию.
         let parts = [
             self.installation.environment_id.as_str(),
             self.installation.engine_id.as_str(),
             self.installation.installation_id.as_str(),
             self.native_session_id.as_str(),
-            project,
         ];
         let mut key = String::new();
         for part in parts {
