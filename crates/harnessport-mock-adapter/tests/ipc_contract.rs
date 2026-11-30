@@ -507,12 +507,12 @@ async fn second_frame_in_one_write_is_not_lost() {
 async fn deduplication_survives_adapter_restart() {
     // ADR-0003: разрыв транспорта не разрешает повтор. Журнал общий и живёт
     // вне адаптера, поэтому новый экземпляр не отправляет тот же requestId.
-    // Журнал берётся из CoreState — как в реальном send-пути.
+    // Production-путь: адаптер собирается фабрикой CoreState, журнал не
+    // передаётся вручную — иначе тест доказывал бы только «с общим журналом».
     let core_state = harnessport_core::api::CoreState::new(
         &std::env::temp_dir().join(format!("dedupe-restart-{}", std::process::id())),
     )
     .expect("состояние Core");
-    let ledger = core_state.idempotency_ledger();
     let session = session_for("mock");
     let policy = || {
         (
@@ -524,12 +524,11 @@ async fn deduplication_survives_adapter_restart() {
     };
 
     let (capabilities, grants) = policy();
-    let first_adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let first_adapter = core_state
+        .start_adapter(mock_manifest_for_send())
         .await
         .expect("старт 1");
-    let mut first_adapter = first_adapter
-        .with_ledger(std::sync::Arc::clone(&ledger))
-        .with_policy(capabilities, grants);
+    let mut first_adapter = first_adapter.with_policy(capabilities, grants);
     let first = first_adapter
         .send_message(
             session.clone(),
@@ -548,12 +547,11 @@ async fn deduplication_survives_adapter_restart() {
 
     // Перезапуск: новый пустой процесс, тот же общий журнал.
     let (capabilities, grants) = policy();
-    let second_adapter = ProcessAdapter::start(mock_manifest_for_send())
+    let second_adapter = core_state
+        .start_adapter(mock_manifest_for_send())
         .await
         .expect("старт 2");
-    let mut second_adapter = second_adapter
-        .with_ledger(std::sync::Arc::clone(&ledger))
-        .with_policy(capabilities, grants);
+    let mut second_adapter = second_adapter.with_policy(capabilities, grants);
     let repeat = second_adapter
         .send_message(
             session.clone(),

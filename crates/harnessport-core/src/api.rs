@@ -162,6 +162,29 @@ impl CoreState {
         Arc::clone(&self.adapter_ledger)
     }
 
+    /// Запускает адаптер из манифеста с общим журналом идемпотентности.
+    ///
+    /// Это единственный production-путь создания `ProcessAdapter`: адаптер
+    /// нельзя собрать без журнала Core, иначе повтор после разрыва транспорта
+    /// уйдёт в нативную сессию. Политику (capabilities/grants) вызывает тот,
+    /// кто знает установку.
+    pub async fn start_adapter(
+        &self,
+        manifest: harnessport_protocol::ipc::PluginManifest,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        let adapter = crate::plugin_process::ProcessAdapter::start(manifest).await?;
+        Ok(adapter.with_ledger(self.idempotency_ledger()))
+    }
+
+    /// То же, но из файла манифеста.
+    pub async fn start_adapter_from_manifest_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        let adapter = crate::plugin_process::ProcessAdapter::from_manifest_path(path).await?;
+        Ok(adapter.with_ledger(self.idempotency_ledger()))
+    }
+
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
