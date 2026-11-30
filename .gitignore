@@ -13,3 +13,6 @@ daemon/test/*.raw.log
 
 # Rust build artifacts
 /target/
+
+# локальное состояние Core по умолчанию (если указан относительный --state)
+.harnessport/

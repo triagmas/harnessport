@@ -1,0 +1,102 @@
+//! A3: токен не утекает в Debug/логи, symlink и TOCTOU закрыты (R1).
+
+use harnessport_core::auth::CoreAuth;
+use std::path::{Path, PathBuf};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "harnessport-auth-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("tmp");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn token_of(directory: &Path) -> String {
+    std::fs::read_to_string(directory.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn debug_does_not_leak_token() {
+    let directory = TempDir::new("debug");
+    let auth = CoreAuth::load_or_create(directory.path()).expect("auth");
+    let token = token_of(directory.path());
+    assert_eq!(token.len(), 64);
+
+    let debug = format!("{auth:?}");
+    assert!(!debug.contains(&token), "Debug напечатал токен: {debug}");
+    assert!(debug.contains("<скрыт>"), "ожидали явную маску: {debug}");
+    // Отладочное представление не должно раскрывать и префикс токена.
+    assert!(
+        !debug.contains(&token[..8]),
+        "Debug напечатал префикс токена"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_token_file_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let real = TempDir::new("real");
+    let linked = TempDir::new("linked");
+    let auth = CoreAuth::load_or_create(real.path()).expect("auth");
+    assert!(auth.accepts(&token_of(real.path())));
+
+    // Подменяем файл в «linked» симлинком на настоящий токен.
+    symlink(
+        real.path().join("api-token"),
+        linked.path().join("api-token"),
+    )
+    .expect("symlink");
+    let error = CoreAuth::load_or_create(linked.path()).expect_err("symlink должен быть отвергнут");
+    assert!(
+        error.message.contains("безопасно") || error.message.contains("symlink"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn default_state_dir_is_absolute_and_not_relative() {
+    let directory = CoreAuth::default_state_dir().expect("state dir по умолчанию");
+    assert!(directory.is_absolute(), "{}", directory.display());
+    assert!(
+        directory.ends_with("harnessport"),
+        "{}",
+        directory.display()
+    );
+    assert_ne!(directory, PathBuf::from(".harnessport"));
+}
+
+#[test]
+fn repository_ignores_default_state_directory() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let ignore = std::fs::read_to_string(root.join(".gitignore")).expect("gitignore");
+    assert!(
+        ignore.contains(".harnessport/"),
+        "дефолтный state path должен быть в .gitignore"
+    );
+}

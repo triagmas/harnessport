@@ -53,7 +53,11 @@ async fn main() -> Result<(), PortError> {
     }
 
     let bind = ensure_loopback(bind)?;
-    let state_dir = state_dir.unwrap_or_else(|| PathBuf::from(".harnessport"));
+    let state_dir = match state_dir {
+        Some(value) => value,
+        // Не cwd: относительный каталог легко попадает в git или в чужой проект.
+        None => harnessport_core::auth::CoreAuth::default_state_dir()?,
+    };
     let state = CoreState::new(&state_dir)?;
     let listener = TcpListener::bind(bind).await.map_err(|error| {
         PortError::new(
