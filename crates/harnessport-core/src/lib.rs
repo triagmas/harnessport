@@ -2,3 +2,5 @@
 //! супервизия plugin-процессов и локальный headless API.
 
 pub mod grants;
+pub mod plugin_process;
+pub mod ports;

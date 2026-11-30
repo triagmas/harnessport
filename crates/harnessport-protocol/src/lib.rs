@@ -6,4 +6,5 @@
 pub mod capability;
 pub mod errors;
 pub mod identity;
+pub mod ipc;
 pub mod task;

@@ -1,0 +1,186 @@
+//! Versioned Plugin SDK IPC: манифест, конверты JSON-RPC и лимиты кадров (R1.4).
+//!
+//! Контракт намеренно узкий: новый JSON-RPC построчный протокол, `sdkApi="1"`.
+//! Пока это экспериментальный SDK: стабильным он станет после проверок R3/R4.
+
+use crate::errors::{ErrorCode, PortError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Максимальный размер одного кадра IPC — 1 МиБ.
+pub const MAX_FRAME_BYTES: usize = 1_048_576;
+
+/// Версия SDK-контракта, которую объявляет этот Core.
+pub const SDK_API_VERSION: &str = "1";
+
+/// Тип плагина.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginKind {
+    /// Адаптер движка.
+    EngineAdapter,
+    /// Провайдер контейнерного рантайма.
+    RuntimeProvider,
+}
+
+/// Манифест плагина.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    /// Идентификатор плагина (`harnessport-pi`).
+    pub id: String,
+    /// Тип плагина.
+    pub kind: PluginKind,
+    /// Версия плагина.
+    pub version: String,
+    /// Версия SDK-контракта.
+    pub sdk_api: String,
+    /// Движок, который обслуживает адаптер.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Команда запуска (отдельные argv, без shell).
+    #[serde(default)]
+    pub entry: Vec<String>,
+    /// Запрошенные разрешения.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+impl PluginManifest {
+    /// Проверяет версию SDK и непустые обязательные поля.
+    pub fn validate(&self) -> Result<(), PortError> {
+        if self.sdk_api != SDK_API_VERSION {
+            return Err(PortError::new(
+                ErrorCode::IncompatibleVersion,
+                format!(
+                    "плагин {} объявляет sdkApi={}, Core поддерживает {}",
+                    self.id, self.sdk_api, SDK_API_VERSION
+                ),
+            ));
+        }
+        if self.id.trim().is_empty() || self.version.trim().is_empty() {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "манифест: пустой id или version",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Запрос к плагину.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    /// Всегда `2.0`.
+    pub jsonrpc: String,
+    /// Идентификатор запроса (корреляция ответа).
+    pub id: u64,
+    /// Метод, например `initialize` или `listSessions`.
+    pub method: String,
+    /// Параметры метода.
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl Request {
+    /// Создаёт запрос JSON-RPC.
+    pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Сериализует запрос в одну строку без перевода строки внутри.
+    pub fn to_line(&self) -> Result<String, PortError> {
+        let mut line = serde_json::to_string(self)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("кадр {} больше лимита {MAX_FRAME_BYTES}", line.len()),
+            ));
+        }
+        line.push('\n');
+        Ok(line)
+    }
+}
+
+/// Ответ плагина.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    /// Всегда `2.0`.
+    pub jsonrpc: String,
+    /// Идентификатор исходного запроса.
+    pub id: u64,
+    /// Результат, если ошибки нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    /// Ошибка, если результата нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WireError>,
+}
+
+/// Ошибка на проводе (код + сообщение, без приватных данных).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireError {
+    /// Машинный код из [`ErrorCode`].
+    pub code: ErrorCode,
+    /// Пояснение.
+    pub message: String,
+}
+
+/// Разбирает строку ответа, отклоняя превышение лимита и не-JSON.
+pub fn parse_response(line: &str) -> Result<Response, PortError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(PortError::new(
+            ErrorCode::EngineError,
+            format!("кадр {} больше лимита {MAX_FRAME_BYTES}", line.len()),
+        ));
+    }
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() {
+        return Err(PortError::new(
+            ErrorCode::Disconnected,
+            "плагин закрыл поток без ответа",
+        ));
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|error| PortError::new(ErrorCode::EngineError, format!("malformed JSON: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_frame_over_limit() {
+        let oversized = "x".repeat(MAX_FRAME_BYTES + 1);
+        let error = parse_response(&oversized).expect_err("превышение лимита");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        assert!(error.message.contains("лимита"));
+    }
+
+    #[test]
+    fn rejects_malformed_json() {
+        let error = parse_response("{not json").expect_err("битый JSON");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        assert!(error.message.starts_with("malformed JSON"));
+    }
+
+    #[test]
+    fn incompatible_sdk_version_is_typed() {
+        let manifest = PluginManifest {
+            id: "harnessport-mock".to_string(),
+            kind: PluginKind::EngineAdapter,
+            version: "0.1.0".to_string(),
+            sdk_api: "999".to_string(),
+            engine: Some("mock".to_string()),
+            entry: vec!["node".to_string(), "adapter.mjs".to_string()],
+            permissions: vec![],
+        };
+        let error = manifest.validate().expect_err("версия 999 несовместима");
+        assert_eq!(error.code, ErrorCode::IncompatibleVersion);
+    }
+}

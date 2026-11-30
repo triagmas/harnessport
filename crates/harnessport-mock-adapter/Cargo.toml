@@ -1,0 +1,15 @@
+[package]
+name = "harnessport-mock-adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Independent mock Engine Adapter process for HarnessPort R1 contract tests"
+
+[dependencies]
+serde_json = { workspace = true }
+
+[dev-dependencies]
+harnessport-core = { path = "../harnessport-core" }
+harnessport-protocol = { path = "../harnessport-protocol" }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "time", "process", "io-util"] }
