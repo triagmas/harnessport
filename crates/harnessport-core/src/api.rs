@@ -122,7 +122,11 @@ pub fn build_router(state: CoreState) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
         .route("/v1/sessions", get(sessions))
-        .route("/v1/tasks", post(create_task))
+        .route("/v1/requests", post(claim_request_endpoint))
+        .route(
+            "/v1/requests/{environment_id}/{installation_id}/{request_id}",
+            get(request_status),
+        )
         .with_state(state)
 }
 
@@ -237,18 +241,21 @@ async fn sessions(
 }
 
 #[derive(Deserialize)]
-struct CreateTaskRequest {
+struct RequestClaim {
     environment_id: String,
     installation_id: String,
     request_id: String,
-    #[serde(default)]
-    task_id: Option<String>,
 }
 
-async fn create_task(
+/// Приём запроса: это именно бронь requestId, а не создание задачи.
+///
+/// Возвращает 201 на новую область, 409 `BUSY` на повтор. Забронированный
+/// requestId можно прочитать через `GET /v1/requests/...` (в том числе после
+/// перезапуска Core) — 201 не выдаёт себя за созданную задачу.
+async fn claim_request_endpoint(
     State(state): State<CoreState>,
     headers: HeaderMap,
-    Json(body): Json<CreateTaskRequest>,
+    Json(body): Json<RequestClaim>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -269,7 +276,8 @@ async fn create_task(
             Json(json!({
                 "accepted": true,
                 "requestId": body.request_id,
-                "taskId": body.task_id.unwrap_or_else(|| format!("task-{}", body.request_id)),
+                "environmentId": body.environment_id,
+                "installationId": body.installation_id,
             })),
         )
             .into_response(),
@@ -283,6 +291,41 @@ async fn create_task(
         )
             .into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+    }
+}
+
+/// Читает забронированный requestId (persisted, переживает рестарт).
+async fn request_status(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    axum::extract::Path((environment_id, installation_id, request_id)): axum::extract::Path<(
+        String,
+        String,
+        String,
+    )>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let registry = state.registry.lock().expect("registry");
+    match registry.has_request(&environment_id, &installation_id, &request_id) {
+        Ok(true) => Json(json!({
+            "accepted": true,
+            "requestId": request_id,
+            "environmentId": environment_id,
+            "installationId": installation_id,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "accepted": false, "requestId": request_id })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
     }
 }
 

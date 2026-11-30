@@ -412,23 +412,23 @@ async fn incompatible_registry_schema_fails_closed() {
 }
 
 #[tokio::test]
-async fn task_endpoint_rejects_duplicate_request_after_restart() {
+async fn request_endpoint_rejects_duplicate_after_restart() {
     let directory = TempDir::new();
     let body =
         r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req-http-1"}"#;
 
     let (first_address, token) = spawn_api(&directory.0, false).await;
-    let first = post_json(first_address, "/v1/tasks", body, &token).await;
+    let first = post_json(first_address, "/v1/requests", body, &token).await;
     assert!(first.starts_with("HTTP/1.1 201"), "{first}");
 
     // Тот же процесс: повтор отсекает RAM-реестр.
-    let duplicate = post_json(first_address, "/v1/tasks", body, &token).await;
+    let duplicate = post_json(first_address, "/v1/requests", body, &token).await;
     assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
     assert!(duplicate.contains("BUSY"), "{duplicate}");
 
     // «Перезапуск»: новый Core на том же каталоге, RAM пуст — отсекает SQLite.
     let (restarted_address, restarted_token) = spawn_api(&directory.0, false).await;
-    let after_restart = post_json(restarted_address, "/v1/tasks", body, &restarted_token).await;
+    let after_restart = post_json(restarted_address, "/v1/requests", body, &restarted_token).await;
     assert!(
         after_restart.starts_with("HTTP/1.1 409"),
         "после рестарта повтор должен отклоняться: {after_restart}"
@@ -438,7 +438,7 @@ async fn task_endpoint_rejects_duplicate_request_after_restart() {
     // Новый requestId принимается и после рестарта.
     let fresh =
         r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req-http-2"}"#;
-    let accepted = post_json(restarted_address, "/v1/tasks", fresh, &restarted_token).await;
+    let accepted = post_json(restarted_address, "/v1/requests", fresh, &restarted_token).await;
     assert!(accepted.starts_with("HTTP/1.1 201"), "{accepted}");
 }
 
@@ -467,18 +467,18 @@ async fn ambiguous_request_fields_are_not_collapsed() {
     let first = r#"{"environment_id":"env-mock","installation_id":"a|b","request_id":"c"}"#;
     let second = r#"{"environment_id":"env-mock","installation_id":"a","request_id":"b|c"}"#;
 
-    let first_response = post_json(address, "/v1/tasks", first, &token).await;
+    let first_response = post_json(address, "/v1/requests", first, &token).await;
     assert!(
         first_response.starts_with("HTTP/1.1 201"),
         "{first_response}"
     );
-    let second_response = post_json(address, "/v1/tasks", second, &token).await;
+    let second_response = post_json(address, "/v1/requests", second, &token).await;
     assert!(
         second_response.starts_with("HTTP/1.1 201"),
         "второй запрос с другой областью должен приниматься: {second_response}"
     );
 
     // А настоящий повтор первого по-прежнему 409.
-    let duplicate = post_json(address, "/v1/tasks", first, &token).await;
+    let duplicate = post_json(address, "/v1/requests", first, &token).await;
     assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
 }
