@@ -3,7 +3,6 @@ name = "harnessport-registry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "HarnessPort Core metadata registry (SQLite): environments, installations, sessions, tasks, cursors — no conversation content"
 
 [dependencies]

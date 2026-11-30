@@ -3,7 +3,6 @@ name = "harnessport-mock-adapter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "Independent mock Engine Adapter process for HarnessPort R1 contract tests"
 
 [dependencies]

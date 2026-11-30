@@ -3,7 +3,6 @@ name = "harnessportd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "HarnessPort Core daemon (R1, loopback-only headless API)"
 
 [[bin]]

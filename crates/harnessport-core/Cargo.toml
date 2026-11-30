@@ -3,7 +3,6 @@ name = "harnessport-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "HarnessPort Core: scoped grants, event log, registry, plugin host and loopback API"
 
 [dependencies]

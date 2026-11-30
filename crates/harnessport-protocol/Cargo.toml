@@ -3,7 +3,6 @@ name = "harnessport-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "HarnessPort Core wire and domain contracts (identity, capabilities, events, plugin IPC)"
 
 [dependencies]
