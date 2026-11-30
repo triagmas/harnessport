@@ -210,6 +210,14 @@ async fn events(
             return (StatusCode::CONFLICT, Json(error)).into_response();
         }
     };
+    // Область: запрошенное окружение не должно получать события других сред.
+    let replay: Vec<_> = match query.environment_id.as_deref() {
+        Some(requested) => replay
+            .into_iter()
+            .filter(|event| event.environment_id.as_str() == requested)
+            .collect(),
+        None => replay,
+    };
     let cursor = replay
         .last()
         .map(|event| event.sequence)

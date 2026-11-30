@@ -74,6 +74,14 @@ fn chmod_enforced_in(directory: &std::path::Path) -> Result<bool, std::io::Error
 }
 
 async fn spawn_api(state_dir: &std::path::Path, with_environment: bool) -> (SocketAddr, String) {
+    spawn_api_with_events(state_dir, with_environment, Vec::new()).await
+}
+
+async fn spawn_api_with_events(
+    state_dir: &std::path::Path,
+    with_environment: bool,
+    extra_events: Vec<EventEnvelope>,
+) -> (SocketAddr, String) {
     let mut state = CoreState::new(state_dir).expect("состояние");
     state = state.with_capabilities(vec![
         Capability::supported("session.watch"),
@@ -107,6 +115,12 @@ async fn spawn_api(state_dir: &std::path::Path, with_environment: bool) -> (Sock
             .with_task("task-1"),
         )
         .expect("событие");
+    {
+        let mut log = state.events.lock().expect("events");
+        for event in extra_events {
+            log.append(event).expect("дополнительное событие");
+        }
+    }
     let token = std::fs::read_to_string(state_dir.join("api-token"))
         .expect("токен")
         .trim()
@@ -293,4 +307,48 @@ async fn token_not_echoed_in_responses() {
         !response.contains(&token),
         "токен не должен попадать в ответ"
     );
+}
+
+#[tokio::test]
+async fn events_are_scoped_to_requested_environment() {
+    // События двух сред перемешаны: scoped replay не должен отдавать чужие.
+    let directory = TempDir::new();
+    let (address, token) = spawn_api_with_events(
+        &directory.0,
+        false,
+        vec![
+            EventEnvelope::new(
+                EnvironmentId::new("env-другой").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-другой".to_string(),
+                    state: "created".to_string(),
+                },
+            ),
+            EventEnvelope::new(
+                EnvironmentId::new("env-mock").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-свой".to_string(),
+                    state: "running".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+
+    let scoped = request(
+        address,
+        &get("/v1/events?cursor=0&environment_id=env-mock", Some(&token)),
+    )
+    .await;
+    assert!(scoped.starts_with("HTTP/1.1 200"), "{scoped}");
+    assert!(scoped.contains("task-свой"), "{scoped}");
+    assert!(
+        !scoped.contains("task-другой"),
+        "событие чужого окружения попало в scoped replay: {scoped}"
+    );
+    // Первое событие (task-1) тоже из env-mock.
+    assert!(scoped.contains("task-1"), "{scoped}");
+
+    let all = request(address, &get("/v1/events?cursor=0", Some(&token))).await;
+    assert!(all.contains("task-другой"), "без фильтра видны все: {all}");
 }
