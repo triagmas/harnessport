@@ -165,19 +165,73 @@ async fn oversized_request_is_rejected_before_write() {
 }
 
 #[tokio::test]
-async fn adapter_survives_unknown_method() {
+async fn adapter_survives_rejected_call() {
     let mut adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    // Публичный call не пускает произвольные методы, включая мутирующие.
     let error = adapter
         .call("noSuchMethod", serde_json::json!({}))
         .await
-        .expect_err("неизвестный метод");
+        .expect_err("неизвестный метод недоступен");
     assert_eq!(error.code, ErrorCode::Unsupported);
-    // После ошибки адаптер продолжает отвечать.
+    // После отказа адаптер продолжает отвечать.
     let capabilities = adapter
         .detect(environment("env-mock"))
         .await
-        .expect("адаптер жив после ошибки");
+        .expect("адаптер жив после отказа");
     assert!(!capabilities.is_empty());
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn raw_call_cannot_bypass_send_checks() {
+    // Регрессия: раньше adapter.call("sendMessage", ...) уходил в child в обход
+    // capability/grant/dedupe. Теперь публичный call — только read-only.
+    let adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let session = session_for("mock");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.send",
+        )]),
+        grants_for(&session),
+    );
+
+    let error = adapter
+        .call(
+            "sendMessage",
+            serde_json::json!({
+                "sessionRef": session,
+                "text": "в обход прав",
+                "requestId": "bypass-1",
+            }),
+        )
+        .await
+        .expect_err("мутирующий метод недоступен через публичный call");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(
+        count.as_u64(),
+        Some(0),
+        "child не получил запрос в обход проверок"
+    );
+
+    // Штатный путь с тем же разрешением работает и доходит до child один раз.
+    adapter
+        .send_message(
+            session_for("mock"),
+            "штатно".to_string(),
+            "req-ok".to_string(),
+        )
+        .await
+        .expect("типизированный путь разрешён");
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(count.as_u64(), Some(1));
     adapter.shutdown().await;
 }
 

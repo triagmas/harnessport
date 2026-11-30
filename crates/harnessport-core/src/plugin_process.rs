@@ -296,8 +296,30 @@ impl ProcessAdapter {
         &self.manifest
     }
 
-    /// Прямой вызов метода IPC (для тестов контракта).
+    /// Диагностический вызов только read-only методов.
+    ///
+    /// Мутирующие методы (`sendMessage`, `cancel`, ...) напрямую недоступны:
+    /// иначе можно было бы обойти проверки capability/grant/dedupe из
+    /// `send_message`. Для отправки есть типизированный метод порта.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
+        const READ_ONLY: [&str; 6] = [
+            "detect",
+            "listSessions",
+            "getHistory",
+            "getCapabilities",
+            "sendCount",
+            "env",
+        ];
+        if !READ_ONLY.contains(&method) {
+            return Err(PortError::unsupported(format!(
+                "метод {method} недоступен напрямую: используйте типизированный API порта"
+            )));
+        }
+        self.call_raw(method, params).await
+    }
+
+    /// Сырой IPC-вызов: только для путей, прошедших проверки прав.
+    async fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
         match self.process.as_mut() {
             Some(process) => process.call(method, params).await,
             None => Err(PortError::new(
@@ -391,7 +413,7 @@ impl PluginPort for ProcessAdapter {
             }));
         }
 
-        self.call(
+        self.call_raw(
             "sendMessage",
             serde_json::json!({
                 "sessionRef": session,
