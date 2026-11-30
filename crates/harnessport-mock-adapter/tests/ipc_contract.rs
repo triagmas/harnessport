@@ -502,3 +502,83 @@ async fn second_frame_in_one_write_is_not_lost() {
         "второй кадр прочитан, а не потерян"
     );
 }
+
+#[tokio::test]
+async fn deduplication_survives_adapter_restart() {
+    // ADR-0003: разрыв транспорта не разрешает повтор. Журнал общий и живёт
+    // вне адаптера, поэтому новый экземпляр не отправляет тот же requestId.
+    // Журнал берётся из CoreState — как в реальном send-пути.
+    let core_state = harnessport_core::api::CoreState::new(
+        &std::env::temp_dir().join(format!("dedupe-restart-{}", std::process::id())),
+    )
+    .expect("состояние Core");
+    let ledger = core_state.idempotency_ledger();
+    let session = session_for("mock");
+    let policy = || {
+        (
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        )
+    };
+
+    let (capabilities, grants) = policy();
+    let first_adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт 1");
+    let mut first_adapter = first_adapter
+        .with_ledger(std::sync::Arc::clone(&ledger))
+        .with_policy(capabilities, grants);
+    let first = first_adapter
+        .send_message(
+            session.clone(),
+            "раз".to_string(),
+            "req-restart".to_string(),
+        )
+        .await
+        .expect("первая отправка");
+    assert_eq!(first.get("accepted").and_then(|v| v.as_bool()), Some(true));
+    let first_count = first_adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик первого процесса");
+    assert_eq!(first_count.as_u64(), Some(1));
+    first_adapter.shutdown().await;
+
+    // Перезапуск: новый пустой процесс, тот же общий журнал.
+    let (capabilities, grants) = policy();
+    let second_adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт 2");
+    let mut second_adapter = second_adapter
+        .with_ledger(std::sync::Arc::clone(&ledger))
+        .with_policy(capabilities, grants);
+    let repeat = second_adapter
+        .send_message(
+            session.clone(),
+            "два".to_string(),
+            "req-restart".to_string(),
+        )
+        .await
+        .expect("повтор после перезапуска");
+    assert_eq!(
+        repeat.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "повтор после перезапуска не должен уходить в нативную сессию"
+    );
+    assert_eq!(
+        repeat.get("status").and_then(|v| v.as_str()),
+        Some("already_accepted")
+    );
+    let count = second_adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик отправок");
+    assert_eq!(
+        count.as_u64(),
+        Some(0),
+        "второй процесс не получил повторную отправку"
+    );
+    second_adapter.shutdown().await;
+}

@@ -16,12 +16,36 @@ use harnessport_protocol::ipc::{
 use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Duration, timeout};
 
 /// Таймаут одного вызова плагина по умолчанию.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Каталог манифеста, от которого разрешается относительный `entry`.
+///
+/// Для `adapter.json` без каталога базой становится текущий каталог: пустой
+/// `Path` не должен превращаться в пустой cwd у child-процесса.
+fn resolve_manifest_base(path: &Path) -> std::path::PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            // Без canonicalize (каталога может не быть) всё равно делаем путь
+            // абсолютным: cwd child-процесса не должен зависеть от cwd Core.
+            let absolute = if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    .join(parent)
+            };
+            std::fs::canonicalize(&absolute).unwrap_or(absolute)
+        }
+        _ => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    }
+}
 
 /// Дочерний процесс плагина, говорящий построчным JSON-RPC.
 #[derive(Debug)]
@@ -285,7 +309,9 @@ pub struct ProcessAdapter {
     manifest: PluginManifest,
     capabilities: CapabilitySet,
     grants: GrantStore,
-    ledger: RequestLedger,
+    // Общий журнал идемпотентности: переживает перезапуск адаптера, иначе
+    // повтор после неопределённой IPC-ошибки уйдёт в нативную сессию снова.
+    ledger: Arc<AsyncMutex<RequestLedger>>,
 }
 
 impl ProcessAdapter {
@@ -305,9 +331,7 @@ impl ProcessAdapter {
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
-        let base = path
-            .parent()
-            .map(|parent| std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        let base = Some(resolve_manifest_base(path));
         Self::start_resolved(manifest, base).await
     }
 
@@ -353,7 +377,7 @@ impl ProcessAdapter {
             manifest,
             capabilities: CapabilitySet::new(),
             grants: GrantStore::new(),
-            ledger: RequestLedger::new(),
+            ledger: Arc::new(AsyncMutex::new(RequestLedger::new())),
         })
     }
 
@@ -361,6 +385,12 @@ impl ProcessAdapter {
     ///
     /// По умолчанию и возможностей, и grant-ов нет: adapter ообязан явно
     /// объявить capability, а пользователь — выдать scoped grant.
+    /// Подключает общий журнал идемпотентности (например, из `CoreState`).
+    pub fn with_ledger(mut self, ledger: Arc<AsyncMutex<RequestLedger>>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
     pub fn with_policy(mut self, capabilities: CapabilitySet, grants: GrantStore) -> Self {
         self.capabilities = capabilities;
         self.grants = grants;
@@ -495,12 +525,15 @@ impl PluginPort for ProcessAdapter {
             session.installation.installation_id.as_str(),
             request_id.as_str(),
         );
-        if !self.ledger.claim(&request_key) {
+        let mut ledger = self.ledger.lock().await;
+        if !ledger.claim(&request_key) {
             return Ok(serde_json::json!({
                 "deduplicated": true,
+                "status": "already_accepted",
                 "requestId": request_id,
             }));
         }
+        drop(ledger);
 
         let result = self
             .call_raw(
@@ -523,5 +556,28 @@ impl PluginPort for ProcessAdapter {
         if let Some(process) = self.process.take() {
             process.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod manifest_path_tests {
+    use super::*;
+
+    #[test]
+    fn bare_manifest_filename_resolves_to_current_directory() {
+        let base = resolve_manifest_base(Path::new("adapter.json"));
+        assert_eq!(
+            base,
+            std::env::current_dir().expect("cwd"),
+            "bare-имя манифеста должно давать текущий каталог"
+        );
+        assert!(!base.as_os_str().is_empty(), "cwd не должен быть пустым");
+    }
+
+    #[test]
+    fn manifest_in_directory_resolves_to_that_directory() {
+        let base = resolve_manifest_base(Path::new("adapters/node-mock/manifest.json"));
+        assert!(base.is_absolute(), "база должна быть абсолютной: {base:?}");
+        assert!(base.ends_with("adapters/node-mock"), "{base:?}");
     }
 }

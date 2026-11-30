@@ -30,6 +30,8 @@ pub struct CoreState {
     pub registry: Arc<Mutex<Registry>>,
     /// Журнал событий.
     pub events: Arc<Mutex<EventLog>>,
+    /// Журнал идемпотентности для send-пути адаптеров: живёт дольше адаптера.
+    adapter_ledger: Arc<tokio::sync::Mutex<RequestLedger>>,
     /// Возможности подключённых адаптеров.
     pub capabilities: Vec<Capability>,
     /// RAM-реестр принятых requestId (быстрый путь, без SQLite).
@@ -49,6 +51,12 @@ impl CoreState {
         // чтобы небезопасный путь не оставлял после себя registry.sqlite.
         let auth = CoreAuth::load_or_create(state_dir)?;
         let registry_path = state_dir.join("registry.sqlite");
+        // Threat model: symlink проверяется по пути (lstat) до Connection::open.
+        // Между проверкой и открытием есть TOCTOU-окно; закрыть его можно только
+        // открытием SQLite через уже проверенный fd, что rusqlite по пути не даёт.
+        // Для R1 принято: каталог состояния принадлежит владельцу (0700), Core —
+        // единственный писатель; attacker с правом записи в каталог уже имеет
+        // доступ к токену. Гарантия no-follow действует для пути, не для raced fd.
         // Листовая подмена файла симлинком: отказ до открытия SQLite.
         if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
             if metadata.file_type().is_symlink() {
@@ -72,6 +80,7 @@ impl CoreState {
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
             capabilities: Vec::new(),
             requests: Arc::new(Mutex::new(RequestLedger::new())),
+            adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
             auth: Arc::new(auth),
         })
     }
@@ -143,6 +152,14 @@ impl CoreState {
                 Err(PortError::new(ErrorCode::EngineError, error.to_string()))
             }
         }
+    }
+
+    /// Общий журнал идемпотентности для `ProcessAdapter::send_message`.
+    ///
+    /// Адаптер пересоздаётся при разрыве транспорта, но бронь requestId должна
+    /// пережить перезапуск: повтор после неопределённой ошибки недопустим.
+    pub fn idempotency_ledger(&self) -> Arc<tokio::sync::Mutex<RequestLedger>> {
+        Arc::clone(&self.adapter_ledger)
     }
 
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
@@ -354,11 +371,15 @@ async fn claim_request_endpoint(
             return bad_request(&message);
         }
     }
-    match state.claim_request(
-        &body.environment_id,
-        &body.installation_id,
-        &body.request_id,
-    ) {
+    // Синхронный SQLite не должен держать async-воркер: только async-обёртка.
+    match state
+        .claim_request_async(
+            &body.environment_id,
+            &body.installation_id,
+            &body.request_id,
+        )
+        .await
+    {
         Ok(true) => (
             StatusCode::CREATED,
             Json(json!({

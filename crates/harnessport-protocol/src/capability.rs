@@ -96,6 +96,9 @@ impl<const N: usize> From<[Capability; N]> for CapabilitySet {
 pub struct ScopeRef {
     /// Окружение.
     pub environment_id: EnvironmentId,
+    /// Движок установки: входит в идентичность, а не только имя установки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
     /// Необязательная конкретная установка движка.
     pub installation_id: Option<String>,
     /// Необязательная конкретная нативная сессия.
@@ -229,35 +232,42 @@ impl ToolCatalog {
         grants: &[ToolGrantDescriptor],
         now_unix: u64,
     ) -> Result<(), PortError> {
+        // Полная идентичность установки: environment + engine + installation.
+        // Без engine_id нельзя отличить dsh/install-1 от pi/install-1.
+        let engine = requested
+            .engine_id
+            .clone()
+            .or_else(|| {
+                requested
+                    .session_ref
+                    .as_ref()
+                    .map(|session| session.installation.engine_id.clone())
+            })
+            .ok_or_else(|| {
+                PortError::permission_required(
+                    "для tool grant нужен engine_id запрошенной установки",
+                )
+            })?;
+        let installation_id = requested.installation_id.as_deref().ok_or_else(|| {
+            PortError::permission_required(
+                "для tool grant нужен installation_id запрошенной установки",
+            )
+        })?;
+
+        // Ищем ровно владельца: при совпадающих tool_id у разных установок
+        // первый попавшийся инструмент не должен подменять чужой.
         let tool = self
             .tools
             .iter()
-            .find(|item| item.tool_id == tool_id)
+            .find(|item| {
+                item.tool_id == tool_id
+                    && item.owner_installation.environment_id == requested.environment_id
+                    && item.owner_installation.engine_id == engine
+                    && item.owner_installation.installation_id == installation_id
+            })
             .ok_or_else(|| {
-                PortError::new(
-                    crate::errors::ErrorCode::EngineError,
-                    "инструмент не объявлен",
-                )
+                PortError::permission_required("инструмент принадлежит другой установке движка")
             })?;
-
-        // Инструмент должен принадлежать ровно той установке, от имени которой
-        // запрашивается право. Отсутствие installation_id — отказ, а не пропуск:
-        // иначе grant без установки открывает tool любой установки.
-        match &requested.installation_id {
-            Some(installation)
-                if installation == &tool.owner_installation.installation_id
-                    && requested.environment_id == tool.owner_installation.environment_id => {}
-            Some(_) => {
-                return Err(PortError::permission_required(
-                    "инструмент принадлежит другой установке или окружению",
-                ));
-            }
-            None => {
-                return Err(PortError::permission_required(
-                    "для tool grant нужен installation_id запрошенной установки",
-                ));
-            }
-        }
 
         let required = tool.capability.as_str();
         let allowed = grants.iter().any(|grant| {

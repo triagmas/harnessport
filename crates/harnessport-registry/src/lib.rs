@@ -369,9 +369,26 @@ impl Registry {
     /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
     /// сессии. Таблица пересобирается, данные сохраняются.
     fn migrate_tasks_scope(&self) -> Result<(), RegistryError> {
+        // BEGIN IMMEDIATE: проверка и пересборка — в одной write-транзакции,
+        // иначе параллельный писатель v2 мог бы добавить конфликт после
+        // preflight, и обычный INSERT упал бы на UNIQUE (это лучше потери).
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = self.rewrite_tasks_into_v3();
+        match outcome {
+            Ok(()) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    fn rewrite_tasks_into_v3(&self) -> Result<(), RegistryError> {
         // v2 разрешала один requestId в разных сессиях одной установки, а v3 —
-        // нет. Молча выбирать победителя нельзя: это потеря задачи. Поэтому
-        // сначала ищем конфликт и отказываемся мигрировать, не меняя данные.
+        // нет. Молча выбирать победителя нельзя: это потеря задачи.
         let conflicts: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM (
                  SELECT s.environment_id, s.installation_id, t.request_id
@@ -387,9 +404,11 @@ impl Registry {
                 "миграция v3: {conflicts} конфликтующих requestId в одной установке; база не изменена"
             )));
         }
+        let before: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
         self.connection.execute_batch(
-            "BEGIN;
-             CREATE TABLE tasks_v3 (
+            "CREATE TABLE tasks_v3 (
                  task_id         TEXT PRIMARY KEY,
                  request_id      TEXT NOT NULL,
                  environment_id  TEXT NOT NULL,
@@ -399,14 +418,25 @@ impl Registry {
                  updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
                  UNIQUE (environment_id, installation_id, request_id)
              );
-             INSERT OR IGNORE INTO tasks_v3
+             INSERT INTO tasks_v3
                  (task_id, request_id, environment_id, installation_id, session_key, state, updated_at)
                  SELECT t.task_id, t.request_id, s.environment_id, s.installation_id,
                         t.session_key, t.state, t.updated_at
-                 FROM tasks t JOIN sessions s ON s.identity = t.session_key;
-             DROP TABLE tasks;
-             ALTER TABLE tasks_v3 RENAME TO tasks;
-             COMMIT;",
+                 FROM tasks t JOIN sessions s ON s.identity = t.session_key;",
+        )?;
+        let after: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM tasks_v3", [], |row| row.get(0))?;
+        if after != before {
+            // Orphan-задачи (session_key без строки в sessions) не копируются.
+            // Не теряем их молча: откат всей миграции.
+            return Err(RegistryError::SchemaInvalid(format!(
+                "миграция v3: скопировано {after} из {before} задач (orphan session_key); база не изменена"
+            )));
+        }
+        self.connection.execute_batch(
+            "DROP TABLE tasks;
+             ALTER TABLE tasks_v3 RENAME TO tasks;",
         )?;
         Ok(())
     }
@@ -511,12 +541,20 @@ impl Registry {
     }
 
     /// Задача по requestId (защита от повторной вставки).
-    pub fn task_by_request(&self, request_id: &str) -> Result<Option<String>, RegistryError> {
+    pub fn task_by_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        // requestId уникален в области environment+installation; без неё
+        // lookup вернул бы произвольную задачу другой установки.
         let task = self
             .connection
             .query_row(
-                "SELECT task_id FROM tasks WHERE request_id = ?1",
-                params![request_id],
+                "SELECT task_id FROM tasks
+                 WHERE environment_id = ?1 AND installation_id = ?2 AND request_id = ?3",
+                params![environment_id, installation_id, request_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;

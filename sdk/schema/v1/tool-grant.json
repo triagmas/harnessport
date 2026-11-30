@@ -30,6 +30,13 @@
     "ScopeRef": {
       "description": "Область действия запроса или grant.",
       "properties": {
+        "engine_id": {
+          "description": "Движок установки: входит в идентичность, а не только имя установки.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "environment_id": {
           "$ref": "#/$defs/EnvironmentId",
           "description": "Окружение."

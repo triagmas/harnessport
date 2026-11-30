@@ -154,7 +154,9 @@ fn task_request_id_is_unique() {
     let first = TaskRef::new("task-1", "request-1", address.clone());
     registry.upsert_task(&first, "running").expect("задача");
     assert_eq!(
-        registry.task_by_request("request-1").expect("поиск"),
+        registry
+            .task_by_request("env-a", "install-1", "request-1")
+            .expect("поиск"),
         Some("task-1".to_string())
     );
     assert_eq!(
@@ -520,4 +522,77 @@ fn v2_migration_with_conflicts_refuses_and_keeps_data() {
         "таблица tasks не пересобрана"
     );
     std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn v2_migration_refuses_orphan_tasks_without_losing_them() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        // Orphan: session_key без строки в sessions (нарушена ссылочность,
+        // FK в старой базе мог не действовать).
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO tasks (task_id, request_id, session_key, state)
+                     VALUES ('task-1', 'request-1', 's1', 'new'),
+                            ('task-orphan', 'request-2', 'missing', 'new');",
+            )
+            .expect("orphan-данные");
+    }
+    let error = Registry::open(&path).expect_err("orphan не должен теряться");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::SchemaInvalid(_)
+    ));
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("версия");
+    assert_eq!(version, 2, "миграция откатилась");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+        .expect("счёт");
+    assert_eq!(count, 2, "обе задачи, включая orphan, на месте");
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn task_lookup_is_scoped_by_installation() {
+    // Один requestId правомерен в двух установках: поиск обязан вернуть
+    // задачу именно запрошенной установки, а не произвольную.
+    let registry = Registry::in_memory().expect("реестр");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("окружение");
+    let first = session_with("env-a", "install-1", "native-1");
+    let second = session_with("env-a", "install-2", "native-1");
+    registry.upsert_session(&first, "running").expect("s1");
+    registry.upsert_session(&second, "running").expect("s2");
+    registry
+        .upsert_task(&task_for(&first, "task-1", "request-1"), "new")
+        .expect("t1");
+    registry
+        .upsert_task(&task_for(&second, "task-2", "request-1"), "new")
+        .expect("t2");
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-1", "request-1")
+            .expect("lookup 1"),
+        Some("task-1".to_string())
+    );
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-2", "request-1")
+            .expect("lookup 2"),
+        Some("task-2".to_string())
+    );
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-3", "request-1")
+            .expect("lookup 3"),
+        None
+    );
 }

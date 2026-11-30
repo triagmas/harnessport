@@ -22,7 +22,8 @@ fn installation(environment: &str) -> EngineInstallationRef {
 fn scope(environment: &str) -> harnessport_protocol::capability::ScopeRef {
     harnessport_protocol::capability::ScopeRef {
         environment_id: EnvironmentId::new(environment).expect("id окружения"),
-        // Для tool grant нужен явный installation_id: отсутствие — отказ.
+        // Для tool grant нужна полная идентичность: engine + installation.
+        engine_id: Some("pi".to_string()),
         installation_id: Some("install-1".to_string()),
         session_ref: None,
         task_id: None,
@@ -242,6 +243,7 @@ fn authorize_rejects_tool_of_another_installation() {
     let grant = ToolGrantDescriptor {
         scope: ScopeRef {
             environment_id: EnvironmentId::new("env-a").expect("id"),
+            engine_id: Some("dsh".to_string()),
             installation_id: Some("install-2".to_string()),
             session_ref: None,
             task_id: None,
@@ -263,6 +265,7 @@ fn inconsistent_scope_does_not_cover_anything() {
     use harnessport_protocol::capability::ScopeRef;
     let scope = ScopeRef {
         environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: Some("dsh".to_string()),
         installation_id: Some("install-1".to_string()),
         session_ref: Some(SessionRef {
             installation: EngineInstallationRef {
@@ -277,4 +280,70 @@ fn inconsistent_scope_does_not_cover_anything() {
     };
     assert!(scope.validate().is_err(), "чужое окружение в сессии");
     assert!(!scope.covers(&scope), "несогласованный scope fail-closed");
+}
+
+#[test]
+fn cross_engine_tool_with_same_installation_id_is_denied() {
+    // tool владельца (env-a, dsh, install-1); запрос от (env-a, pi, install-1).
+    let catalog = ToolCatalog::from([ToolDescriptor::new(
+        "tool-1",
+        EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-a").expect("id"),
+            engine_id: "dsh".to_string(),
+            installation_id: "install-1".to_string(),
+        },
+        "tool.provide",
+        json!({}),
+    )]);
+    let requested = harnessport_protocol::capability::ScopeRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: Some("pi".to_string()),
+        installation_id: Some("install-1".to_string()),
+        session_ref: None,
+        task_id: None,
+    };
+    let grant = ToolGrantDescriptor {
+        scope: requested.clone(),
+        tool_id: "tool-1".to_string(),
+        permission: "tool.provide".to_string(),
+        expires_at: u64::MAX,
+    };
+    let error = catalog
+        .authorize("tool-1", &requested, &[grant], 1)
+        .expect_err("инструмент чужого движка");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+}
+
+#[test]
+fn duplicate_tool_id_selects_the_owner_not_the_first() {
+    let dsh = EngineInstallationRef {
+        environment_id: EnvironmentId::new("env-a").expect("id"),
+        engine_id: "dsh".to_string(),
+        installation_id: "install-1".to_string(),
+    };
+    let pi = EngineInstallationRef {
+        engine_id: "pi".to_string(),
+        ..dsh.clone()
+    };
+    // Первым в каталоге идёт dsh, но запрос — от pi: выбирается владелец.
+    let catalog = ToolCatalog::from([
+        ToolDescriptor::new("tool-1", dsh, "tool.provide", json!({})),
+        ToolDescriptor::new("tool-1", pi.clone(), "tool.provide", json!({})),
+    ]);
+    let requested = harnessport_protocol::capability::ScopeRef {
+        environment_id: pi.environment_id.clone(),
+        engine_id: Some("pi".to_string()),
+        installation_id: Some("install-1".to_string()),
+        session_ref: None,
+        task_id: None,
+    };
+    let grant = ToolGrantDescriptor {
+        scope: requested.clone(),
+        tool_id: "tool-1".to_string(),
+        permission: "tool.provide".to_string(),
+        expires_at: u64::MAX,
+    };
+    catalog
+        .authorize("tool-1", &requested, &[grant], 1)
+        .expect("владелец pi выбран, а не первый dsh");
 }
