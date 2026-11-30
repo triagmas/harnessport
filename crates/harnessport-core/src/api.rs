@@ -48,7 +48,17 @@ impl CoreState {
         // без симлинков и падает до любых побочных файлов. Только потом SQLite,
         // чтобы небезопасный путь не оставлял после себя registry.sqlite.
         let auth = CoreAuth::load_or_create(state_dir)?;
-        let registry = Registry::open(&state_dir.join("registry.sqlite")).map_err(|error| {
+        let registry_path = state_dir.join("registry.sqlite");
+        // Листовая подмена файла симлинком: отказ до открытия SQLite.
+        if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
+            if metadata.file_type().is_symlink() {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "registry.sqlite не должен быть симлинком",
+                ));
+            }
+        }
+        let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
                     ErrorCode::IncompatibleVersion
@@ -452,6 +462,13 @@ async fn events(
         }
     };
     let (replay, gap) = replay;
+    // High-water курсор считаем по окну ДО фильтра: иначе при уцелевших чужих
+    // событиях клиент навсегда застревал на старом курсоре и вечном gap.
+    let window_cursor = replay
+        .last()
+        .map(|event| event.sequence)
+        .unwrap_or(query.cursor)
+        .max(query.cursor);
     // Область: запрошенное окружение не должно получать события других сред.
     let replay: Vec<_> = match query.environment_id.as_deref() {
         Some(requested) => replay
@@ -460,10 +477,7 @@ async fn events(
             .collect(),
         None => replay,
     };
-    let cursor = replay
-        .last()
-        .map(|event| event.sequence)
-        .unwrap_or(query.cursor);
+    let cursor = window_cursor;
     drop(log);
 
     let mut frames: Vec<Result<SseEvent, std::convert::Infallible>> = replay

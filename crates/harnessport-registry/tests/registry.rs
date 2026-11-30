@@ -338,7 +338,7 @@ fn bogus_schema_with_current_version_is_rejected() {
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
     {
-        // Таблица tasks с чужими колонками и честный user_version=2.
+        // Таблица tasks с чужими колонками и user_version текущей схемы.
         let connection = rusqlite::Connection::open(&path).expect("conn");
         connection
             .execute_batch(
@@ -346,7 +346,7 @@ fn bogus_schema_with_current_version_is_rejected() {
                  CREATE TABLE tasks (wrong TEXT);
                  CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
                  CREATE TABLE request_ledger (environment_id TEXT);
-                 PRAGMA user_version = 2;",
+                 PRAGMA user_version = 3;",
             )
             .expect("схема");
     }
@@ -376,4 +376,28 @@ fn task_for(session: &SessionRef, task_id: &str, request_id: &str) -> TaskRef {
         request_id: request_id.to_string(),
         session_ref: session.clone(),
     }
+}
+
+#[test]
+fn same_request_id_within_one_installation_conflicts() {
+    // Область уникальности — environment+installation, а не сессия:
+    // две нативные сессии одной установки не могут принять один requestId.
+    let registry = Registry::in_memory().expect("реестр");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("окружение");
+    let first = session_with("env-a", "install-1", "native-1");
+    let second = session_with("env-a", "install-1", "native-2");
+    registry.upsert_session(&first, "running").expect("s1");
+    registry.upsert_session(&second, "running").expect("s2");
+    registry
+        .upsert_task(&task_for(&first, "task-1", "request-1"), "new")
+        .expect("t1");
+    let error = registry
+        .upsert_task(&task_for(&second, "task-2", "request-1"), "new")
+        .expect_err("та же установка — конфликт");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::Sqlite(_)
+    ));
 }

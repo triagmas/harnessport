@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -71,7 +71,7 @@ impl Registry {
             return Err(RegistryError::Incompatible { found });
         }
         registry.migrate()?;
-        if found == 1 {
+        if found > 0 && found < SCHEMA_VERSION {
             registry.migrate_tasks_scope()?;
         }
         registry.verify_schema()?;
@@ -93,6 +93,9 @@ impl Registry {
         let connection = Connection::open_in_memory()?;
         let registry = Self { connection };
         registry.migrate()?;
+        registry
+            .connection
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(registry)
     }
 
@@ -133,12 +136,14 @@ impl Registry {
             );
 
             CREATE TABLE IF NOT EXISTS tasks (
-                task_id     TEXT PRIMARY KEY,
-                request_id  TEXT NOT NULL,
-                session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
-                state       TEXT NOT NULL,
-                updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
-                UNIQUE (session_key, request_id)
+                task_id         TEXT PRIMARY KEY,
+                request_id      TEXT NOT NULL,
+                environment_id  TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                state           TEXT NOT NULL,
+                updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (environment_id, installation_id, request_id)
             );
 
             CREATE TABLE IF NOT EXISTS event_cursors (
@@ -156,8 +161,6 @@ impl Registry {
             );
             "#,
         )?;
-        self.connection
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(())
     }
 
@@ -333,13 +336,16 @@ impl Registry {
     /// Сохраняет или обновляет задачу.
     pub fn upsert_task(&self, task: &TaskRef, state: &str) -> Result<(), RegistryError> {
         self.connection.execute(
-            "INSERT INTO tasks (task_id, request_id, session_key, state)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO tasks (task_id, request_id, environment_id, installation_id,
+                                session_key, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(task_id) DO UPDATE SET
                 state=excluded.state, updated_at=datetime('now')",
             params![
                 task.task_id,
                 task.request_id,
+                task.session_ref.installation.environment_id.as_str(),
+                task.session_ref.installation.installation_id,
                 task.session_ref.identity_key(),
                 state,
             ],
@@ -365,18 +371,23 @@ impl Registry {
     fn migrate_tasks_scope(&self) -> Result<(), RegistryError> {
         self.connection.execute_batch(
             "BEGIN;
-             CREATE TABLE tasks_v2 (
-                 task_id     TEXT PRIMARY KEY,
-                 request_id  TEXT NOT NULL,
-                 session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
-                 state       TEXT NOT NULL,
-                 updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
-                 UNIQUE (session_key, request_id)
+             CREATE TABLE tasks_v3 (
+                 task_id         TEXT PRIMARY KEY,
+                 request_id      TEXT NOT NULL,
+                 environment_id  TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                 state           TEXT NOT NULL,
+                 updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                 UNIQUE (environment_id, installation_id, request_id)
              );
-             INSERT OR IGNORE INTO tasks_v2 (task_id, request_id, session_key, state, updated_at)
-                 SELECT task_id, request_id, session_key, state, updated_at FROM tasks;
+             INSERT OR IGNORE INTO tasks_v3
+                 (task_id, request_id, environment_id, installation_id, session_key, state, updated_at)
+                 SELECT t.task_id, t.request_id, s.environment_id, s.installation_id,
+                        t.session_key, t.state, t.updated_at
+                 FROM tasks t JOIN sessions s ON s.identity = t.session_key;
              DROP TABLE tasks;
-             ALTER TABLE tasks_v2 RENAME TO tasks;
+             ALTER TABLE tasks_v3 RENAME TO tasks;
              COMMIT;",
         )?;
         Ok(())
@@ -400,7 +411,17 @@ impl Registry {
                     "state",
                 ],
             ),
-            ("tasks", &["task_id", "request_id", "session_key", "state"]),
+            (
+                "tasks",
+                &[
+                    "task_id",
+                    "request_id",
+                    "environment_id",
+                    "installation_id",
+                    "session_key",
+                    "state",
+                ],
+            ),
             ("event_cursors", &["stream_id", "cursor"]),
             (
                 "request_ledger",

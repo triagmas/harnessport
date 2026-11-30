@@ -143,8 +143,9 @@ impl ScopeRef {
             }
         }
         if let Some(session) = &self.session_ref {
-            if Some(session) != other.session_ref.as_ref() {
-                return false;
+            match &other.session_ref {
+                Some(other_session) if other_session.identity_key() == session.identity_key() => {}
+                _ => return false,
             }
         }
         if let Some(task) = &self.task_id {
@@ -239,12 +240,21 @@ impl ToolCatalog {
                 )
             })?;
 
-        // Инструмент должен принадлежать той установке, от имени которой
-        // запрашивается право: иначе grant чужой установки откроет tool.
-        if let Some(installation) = &requested.installation_id {
-            if &tool.owner_installation.installation_id != installation {
+        // Инструмент должен принадлежать ровно той установке, от имени которой
+        // запрашивается право. Отсутствие installation_id — отказ, а не пропуск:
+        // иначе grant без установки открывает tool любой установки.
+        match &requested.installation_id {
+            Some(installation)
+                if installation == &tool.owner_installation.installation_id
+                    && requested.environment_id == tool.owner_installation.environment_id => {}
+            Some(_) => {
                 return Err(PortError::permission_required(
-                    "инструмент принадлежит другой установке движка",
+                    "инструмент принадлежит другой установке или окружению",
+                ));
+            }
+            None => {
+                return Err(PortError::permission_required(
+                    "для tool grant нужен installation_id запрошенной установки",
                 ));
             }
         }

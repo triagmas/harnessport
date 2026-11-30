@@ -22,7 +22,8 @@ fn installation(environment: &str) -> EngineInstallationRef {
 fn scope(environment: &str) -> harnessport_protocol::capability::ScopeRef {
     harnessport_protocol::capability::ScopeRef {
         environment_id: EnvironmentId::new(environment).expect("id окружения"),
-        installation_id: None,
+        // Для tool grant нужен явный installation_id: отсутствие — отказ.
+        installation_id: Some("install-1".to_string()),
         session_ref: None,
         task_id: None,
     }

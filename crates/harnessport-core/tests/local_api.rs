@@ -652,3 +652,100 @@ fn session_for(environment: &str) -> harnessport_protocol::identity::SessionRef 
         project_id: None,
     }
 }
+
+#[tokio::test]
+async fn scoped_gap_cursor_advances_and_does_not_repeat_forever() {
+    // Все уцелевшие события — другого окружения: клиент env-A не должен
+    // застревать на cursor:0 и вечном gap.
+    let directory = TempDir::new();
+    let mut state = CoreState::new(&directory.0).expect("состояние");
+    state = state.with_event_capacity(2);
+    {
+        let mut log = state.events.lock().expect("events");
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-A").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-A".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-A"),
+        )
+        .expect("A");
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-B").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-B1".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-B1"),
+        )
+        .expect("B1");
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-B").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-B2".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-B2"),
+        )
+        .expect("B2");
+    }
+    let token = std::fs::read_to_string(directory.0.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let first = request(
+        address,
+        &get("/v1/events?cursor=0&environment_id=env-A", Some(&token)),
+    )
+    .await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("\"gap\":true"), "{first}");
+    // Курсор — high-water просмотренного окна (3), а не 0.
+    assert!(first.contains("\"cursor\":3"), "{first}");
+
+    let second = request(
+        address,
+        &get("/v1/events?cursor=3&environment_id=env-A", Some(&token)),
+    )
+    .await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    assert!(
+        !second.contains("\"gap\":true"),
+        "повторный poll не должен вечно отдавать gap: {second}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn registry_symlink_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let directory = TempDir::new();
+    std::fs::create_dir_all(&directory.0).expect("tmp");
+    let target = directory.0.join("real.sqlite");
+    std::fs::write(&target, b"").expect("файл");
+    symlink(&target, directory.0.join("registry.sqlite")).expect("symlink");
+    let error = CoreState::new(&directory.0).expect_err("symlink реестра");
+    assert_eq!(error.code, ErrorCode::EngineError);
+}
+
+#[tokio::test]
+async fn state_dir_with_parent_dir_is_rejected() {
+    let directory = TempDir::new();
+    let path = directory.0.join("nested").join("..").join("state");
+    let error = CoreState::new(&path).expect_err("'..' в пути");
+    assert_eq!(error.code, ErrorCode::EngineError);
+}

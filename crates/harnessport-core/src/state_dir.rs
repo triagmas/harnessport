@@ -31,6 +31,15 @@ impl StateDir {
             return Err(os_error("открыть /"));
         }
         for component in path.components() {
+            // `..` запрещён: иначе открытый каталог может не совпасть с тем,
+            // чей путь потом используется для SQLite.
+            if matches!(component, Component::ParentDir) {
+                unsafe { libc::close(fd) };
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "каталог состояния не должен содержать '..'",
+                ));
+            }
             let Component::Normal(name) = component else {
                 continue;
             };

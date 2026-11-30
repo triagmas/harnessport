@@ -187,6 +187,16 @@ impl PluginProcess {
     /// Читает одну строку ответа, не позволяя кадру превысить лимит.
     async fn read_frame_line(&mut self) -> Result<String, PortError> {
         let mut collected: Vec<u8> = std::mem::take(&mut self.pending);
+        // Готовый кадр в остатке не требует чтения из stdout: иначе второй
+        // кадр ждал бы следующего read(), которого может не быть.
+        if let Some(newline) = collected.iter().position(|byte| *byte == b'\n') {
+            let rest = collected.split_off(newline + 1);
+            collected.truncate(newline + 1);
+            self.pending = rest;
+            return String::from_utf8(collected).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("кадр не UTF-8: {error}"))
+            });
+        }
         let mut chunk = [0u8; 8 * 1024];
         loop {
             let read = tokio::io::AsyncReadExt::read(&mut self.stdout, &mut chunk)
@@ -293,7 +303,11 @@ impl ProcessAdapter {
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         let manifest: PluginManifest = serde_json::from_str(&text)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        let base = path.parent().map(Path::to_path_buf);
+        // Абсолютный каталог манифеста: относительный путь манифеста иначе
+        // разрешался бы дважды — от cwd и от своей родительской папки.
+        let base = path
+            .parent()
+            .map(|parent| std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
         Self::start_resolved(manifest, base).await
     }
 
@@ -499,10 +513,9 @@ impl PluginPort for ProcessAdapter {
                 Some(RequestScope::for_session(&session).with_request_id(request_id.clone())),
             )
             .await;
-        if result.is_err() {
-            // Бронь снимается: неудачная отправка не должна блокировать повтор.
-            let _ = self.ledger.release(&request_key);
-        }
+        // Бронь НЕ снимается: при неопределённой ошибке IPC неизвестно, дошло ли
+        // сообщение до движка. Повтор с тем же requestId вернёт deduplicated,
+        // а не отправит второй prompt в нативную сессию.
         result
     }
 
