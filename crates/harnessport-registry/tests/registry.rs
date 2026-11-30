@@ -401,3 +401,123 @@ fn same_request_id_within_one_installation_conflicts() {
         harnessport_registry::RegistryError::Sqlite(_)
     ));
 }
+
+/// Создаёт базу со схемой v2 (tasks UNIQUE по session_key) и двумя сессиями.
+fn v2_database(path: &std::path::Path) {
+    let connection = rusqlite::Connection::open(path).expect("conn");
+    connection
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE environments (
+                 id TEXT PRIMARY KEY, host_os TEXT NOT NULL, kind TEXT NOT NULL,
+                 locator TEXT NOT NULL, state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE sessions (
+                 identity TEXT PRIMARY KEY,
+                 environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+                 engine_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                 native_session_id TEXT NOT NULL, project_id TEXT,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE tasks (
+                 task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+                 session_key TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                 state TEXT NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 UNIQUE (session_key, request_id));
+             CREATE TABLE event_cursors (
+                 stream_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL,
+                 updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+             CREATE TABLE request_ledger (
+                 environment_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                 request_id TEXT NOT NULL,
+                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                 PRIMARY KEY (environment_id, installation_id, request_id));
+             INSERT INTO environments (id, host_os, kind, locator, state)
+                 VALUES ('env-a', 'linux', 'wsl-distro', 'wsl://a', 'online');
+             INSERT INTO sessions (identity, environment_id, engine_id, installation_id,
+                                   native_session_id, project_id, state)
+                 VALUES ('s1', 'env-a', 'dsh', 'install-1', 'native-1', NULL, 'running'),
+                        ('s2', 'env-a', 'dsh', 'install-1', 'native-2', NULL, 'running');
+             PRAGMA user_version = 2;",
+        )
+        .expect("схема v2");
+}
+
+#[test]
+fn v2_migration_without_conflicts_keeps_all_tasks() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "INSERT INTO tasks (task_id, request_id, session_key, state)
+                     VALUES ('task-1', 'request-1', 's1', 'new'),
+                            ('task-2', 'request-2', 's2', 'done');",
+            )
+            .expect("данные v2");
+    }
+    let registry = Registry::open(&path).expect("миграция без конфликтов");
+    assert_eq!(registry.schema_version().expect("версия"), 3);
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+        .expect("счёт");
+    assert_eq!(count, 2, "обе задачи сохранены");
+    let environment: String = connection
+        .query_row(
+            "SELECT environment_id FROM tasks WHERE task_id = 'task-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("область проставлена");
+    assert_eq!(environment, "env-a");
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn v2_migration_with_conflicts_refuses_and_keeps_data() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        // v2 допускала это: разные сессии одной установки, один requestId.
+        connection
+            .execute_batch(
+                "INSERT INTO tasks (task_id, request_id, session_key, state)
+                     VALUES ('task-1', 'request-1', 's1', 'new'),
+                            ('task-2', 'request-1', 's2', 'new');",
+            )
+            .expect("конфликтующие данные v2");
+    }
+    let error = Registry::open(&path).expect_err("конфликт должен остановить миграцию");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::SchemaInvalid(_)
+    ));
+    // Данные и версия не тронуты: откат до записи.
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("версия");
+    assert_eq!(version, 2, "версия схемы не поднята");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+        .expect("счёт");
+    assert_eq!(count, 2, "обе задачи на месте");
+    let columns: Vec<String> = connection
+        .prepare("PRAGMA table_info(tasks)")
+        .expect("pragma")
+        .query_map([], |row| row.get(1))
+        .expect("колонки")
+        .collect::<Result<_, _>>()
+        .expect("чтение");
+    assert!(
+        !columns.iter().any(|column| column == "environment_id"),
+        "таблица tasks не пересобрана"
+    );
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}

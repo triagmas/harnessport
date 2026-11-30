@@ -369,6 +369,24 @@ impl Registry {
     /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
     /// сессии. Таблица пересобирается, данные сохраняются.
     fn migrate_tasks_scope(&self) -> Result<(), RegistryError> {
+        // v2 разрешала один requestId в разных сессиях одной установки, а v3 —
+        // нет. Молча выбирать победителя нельзя: это потеря задачи. Поэтому
+        // сначала ищем конфликт и отказываемся мигрировать, не меняя данные.
+        let conflicts: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT s.environment_id, s.installation_id, t.request_id
+                 FROM tasks t JOIN sessions s ON s.identity = t.session_key
+                 GROUP BY s.environment_id, s.installation_id, t.request_id
+                 HAVING COUNT(*) > 1
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if conflicts > 0 {
+            return Err(RegistryError::SchemaInvalid(format!(
+                "миграция v3: {conflicts} конфликтующих requestId в одной установке; база не изменена"
+            )));
+        }
         self.connection.execute_batch(
             "BEGIN;
              CREATE TABLE tasks_v3 (
