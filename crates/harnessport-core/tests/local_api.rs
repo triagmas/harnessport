@@ -410,3 +410,50 @@ async fn incompatible_registry_schema_fails_closed() {
     let error = CoreState::new(&directory.0).expect_err("несовместимая версия");
     assert_eq!(error.code, ErrorCode::IncompatibleVersion);
 }
+
+#[tokio::test]
+async fn task_endpoint_rejects_duplicate_request_after_restart() {
+    let directory = TempDir::new();
+    let body =
+        r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req-http-1"}"#;
+
+    let (first_address, token) = spawn_api(&directory.0, false).await;
+    let first = post_json(first_address, "/v1/tasks", body, &token).await;
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+
+    // Тот же процесс: повтор отсекает RAM-реестр.
+    let duplicate = post_json(first_address, "/v1/tasks", body, &token).await;
+    assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
+    assert!(duplicate.contains("BUSY"), "{duplicate}");
+
+    // «Перезапуск»: новый Core на том же каталоге, RAM пуст — отсекает SQLite.
+    let (restarted_address, restarted_token) = spawn_api(&directory.0, false).await;
+    let after_restart = post_json(restarted_address, "/v1/tasks", body, &restarted_token).await;
+    assert!(
+        after_restart.starts_with("HTTP/1.1 409"),
+        "после рестарта повтор должен отклоняться: {after_restart}"
+    );
+    assert!(after_restart.contains("BUSY"), "{after_restart}");
+
+    // Новый requestId принимается и после рестарта.
+    let fresh =
+        r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req-http-2"}"#;
+    let accepted = post_json(restarted_address, "/v1/tasks", fresh, &restarted_token).await;
+    assert!(accepted.starts_with("HTTP/1.1 201"), "{accepted}");
+}
+
+async fn post_json(address: SocketAddr, path: &str, body: &str, token: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut buffer = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read_to_end(&mut buffer),
+    )
+    .await;
+    String::from_utf8_lossy(&buffer).to_string()
+}

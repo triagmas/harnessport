@@ -135,6 +135,11 @@ impl RequestLedger {
         self.seen.insert(request_id.to_string())
     }
 
+    /// Снимает бронь (если запись не удалась на следующем уровне).
+    pub fn release(&mut self, request_id: &str) -> bool {
+        self.seen.remove(request_id)
+    }
+
     /// Уже был такой запрос?
     pub fn contains(&self, request_id: &str) -> bool {
         self.seen.contains(request_id)

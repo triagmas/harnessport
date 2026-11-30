@@ -5,13 +5,13 @@
 //! ответах: R1 проверяет контракт, а не интеграцию.
 
 use crate::auth::CoreAuth;
-use crate::events::EventLog;
+use crate::events::{EventLog, RequestLedger};
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::{ErrorCode, PortError};
@@ -32,6 +32,8 @@ pub struct CoreState {
     pub events: Arc<Mutex<EventLog>>,
     /// Возможности подключённых адаптеров.
     pub capabilities: Vec<Capability>,
+    /// RAM-реестр принятых requestId (быстрый путь, без SQLite).
+    pub requests: Arc<Mutex<RequestLedger>>,
     /// Авторизация.
     pub auth: Arc<CoreAuth>,
 }
@@ -57,24 +59,40 @@ impl CoreState {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
             capabilities: Vec::new(),
+            requests: Arc::new(Mutex::new(RequestLedger::new())),
             auth: Arc::new(CoreAuth::load_or_create(state_dir)?),
         })
     }
 
     /// Пытается «забронировать» requestId в области environment+installation.
     ///
-    /// Проверка идёт в RAM-реестре и в SQLite, поэтому повторный запрос не
-    /// проходит и после перезапуска Core.
+    /// Два уровня: сначала RAM-реестр (быстро, без диска), затем SQLite
+    /// (переживает перезапуск). Повтор в том же процессе отсекается RAM-ом и до
+    /// диска не доходит; повтор после рестарта отсекает SQLite.
     pub fn claim_request(
         &self,
         environment_id: &str,
         installation_id: &str,
         request_id: &str,
     ) -> Result<bool, PortError> {
+        let key = format!("{environment_id}|{installation_id}|{request_id}");
+        {
+            let mut requests = self.requests.lock().expect("requests");
+            if !requests.claim(&key) {
+                return Ok(false);
+            }
+        }
         let registry = self.registry.lock().expect("registry");
-        registry
-            .claim_request(environment_id, installation_id, request_id)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
+        match registry.claim_request(environment_id, installation_id, request_id) {
+            Ok(true) => Ok(true),
+            Ok(false) => Ok(false),
+            Err(error) => {
+                // Ошибка БД: не считаем запрос принятым, снимаем RAM-бронь.
+                let mut requests = self.requests.lock().expect("requests");
+                let _ = requests.release(&key);
+                Err(PortError::new(ErrorCode::EngineError, error.to_string()))
+            }
+        }
     }
 
     /// Добавляет возможность адаптера.
@@ -104,6 +122,7 @@ pub fn build_router(state: CoreState) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
         .route("/v1/sessions", get(sessions))
+        .route("/v1/tasks", post(create_task))
         .with_state(state)
 }
 
@@ -214,6 +233,56 @@ async fn sessions(
             Json(PortError::new(ErrorCode::EngineError, error.to_string())),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateTaskRequest {
+    environment_id: String,
+    installation_id: String,
+    request_id: String,
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+async fn create_task(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTaskRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if body.request_id.trim().is_empty() || body.installation_id.trim().is_empty() {
+        return bad_request("нужны request_id и installation_id");
+    }
+    if EnvironmentId::new(body.environment_id.clone()).is_err() {
+        return bad_request("некорректный environment_id");
+    }
+    match state.claim_request(
+        &body.environment_id,
+        &body.installation_id,
+        &body.request_id,
+    ) {
+        Ok(true) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "accepted": true,
+                "requestId": body.request_id,
+                "taskId": body.task_id.unwrap_or_else(|| format!("task-{}", body.request_id)),
+            })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "BUSY",
+                "message": "requestId уже принят в этой области",
+                "requestId": body.request_id,
+            })),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
     }
 }
 
