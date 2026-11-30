@@ -1,0 +1,322 @@
+{
+  "$defs": {
+    "EngineInstallationRef": {
+      "description": "Ссылка на конкретную установку движка в окружении.",
+      "properties": {
+        "engine_id": {
+          "description": "Идентификатор движка (`dsh`, `pi`, `opencode`, `codex`).",
+          "type": "string"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором находится установка."
+        },
+        "installation_id": {
+          "description": "Идентификатор установки внутри окружения.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "engine_id",
+        "installation_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "EventPayload": {
+      "description": "Типизированная нагрузка события.",
+      "oneOf": [
+        {
+          "description": "Задача создана/изменилась.",
+          "properties": {
+            "state": {
+              "description": "Состояние задачи.",
+              "type": "string"
+            },
+            "task_id": {
+              "description": "Идентификатор задачи.",
+              "type": "string"
+            },
+            "type": {
+              "const": "task",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Сессия обнаружена/подключена/отключена.",
+          "properties": {
+            "session_ref": {
+              "$ref": "#/$defs/SessionRef",
+              "description": "Адрес нативной сессии."
+            },
+            "state": {
+              "description": "Состояние сессии.",
+              "type": "string"
+            },
+            "type": {
+              "const": "session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_ref",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Метаданные сообщения (без текста и содержимого истории).",
+          "properties": {
+            "message_id": {
+              "description": "Идентификатор сообщения в движке.",
+              "type": "string"
+            },
+            "role": {
+              "description": "Роль: `user`/`assistant`.",
+              "type": "string"
+            },
+            "session_ref": {
+              "$ref": "#/$defs/SessionRef",
+              "description": "Адрес нативной сессии."
+            },
+            "type": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_ref",
+            "message_id",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Наблюдаемый вызов инструмента.",
+          "properties": {
+            "call_id": {
+              "description": "Идентификатор вызова.",
+              "type": "string"
+            },
+            "tool_id": {
+              "description": "Инструмент.",
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tool_id",
+            "call_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Результат наблюдаемого вызова инструмента.",
+          "properties": {
+            "call_id": {
+              "description": "Идентификатор вызова.",
+              "type": "string"
+            },
+            "ok": {
+              "description": "Успешно ли.",
+              "type": "boolean"
+            },
+            "tool_id": {
+              "description": "Инструмент.",
+              "type": "string"
+            },
+            "type": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tool_id",
+            "call_id",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ответ на запрос подтверждения.",
+          "properties": {
+            "approval_id": {
+              "description": "Идентификатор запроса.",
+              "type": "string"
+            },
+            "decision": {
+              "description": "Решение.",
+              "type": "string"
+            },
+            "type": {
+              "const": "approval",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "approval_id",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Вопрос от движка.",
+          "properties": {
+            "question_id": {
+              "description": "Идентификатор вопроса.",
+              "type": "string"
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ошибка, не раскрывающая секретов.",
+          "properties": {
+            "code": {
+              "description": "Машинный код.",
+              "type": "string"
+            },
+            "message": {
+              "description": "Пояснение.",
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionRef": {
+      "description": "Ссылка на нативную сессию движка. Это не копия истории, а адрес источника.",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/EngineInstallationRef",
+          "description": "Установка движка, которой принадлежит сессия."
+        },
+        "native_session_id": {
+          "description": "Нативный идентификатор сессии в движке.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Проект движка, если он известен.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "installation",
+        "native_session_id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Версионированное событие с точной областью действия.",
+  "properties": {
+    "environment_id": {
+      "$ref": "#/$defs/EnvironmentId",
+      "description": "Окружение, к которому относится событие."
+    },
+    "event_id": {
+      "description": "Уникальный идентификатор события (dedupe).",
+      "type": "string"
+    },
+    "installation_id": {
+      "description": "Установка движка, если применимо.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "payload": {
+      "$ref": "#/$defs/EventPayload",
+      "description": "Типизированная нагрузка."
+    },
+    "protocol_version": {
+      "description": "Версия схемы событий.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sequence": {
+      "description": "Монотонный номер в потоке (он же cursor).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Нативная сессия, если применимо."
+    },
+    "stream_id": {
+      "description": "Поток, к которому относится событие.",
+      "type": "string"
+    },
+    "task_id": {
+      "description": "Задача, если применимо.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "timestamp": {
+      "description": "Время в RFC 3339 UTC.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "event_id",
+    "stream_id",
+    "sequence",
+    "timestamp",
+    "environment_id",
+    "payload"
+  ],
+  "title": "EventEnvelope",
+  "type": "object"
+}

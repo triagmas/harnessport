@@ -49,6 +49,14 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
         to_value(schemars::schema_for!(crate::errors::PortError)),
     );
     result.insert(
+        "event-envelope",
+        to_value(schemars::schema_for!(crate::events::EventEnvelope)),
+    );
+    result.insert(
+        "event-payload",
+        to_value(schemars::schema_for!(crate::events::EventPayload)),
+    );
+    result.insert(
         "plugin-manifest",
         to_value(schemars::schema_for!(crate::ipc::PluginManifest)),
     );
@@ -66,7 +74,7 @@ mod tests {
     #[test]
     fn schemas_are_objects_with_titles() {
         let all = schemas();
-        assert!(all.len() >= 9, "схем должно быть не меньше девяти");
+        assert!(all.len() >= 11, "схем должно быть не меньше одиннадцати");
         for (name, schema) in all {
             assert!(schema.is_object(), "схема {name} — объект");
             assert!(

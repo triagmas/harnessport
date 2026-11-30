@@ -5,7 +5,7 @@
 //! ответах: R1 проверяет контракт, а не интеграцию.
 
 use crate::auth::CoreAuth;
-use crate::events::{Event, EventLog};
+use crate::events::EventLog;
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -15,6 +15,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::events::EventEnvelope;
 use harnessport_protocol::identity::EnvironmentId;
 use serde::Deserialize;
 use serde_json::json;
@@ -84,6 +85,8 @@ struct CursorQuery {
     cursor: u64,
     #[serde(default)]
     environment_id: Option<String>,
+    #[serde(default)]
+    stream_id: Option<String>,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -194,9 +197,25 @@ async fn events(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
+    if let Some(stream) = &query.stream_id {
+        if stream != state.events.lock().expect("events").stream_id() {
+            return bad_request("неизвестный stream_id");
+        }
+    }
     let log = state.events.lock().expect("events");
-    let (replay, cursor) = log.since(query.cursor, 100);
+    let replay = match log.replay_after(query.cursor) {
+        Ok(events) => events,
+        Err(error) => {
+            // Дыра в истории: подписчик обязан пересинхронизироваться.
+            return (StatusCode::CONFLICT, Json(error)).into_response();
+        }
+    };
+    let cursor = replay
+        .last()
+        .map(|event| event.sequence)
+        .unwrap_or(query.cursor);
     drop(log);
+
     let mut frames: Vec<Result<SseEvent, std::convert::Infallible>> = replay
         .into_iter()
         .map(|event| Ok(event_frame(event)))
@@ -209,7 +228,7 @@ async fn events(
         .into_response()
 }
 
-fn event_frame(event: Event) -> SseEvent {
+fn event_frame(event: EventEnvelope) -> SseEvent {
     SseEvent::default()
         .id(event.event_id.clone())
         .event("core")

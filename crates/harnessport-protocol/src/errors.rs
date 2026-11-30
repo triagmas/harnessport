@@ -28,6 +28,8 @@ pub enum ErrorCode {
     PermissionRequired,
     /// Ошибка внутри движка.
     EngineError,
+    /// Запрошенный cursor старше доступной истории событий.
+    CursorGap,
 }
 
 /// Ошибка с машинным кодом и человекочитаемым сообщением.

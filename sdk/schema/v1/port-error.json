@@ -47,6 +47,11 @@
           "const": "ENGINE_ERROR",
           "description": "Ошибка внутри движка.",
           "type": "string"
+        },
+        {
+          "const": "CURSOR_GAP",
+          "description": "Запрошенный cursor старше доступной истории событий.",
+          "type": "string"
         }
       ]
     }

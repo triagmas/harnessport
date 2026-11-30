@@ -1,9 +1,9 @@
 //! Локальный API: только loopback, только bearer-токен, только метаданные (R1.7).
 
 use harnessport_core::api::{CoreState, build_router, ensure_loopback};
-use harnessport_core::events::Event;
 use harnessport_core::registry::Registry;
 use harnessport_protocol::capability::Capability;
+use harnessport_protocol::events::{EventEnvelope, EventPayload};
 use harnessport_protocol::identity::{
     EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
 };
@@ -92,10 +92,21 @@ async fn spawn_api(state_dir: &std::path::Path, with_environment: bool) -> (Sock
             .expect("окружение");
         state.registry = Arc::new(Mutex::new(registry));
     }
-    state.events.lock().expect("events").append(Event::new(
-        "task/created",
-        serde_json::json!({ "taskId": "task-1" }),
-    ));
+    state
+        .events
+        .lock()
+        .expect("events")
+        .append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-mock").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-1".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-1"),
+        )
+        .expect("событие");
     let token = std::fs::read_to_string(state_dir.join("api-token"))
         .expect("токен")
         .trim()
@@ -265,12 +276,12 @@ async fn events_replay_follows_cursor() {
     let (address, token) = spawn_api(&directory.0, false).await;
     let response = request(address, &get("/v1/events?cursor=0", Some(&token))).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("task/created"), "{response}");
+    assert!(response.contains("\"task_id\":\"task-1\""), "{response}");
     assert!(response.contains("event: cursor"), "{response}");
 
     // Курсор после единственного события больше ничего не отдаёт.
     let empty = request(address, &get("/v1/events?cursor=1", Some(&token))).await;
-    assert!(!empty.contains("task/created"), "{empty}");
+    assert!(!empty.contains("task-1"), "{empty}");
 }
 
 #[tokio::test]

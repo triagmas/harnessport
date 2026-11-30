@@ -1,56 +1,25 @@
-//! Поток событий с cursor и защита от повторных запросов (R1.5).
+//! Журнал типизированных событий: dedupe по eventId, cursor и gap (R1.5/B1).
 //!
-//! События нумеруются монотонно в пределах потока. Подписчик хранит `cursor` —
-//! `seq` последнего полученного события — и после переподключения продолжает
-//! с него: ни потерь, ни дублей. `requestId` защищает от повторной отправки
-//! одного и того же запроса.
+//! Подписчик хранит `sequence` последнего полученного события. Если запрошенный
+//! cursor указывает на уже вытесненные события, журнал возвращает типизированную
+//! ошибку [`ErrorCode::CursorGap`]: подписчик обязан пересинхронизироваться, а не
+//! молча продолжить с дырой.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::events::EventEnvelope;
 use std::collections::{HashSet, VecDeque};
 
 /// Идентификатор общего потока событий Core.
 pub const DEFAULT_STREAM_ID: &str = "core";
-
-/// Событие Core API.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Event {
-    /// Уникальный идентификатор события.
-    pub event_id: String,
-    /// Поток, к которому относится событие.
-    pub stream_id: String,
-    /// Монотонный номер в потоке (он же cursor).
-    pub seq: u64,
-    /// Время события в RFC 3339.
-    pub at: String,
-    /// Тип события, например `task/created`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Типизированная нагрузка.
-    pub payload: Value,
-}
-
-impl Event {
-    /// Создаёт событие без идентификатора и seq: их выдаст [`EventLog`].
-    pub fn new(kind: impl Into<String>, payload: Value) -> Self {
-        Self {
-            event_id: String::new(),
-            stream_id: DEFAULT_STREAM_ID.to_string(),
-            seq: 0,
-            at: String::new(),
-            kind: kind.into(),
-            payload,
-        }
-    }
-}
 
 /// Ограниченный журнал событий одного потока.
 #[derive(Debug, Clone)]
 pub struct EventLog {
     stream_id: String,
     capacity: usize,
-    events: VecDeque<Event>,
-    next_seq: u64,
+    events: VecDeque<EventEnvelope>,
+    seen_ids: HashSet<String>,
+    next_sequence: u64,
 }
 
 impl EventLog {
@@ -60,7 +29,8 @@ impl EventLog {
             stream_id: DEFAULT_STREAM_ID.to_string(),
             capacity: capacity.max(1),
             events: VecDeque::new(),
-            next_seq: 1,
+            seen_ids: HashSet::new(),
+            next_sequence: 1,
         }
     }
 
@@ -69,6 +39,11 @@ impl EventLog {
         let mut log = Self::new(capacity);
         log.stream_id = stream_id.into();
         log
+    }
+
+    /// Имя потока.
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
     }
 
     /// Сколько событий сейчас хранится.
@@ -81,37 +56,65 @@ impl EventLog {
         self.events.is_empty()
     }
 
-    /// Добавляет событие, выдавая ему `seq`, `event_id` и `stream_id`.
-    pub fn append(&mut self, mut event: Event) -> Event {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        event.seq = seq;
-        event.stream_id = self.stream_id.clone();
-        event.event_id = format!("{}:{seq}", self.stream_id);
-        event.at = now_rfc3339();
-        self.events.push_back(event.clone());
-        while self.events.len() > self.capacity {
-            self.events.pop_front();
-        }
-        event
+    /// Самый старый доступный sequence.
+    pub fn oldest_sequence(&self) -> Option<u64> {
+        self.events.front().map(|event| event.sequence)
     }
 
-    /// События после `cursor` (не включая его), не больше `limit`.
+    /// Самый новый sequence.
+    pub fn latest_sequence(&self) -> u64 {
+        self.next_sequence.saturating_sub(1)
+    }
+
+    /// Добавляет событие, выдавая `sequence`, `event_id`, `stream_id` и время.
     ///
-    /// Возвращает следующее продолжение — `seq` последнего отданного события
-    /// или исходный курсор, если ничего нового нет.
-    pub fn since(&self, cursor: u64, limit: usize) -> (Vec<Event>, u64) {
-        let limit = limit.max(1);
-        let mut page = Vec::new();
-        let mut next_cursor = cursor;
-        for event in self.events.iter().filter(|item| item.seq > cursor) {
-            if page.len() >= limit {
-                break;
-            }
-            next_cursor = event.seq;
-            page.push(event.clone());
+    /// Возвращает `false`, если событие с таким `event_id` уже есть: повторно
+    /// оно не записывается и sequence не расходуется.
+    pub fn append(&mut self, mut envelope: EventEnvelope) -> Result<bool, PortError> {
+        if !envelope.event_id.is_empty() && self.seen_ids.contains(&envelope.event_id) {
+            return Ok(false);
         }
-        (page, next_cursor)
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        if envelope.event_id.is_empty() {
+            envelope.event_id = format!("{}:{sequence}", self.stream_id);
+        }
+        envelope.sequence = sequence;
+        envelope.stream_id = self.stream_id.clone();
+        if envelope.timestamp.is_empty() {
+            envelope.timestamp = now_rfc3339();
+        }
+        self.seen_ids.insert(envelope.event_id.clone());
+        self.events.push_back(envelope);
+        while self.events.len() > self.capacity {
+            if let Some(evicted) = self.events.pop_front() {
+                self.seen_ids.remove(&evicted.event_id);
+            }
+        }
+        Ok(true)
+    }
+
+    /// События после `cursor` (не включая его).
+    ///
+    /// `CursorGap` — если запрошенный cursor старше самого старого доступного
+    /// события: часть истории потеряна, нужен snapshot.
+    pub fn replay_after(&self, cursor: u64) -> Result<Vec<EventEnvelope>, PortError> {
+        if let Some(oldest) = self.oldest_sequence() {
+            if cursor + 1 < oldest {
+                return Err(PortError::new(
+                    ErrorCode::CursorGap,
+                    format!(
+                        "cursor {cursor} старше доступного события {oldest}: нужна полная пересинхронизация"
+                    ),
+                ));
+            }
+        }
+        Ok(self
+            .events
+            .iter()
+            .filter(|event| event.sequence > cursor)
+            .cloned()
+            .collect())
     }
 }
 
@@ -148,14 +151,13 @@ impl RequestLedger {
     }
 }
 
-/// Текущее время в RFC 3339 (с точностью до секунд, без лишних зависимостей).
+/// Текущее время в RFC 3339 UTC (без внешних зависимостей).
 fn now_rfc3339() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
         .unwrap_or_default();
-    // Формат совместим с `date -u +%Y-%m-%dT%H:%M:%SZ`.
     let days = seconds / 86_400;
     let time_of_day = seconds % 86_400;
     let (year, month, day) = civil_from_days(days as i64);
@@ -165,7 +167,7 @@ fn now_rfc3339() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Гражданская дата из числа дней с 1970-01-01 (алгоритм Ховарда Хиннанта).
+/// Гражданская дата из числа дней с 1970-01-01 (алгоритм Хиннанта).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
