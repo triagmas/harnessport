@@ -16,6 +16,24 @@ use tokio::net::{TcpListener, TcpStream};
 struct TempDir(PathBuf);
 
 impl TempDir {
+    /// Каталог на DrvFs (если он есть), где chmod не действует.
+    fn new_on_drvfs() -> Option<Self> {
+        let base = std::path::Path::new("/mnt/f/_tmp");
+        if !base.is_dir() {
+            return None;
+        }
+        let path = base.join(format!(
+            "harnessport-perm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self(path))
+    }
+
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "harnessport-local-api-{}-{}",
@@ -33,6 +51,26 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Проверяет, действует ли chmod на каталоге состояния по умолчанию.
+fn chmod_is_enforced() -> Result<bool, std::io::Error> {
+    let probe =
+        std::env::temp_dir().join(format!("harnessport-chmod-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"probe")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600))?;
+        let enforced = std::fs::metadata(&probe)?.permissions().mode() & 0o777 == 0o600;
+        let _ = std::fs::remove_file(&probe);
+        Ok(enforced)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::remove_file(&probe);
+        Ok(true)
     }
 }
 
@@ -158,6 +196,26 @@ async fn insecure_token_file_is_rejected() {
     }
     let error = CoreState::new(&directory.0).expect_err("небезопасный файл отклонён");
     assert!(error.message.contains("600"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn creation_fails_closed_when_0600_cannot_be_enforced() {
+    // ФС без chmod (DrvFs в WSL) — реальный случай: файл получит 0777. Core
+    // обязан упасть ДО старта и не оставить токен в каталоге.
+    let Ok(enforcing) = chmod_is_enforced() else {
+        return; // некуда проверить: пропускаем без ложного PASS
+    };
+    if enforcing {
+        return; // ФС умеет 0600 — сценарий недостижим, тест не применим
+    }
+    let directory = TempDir::new_on_drvfs();
+    let Some(directory) = directory else { return };
+    let error = CoreState::new(&directory.0).expect_err("должен упасть до старта");
+    assert!(error.message.contains("0600"), "{}", error.message);
+    assert!(
+        !directory.0.join("api-token").exists(),
+        "небезопасный файл токена удалён"
+    );
 }
 
 #[tokio::test]

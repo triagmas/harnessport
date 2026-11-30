@@ -47,9 +47,23 @@ impl CoreAuth {
         for byte in bytes {
             let _ = write!(token, "{byte:02x}");
         }
-        fs::write(&path, &token)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        restrict_to_owner(&path)?;
+        // Файл создаётся сразу с 0600 и с запретом перезаписи: окна, в котором
+        // токен лежит доступным группе/всем, не существует.
+        write_new_owner_only(&path, &token)?;
+        // Проверяем ФАКТИЧЕСКИЕ права: на DrvFs chmod не действует, файл
+        // получит 0777 — тогда старт падает до начала обслуживания, а не при
+        // следующем перезапуске.
+        if let Err(error) = check_owner_only(&path) {
+            let _ = fs::remove_file(&path);
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!(
+                    "каталог состояния не поддерживает права 0600 ({}). \
+                     Укажите --state на POSIX-ФС, например ~/.local/state/harnessport",
+                    error.message
+                ),
+            ));
+        }
         Ok(Self { token, path })
     }
 
@@ -73,20 +87,27 @@ impl CoreAuth {
     }
 }
 
+/// Создаёт новый файл токена, сразу выставляя права владельца.
 #[cfg(unix)]
-fn restrict_to_owner(path: &Path) -> Result<(), PortError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = fs::metadata(path)
-        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
-        .permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(path, permissions)
+fn write_new_owner_only(path: &Path, token: &str) -> Result<(), PortError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+    file.write_all(token.as_bytes())
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+    file.sync_all()
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
 }
 
 #[cfg(not(unix))]
-fn restrict_to_owner(_path: &Path) -> Result<(), PortError> {
-    Ok(())
+fn write_new_owner_only(path: &Path, token: &str) -> Result<(), PortError> {
+    fs::write(path, token)
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
 }
 
 /// Отклоняет файл токена, доступный группе или всем.
