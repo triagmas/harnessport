@@ -359,14 +359,13 @@ impl ProcessAdapter {
     /// иначе можно было бы обойти проверки capability/grant/dedupe из
     /// `send_message`. Для отправки есть типизированный метод порта.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
-        const READ_ONLY: [&str; 7] = [
+        const READ_ONLY: [&str; 6] = [
             "detect",
             "listSessions",
             "getHistory",
             "getCapabilities",
             "sendCount",
             "env",
-            "argv",
         ];
         if !READ_ONLY.contains(&method) {
             return Err(PortError::unsupported(format!(

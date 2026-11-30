@@ -70,10 +70,6 @@ function handle(request) {
         result: { accepted: true, requestId: params?.requestId ?? null, sendCount },
       });
     }
-    case 'argv':
-      // Отдаёт аргументы после скрипта: тест проверяет, что Core не переписал
-      // литералы и флаги в пути.
-      return respond(id, { result: process.argv.slice(2) });
     case 'sendCount':
       return respond(id, { result: sendCount });
     case 'shutdown':
