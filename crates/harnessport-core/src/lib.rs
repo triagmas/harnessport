@@ -1,6 +1,7 @@
 //! HarnessPort Core: политика прав, журнал событий, реестр метаданных,
 //! супервизия plugin-процессов и локальный headless API.
 
+pub mod events;
 pub mod grants;
 pub mod plugin_process;
 pub mod ports;
