@@ -199,8 +199,9 @@ async fn insecure_token_file_is_rejected() {
 
 #[tokio::test]
 async fn creation_fails_closed_when_0600_cannot_be_enforced() {
-    // Реальный сценарий WSL: state на DrvFs, где chmod не действует. Проверяем
-    // именно тот каталог, а не /tmp, иначе тест молча «проходит» вхолостую.
+    // Реальный сценарий WSL: state на DrvFs, где chmod не действует. Этот тест
+    // доказывает ОТКАЗ и ОЧИСТКУ; порядок «проверка до записи» доказывает
+    // отдельный unit-тест auth::tests::writer_is_never_called_* (флаг писателя).
     let Some(directory) = TempDir::new_on_drvfs() else {
         eprintln!("SKIP: /mnt/f/_tmp недоступен, DrvFs-сценарий не проверить");
         return;
