@@ -3,6 +3,7 @@
 use harnessport_core::api::{CoreState, build_router, ensure_loopback};
 use harnessport_core::registry::Registry;
 use harnessport_protocol::capability::Capability;
+use harnessport_protocol::errors::ErrorCode;
 use harnessport_protocol::events::{EventEnvelope, EventPayload};
 use harnessport_protocol::identity::{
     EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
@@ -351,4 +352,61 @@ async fn events_are_scoped_to_requested_environment() {
 
     let all = request(address, &get("/v1/events?cursor=0", Some(&token))).await;
     assert!(all.contains("task-другой"), "без фильтра видны все: {all}");
+}
+
+#[tokio::test]
+async fn request_claim_persists_across_core_restart() {
+    let directory = TempDir::new();
+    {
+        let state = CoreState::new(&directory.0).expect("первый Core");
+        assert!(
+            state
+                .claim_request("env-mock", "install-1", "request-7")
+                .expect("первый запрос")
+        );
+        assert!(
+            !state
+                .claim_request("env-mock", "install-1", "request-7")
+                .expect("повтор"),
+            "повтор отклоняется в RAM"
+        );
+    }
+    {
+        // «Перезапуск»: новое состояние на том же каталоге.
+        let state = CoreState::new(&directory.0).expect("второй Core");
+        assert!(
+            !state
+                .claim_request("env-mock", "install-1", "request-7")
+                .expect("после рестарта"),
+            "requestId помнится после перезапуска"
+        );
+        assert!(
+            state
+                .claim_request("env-mock", "install-1", "request-8")
+                .expect("новый запрос")
+        );
+    }
+}
+
+#[tokio::test]
+async fn incompatible_registry_schema_fails_closed() {
+    let directory = TempDir::new();
+    {
+        let state = CoreState::new(&directory.0).expect("Core");
+        assert!(
+            state
+                .claim_request("env-mock", "install-1", "request-1")
+                .expect("запись")
+        );
+    }
+    // БД «от более нового Core».
+    {
+        let connection =
+            rusqlite::Connection::open(directory.0.join("registry.sqlite")).expect("conn");
+        connection
+            .execute_batch("PRAGMA user_version = 99;")
+            .expect("версия");
+    }
+    let error = CoreState::new(&directory.0).expect_err("несовместимая версия");
+    assert_eq!(error.code, ErrorCode::IncompatibleVersion);
 }

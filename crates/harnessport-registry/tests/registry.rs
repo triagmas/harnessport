@@ -179,3 +179,96 @@ fn tempdir() -> std::path::PathBuf {
     std::fs::create_dir_all(&base).expect("tmp");
     base
 }
+
+#[test]
+fn request_claim_is_scoped_by_environment_and_installation() {
+    let registry = Registry::in_memory().expect("реестр");
+    assert!(
+        registry
+            .claim_request("env-a", "install-1", "request-1")
+            .expect("первый")
+    );
+    assert!(
+        !registry
+            .claim_request("env-a", "install-1", "request-1")
+            .expect("повтор"),
+        "повтор в той же области отклонён"
+    );
+    assert!(
+        registry
+            .claim_request("env-b", "install-1", "request-1")
+            .expect("другая среда"),
+        "та же строка в другой среде — другой запрос"
+    );
+    assert!(
+        registry
+            .claim_request("env-a", "install-2", "request-1")
+            .expect("другая установка"),
+        "та же строка в другой установке — другой запрос"
+    );
+}
+
+#[test]
+fn request_claim_survives_restart() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    {
+        let registry = Registry::open(&path).expect("реестр");
+        assert!(
+            registry
+                .claim_request("env-a", "install-1", "request-9")
+                .expect("первый")
+        );
+    }
+    {
+        let registry = Registry::open(&path).expect("переоткрытие");
+        assert!(
+            !registry
+                .claim_request("env-a", "install-1", "request-9")
+                .expect("повтор после рестарта"),
+            "запрос должен помниться после перезапуска"
+        );
+        assert!(
+            registry
+                .has_request("env-a", "install-1", "request-9")
+                .expect("поиск")
+        );
+    }
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn incompatible_schema_version_fails_closed() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    {
+        let registry = Registry::open(&path).expect("реестр");
+        registry
+            .claim_request("env-a", "install-1", "request-1")
+            .expect("запись");
+    }
+    // Имитируем БД от более нового Core.
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch("PRAGMA user_version = 99;")
+            .expect("версия");
+    }
+    let error = Registry::open(&path).expect_err("несовместимая версия");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::Incompatible { found: 99 }
+    ));
+
+    // БД не тронута: данные и версия на месте.
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("версия");
+    assert_eq!(version, 99, "версия не перезаписана");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM request_ledger", [], |row| row.get(0))
+        .expect("счётчик");
+    assert_eq!(count, 1, "данные не удалены");
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}

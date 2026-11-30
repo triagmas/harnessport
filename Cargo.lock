@@ -195,6 +195,7 @@ dependencies = [
  "harnessport-protocol",
  "harnessport-registry",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",

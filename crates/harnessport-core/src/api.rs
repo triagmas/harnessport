@@ -37,16 +37,44 @@ pub struct CoreState {
 }
 
 impl CoreState {
-    /// Создаёт состояние с реестром в памяти и авторизацией из каталога.
+    /// Создаёт состояние: реестр в файле каталога состояния, авторизация рядом.
+    ///
+    /// Файл, а не память: scoped requestId, задачи и курсоры должны переживать
+    /// перезапуск Core (B2).
     pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
-        let registry = Registry::in_memory()
+        std::fs::create_dir_all(state_dir)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let registry = Registry::open(&state_dir.join("registry.sqlite")).map_err(|error| {
+            let code = match error {
+                crate::registry::RegistryError::Incompatible { .. } => {
+                    ErrorCode::IncompatibleVersion
+                }
+                _ => ErrorCode::EngineError,
+            };
+            PortError::new(code, error.to_string())
+        })?;
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
             capabilities: Vec::new(),
             auth: Arc::new(CoreAuth::load_or_create(state_dir)?),
         })
+    }
+
+    /// Пытается «забронировать» requestId в области environment+installation.
+    ///
+    /// Проверка идёт в RAM-реестре и в SQLite, поэтому повторный запрос не
+    /// проходит и после перезапуска Core.
+    pub fn claim_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, PortError> {
+        let registry = self.registry.lock().expect("registry");
+        registry
+            .claim_request(environment_id, installation_id, request_id)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
     }
 
     /// Добавляет возможность адаптера.

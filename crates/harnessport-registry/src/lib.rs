@@ -13,9 +13,18 @@ use harnessport_protocol::task::TaskRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+/// Версия схемы, которую понимает эта сборка.
+pub const SCHEMA_VERSION: i64 = 1;
+
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
+    /// Версия схемы БД новее, чем понимает Core: миграция запрещена.
+    #[error("incompatible schema version: db={found}, supported={SCHEMA_VERSION}")]
+    Incompatible {
+        /// Версия в файле БД.
+        found: i64,
+    },
     /// Ошибка SQLite.
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -51,8 +60,22 @@ impl Registry {
     pub fn open(path: &Path) -> Result<Self, RegistryError> {
         let connection = Connection::open(path)?;
         let registry = Self { connection };
+        let found: i64 = registry
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if found > SCHEMA_VERSION {
+            // Fail-closed: не трогаем БД, которую писал более новый Core.
+            return Err(RegistryError::Incompatible { found });
+        }
         registry.migrate()?;
         Ok(registry)
+    }
+
+    /// Версия схемы в файле.
+    pub fn schema_version(&self) -> Result<i64, RegistryError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
     /// Открывает реестр в памяти (для тестов).
@@ -112,8 +135,18 @@ impl Registry {
                 cursor    INTEGER NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            CREATE TABLE IF NOT EXISTS request_ledger (
+                environment_id  TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                request_id      TEXT NOT NULL,
+                created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (environment_id, installation_id, request_id)
+            );
             "#,
         )?;
+        self.connection
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(())
     }
 
@@ -312,6 +345,49 @@ impl Registry {
             )
             .optional()?;
         Ok(state)
+    }
+
+    /// Пытается «забронировать» requestId в области environment+installation.
+    ///
+    /// `true` — первый раз, `false` — повтор. Область обязательна: одинаковый
+    /// requestId в другой установке — другой запрос.
+    pub fn claim_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        if environment_id.trim().is_empty() || installation_id.trim().is_empty() {
+            return Err(RegistryError::Invalid(
+                "request scope: пустые environment_id/installation_id".to_string(),
+            ));
+        }
+        let changed = self.connection.execute(
+            "INSERT OR IGNORE INTO request_ledger (environment_id, installation_id, request_id)
+             VALUES (?1, ?2, ?3)",
+            params![environment_id, installation_id, request_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Был ли такой requestId в этой области.
+    pub fn has_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        let exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2 AND request_id = ?3",
+                params![environment_id, installation_id, request_id],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
     }
 
     /// Задача по requestId (защита от повторной вставки).

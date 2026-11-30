@@ -22,3 +22,4 @@ libc = "0.2.177"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+rusqlite = { version = "0.37.0" }
