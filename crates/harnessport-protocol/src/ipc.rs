@@ -14,7 +14,7 @@ pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const SDK_API_VERSION: &str = "1";
 
 /// Тип плагина.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum PluginKind {
     /// Адаптер движка.
@@ -24,7 +24,7 @@ pub enum PluginKind {
 }
 
 /// Манифест плагина.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PluginManifest {
     /// Идентификатор плагина (`harnessport-pi`).
     pub id: String,
@@ -68,7 +68,7 @@ impl PluginManifest {
 }
 
 /// Запрос к плагину.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Request {
     /// Всегда `2.0`.
     pub jsonrpc: String,
@@ -108,7 +108,7 @@ impl Request {
 }
 
 /// Ответ плагина.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Response {
     /// Всегда `2.0`.
     pub jsonrpc: String,
@@ -123,7 +123,7 @@ pub struct Response {
 }
 
 /// Ошибка на проводе (код + сообщение, без приватных данных).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WireError {
     /// Машинный код из [`ErrorCode`].
     pub code: ErrorCode,

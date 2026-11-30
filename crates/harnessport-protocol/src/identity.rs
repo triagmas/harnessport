@@ -58,6 +58,16 @@ macro_rules! non_empty_id {
             }
         }
 
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                std::borrow::Cow::Borrowed(stringify!($name))
+            }
+
+            fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({ "type": "string", "minLength": 1 })
+            }
+        }
+
         impl TryFrom<&str> for $name {
             type Error = IdentityError;
 
@@ -74,7 +84,7 @@ pub struct EnvironmentId(String);
 non_empty_id!(EnvironmentId, "environment_id");
 
 /// Хостовая ОС окружения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum HostOs {
     /// Windows.
     #[serde(rename = "windows")]
@@ -88,7 +98,7 @@ pub enum HostOs {
 }
 
 /// Тип окружения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum EnvironmentKind {
     /// Обычный хост.
     #[serde(rename = "host")]
@@ -102,7 +112,7 @@ pub enum EnvironmentKind {
 }
 
 /// Состояние окружения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum EnvironmentState {
     /// Доступно.
     #[serde(rename = "online")]
@@ -116,7 +126,7 @@ pub enum EnvironmentState {
 }
 
 /// Описание окружения, найденного Environment Layer.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnvironmentDescriptor {
     /// Стабильный идентификатор окружения.
     pub id: EnvironmentId,
@@ -141,7 +151,7 @@ impl EnvironmentDescriptor {
 }
 
 /// Ссылка на конкретную установку движка в окружении.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EngineInstallationRef {
     /// Окружение, в котором находится установка.
     pub environment_id: EnvironmentId,
@@ -167,7 +177,7 @@ impl EngineInstallationRef {
 }
 
 /// Ссылка на нативную сессию движка. Это не копия истории, а адрес источника.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionRef {
     /// Установка движка, которой принадлежит сессия.
     pub installation: EngineInstallationRef,

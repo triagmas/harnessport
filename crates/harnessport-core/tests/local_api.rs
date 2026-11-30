@@ -1,0 +1,218 @@
+//! Локальный API: только loopback, только bearer-токен, только метаданные (R1.7).
+
+use harnessport_core::api::{CoreState, build_router, ensure_loopback};
+use harnessport_core::events::Event;
+use harnessport_core::registry::Registry;
+use harnessport_protocol::capability::Capability;
+use harnessport_protocol::identity::{
+    EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
+};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "harnessport-local-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).expect("tmp");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn spawn_api(state_dir: &std::path::Path, with_environment: bool) -> (SocketAddr, String) {
+    let mut state = CoreState::new(state_dir).expect("состояние");
+    state = state.with_capabilities(vec![
+        Capability::supported("session.watch"),
+        Capability::unsupported("session.send", "mock adapter is read-only"),
+    ]);
+    if with_environment {
+        let registry = Registry::in_memory().expect("реестр");
+        registry
+            .upsert_environment(&EnvironmentDescriptor {
+                id: EnvironmentId::new("env-mock").expect("id"),
+                host_os: HostOs::Linux,
+                kind: EnvironmentKind::WslDistro,
+                locator: "wsl://mock".to_string(),
+                state: EnvironmentState::Online,
+            })
+            .expect("окружение");
+        state.registry = Arc::new(Mutex::new(registry));
+    }
+    state.events.lock().expect("events").append(Event::new(
+        "task/created",
+        serde_json::json!({ "taskId": "task-1" }),
+    ));
+    let token = std::fs::read_to_string(state_dir.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (address, token)
+}
+
+async fn request(address: SocketAddr, raw: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    let mut buffer = Vec::new();
+    // SSE/HTTP ответ читаем до таймаута: нас интересуют только первые байты.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read_to_end(&mut buffer),
+    )
+    .await;
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
+fn get(path: &str, token: Option<&str>) -> String {
+    let auth = token
+        .map(|value| format!("Authorization: Bearer {value}\r\n"))
+        .unwrap_or_default();
+    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n")
+}
+
+#[tokio::test]
+async fn health_needs_no_token() {
+    let directory = TempDir::new();
+    let (address, _) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/health", None)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"status\":\"ok\""), "{response}");
+}
+
+#[tokio::test]
+async fn protected_endpoint_without_token_is_401() {
+    let directory = TempDir::new();
+    let (address, _) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/environments", None)).await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    assert!(
+        response.contains("\"code\":\"NOT_AUTHENTICATED\""),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn wrong_token_is_401() {
+    let directory = TempDir::new();
+    let (address, _) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/capabilities", Some("неверный"))).await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+}
+
+#[tokio::test]
+async fn valid_token_returns_capabilities() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/capabilities", Some(&token))).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("session.watch"), "{response}");
+    assert!(response.contains("\"supported\":false"), "{response}");
+}
+
+#[tokio::test]
+async fn token_file_is_owner_only() {
+    let directory = TempDir::new();
+    let _ = spawn_api(&directory.0, false).await;
+    let path = directory.0.join("api-token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("файл").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "права токена: {mode:o}");
+    }
+    let token = std::fs::read_to_string(&path).expect("чтение");
+    assert_eq!(token.trim().len(), 64, "32 байта в hex");
+}
+
+#[tokio::test]
+async fn insecure_token_file_is_rejected() {
+    let directory = TempDir::new();
+    let path = directory.0.join("api-token");
+    std::fs::write(&path, "x".repeat(64)).expect("запись");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("права");
+    }
+    let error = CoreState::new(&directory.0).expect_err("небезопасный файл отклонён");
+    assert!(error.message.contains("600"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn public_bind_is_rejected() {
+    let public: SocketAddr = "0.0.0.0:41801".parse().expect("addr");
+    let error = ensure_loopback(public).expect_err("публичный bind запрещён");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired
+    );
+    let local: SocketAddr = "127.0.0.1:41801".parse().expect("addr");
+    assert!(ensure_loopback(local).is_ok());
+}
+
+#[tokio::test]
+async fn foreign_scope_is_403() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, true).await;
+    let response = request(
+        address,
+        &get("/v1/sessions?environment_id=env-чужой", Some(&token)),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("PERMISSION_REQUIRED"), "{response}");
+
+    let own = request(
+        address,
+        &get("/v1/sessions?environment_id=env-mock", Some(&token)),
+    )
+    .await;
+    assert!(own.starts_with("HTTP/1.1 200"), "{own}");
+}
+
+#[tokio::test]
+async fn events_replay_follows_cursor() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/events?cursor=0", Some(&token))).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("task/created"), "{response}");
+    assert!(response.contains("event: cursor"), "{response}");
+
+    // Курсор после единственного события больше ничего не отдаёт.
+    let empty = request(address, &get("/v1/events?cursor=1", Some(&token))).await;
+    assert!(!empty.contains("task/created"), "{empty}");
+}
+
+#[tokio::test]
+async fn token_not_echoed_in_responses() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api(&directory.0, false).await;
+    let response = request(address, &get("/v1/environments", Some(&token))).await;
+    assert!(
+        !response.contains(&token),
+        "токен не должен попадать в ответ"
+    );
+}

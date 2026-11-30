@@ -1,0 +1,217 @@
+//! Минимальный loopback Core API (R1.7).
+//!
+//! Только 127.0.0.1/::1, только bearer-токен владельца, только чтение
+//! метаданных и поток событий. Никаких движков, remote-доступа и секретов в
+//! ответах: R1 проверяет контракт, а не интеграцию.
+
+use crate::auth::CoreAuth;
+use crate::events::{Event, EventLog};
+use crate::registry::Registry;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use harnessport_protocol::capability::Capability;
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::identity::EnvironmentId;
+use serde::Deserialize;
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Состояние Core для headless API.
+#[derive(Clone, Debug)]
+pub struct CoreState {
+    /// Реестр метаданных.
+    pub registry: Arc<Mutex<Registry>>,
+    /// Журнал событий.
+    pub events: Arc<Mutex<EventLog>>,
+    /// Возможности подключённых адаптеров.
+    pub capabilities: Vec<Capability>,
+    /// Авторизация.
+    pub auth: Arc<CoreAuth>,
+}
+
+impl CoreState {
+    /// Создаёт состояние с реестром в памяти и авторизацией из каталога.
+    pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
+        let registry = Registry::in_memory()
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        Ok(Self {
+            registry: Arc::new(Mutex::new(registry)),
+            events: Arc::new(Mutex::new(EventLog::new(1_000))),
+            capabilities: Vec::new(),
+            auth: Arc::new(CoreAuth::load_or_create(state_dir)?),
+        })
+    }
+
+    /// Добавляет возможность адаптера.
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+}
+
+/// Отклоняет привязку не к loopback.
+pub fn ensure_loopback(bind: SocketAddr) -> Result<SocketAddr, PortError> {
+    match bind.ip() {
+        IpAddr::V4(address) if address.is_loopback() => Ok(bind),
+        IpAddr::V6(address) if address.is_loopback() => Ok(bind),
+        other => Err(PortError::new(
+            ErrorCode::PermissionRequired,
+            format!("bind {other} запрещён: Core API слушает только loopback"),
+        )),
+    }
+}
+
+/// Строит router локального API.
+pub fn build_router(state: CoreState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/environments", get(environments))
+        .route("/v1/capabilities", get(capabilities))
+        .route("/v1/events", get(events))
+        .route("/v1/sessions", get(sessions))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct CursorQuery {
+    #[serde(default)]
+    cursor: u64,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok", "protocolVersion": "1" }))
+}
+
+fn authorized(state: &CoreState, headers: &HeaderMap) -> bool {
+    let header = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let token = header.strip_prefix("Bearer ").unwrap_or_default();
+    state.auth.accepts(token)
+}
+
+fn unauthorized() -> Response {
+    let error = PortError::new(ErrorCode::NotAuthenticated, "нужен bearer-токен");
+    (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+}
+
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(PortError::new(ErrorCode::EngineError, message)),
+    )
+        .into_response()
+}
+
+async fn environments(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let registry = state.registry.lock().expect("registry");
+    match registry.list_environments() {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn capabilities(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(json!({ "items": state.capabilities })).into_response()
+}
+
+async fn sessions(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Query(query): Query<CursorQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(environment_id) = query.environment_id else {
+        return bad_request("нужен environment_id");
+    };
+    let requested = match EnvironmentId::new(environment_id) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&error.to_string()),
+    };
+    let registry = state.registry.lock().expect("registry");
+    let known = match registry.list_environments() {
+        Ok(items) => items,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+            )
+                .into_response();
+        }
+    };
+    if !known.iter().any(|item| item.id == requested) {
+        // Чужой/неизвестный scope не раскрывает даже список сессий.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(PortError::permission_required(
+                "окружение не зарегистрировано в этом Core",
+            )),
+        )
+            .into_response();
+    }
+    match registry.list_sessions() {
+        Ok(items) => {
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.session.installation.environment_id == requested)
+                .collect();
+            Json(json!({ "items": filtered })).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn events(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Query(query): Query<CursorQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let log = state.events.lock().expect("events");
+    let (replay, cursor) = log.since(query.cursor, 100);
+    drop(log);
+    let mut frames: Vec<Result<SseEvent, std::convert::Infallible>> = replay
+        .into_iter()
+        .map(|event| Ok(event_frame(event)))
+        .collect();
+    frames.push(Ok(SseEvent::default()
+        .event("cursor")
+        .data(json!({ "cursor": cursor }).to_string())));
+    Sse::new(futures_util::stream::iter(frames))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+fn event_frame(event: Event) -> SseEvent {
+    SseEvent::default()
+        .id(event.event_id.clone())
+        .event("core")
+        .data(serde_json::to_string(&event).unwrap_or_default())
+}

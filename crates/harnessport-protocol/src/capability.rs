@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Возможность конкретного адаптера/установки.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Capability {
     /// Имя, например `session.watch`.
     pub name: String,
@@ -45,7 +45,7 @@ impl Capability {
 }
 
 /// Набор возможностей адаптера.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CapabilitySet {
     capabilities: Vec<Capability>,
 }
@@ -92,7 +92,7 @@ impl<const N: usize> From<[Capability; N]> for CapabilitySet {
 }
 
 /// Область действия запроса или grant.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScopeRef {
     /// Окружение.
     pub environment_id: EnvironmentId,
@@ -130,7 +130,7 @@ impl ScopeRef {
 }
 
 /// Инструмент, объявленный адаптером (только описание, не исполнение).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolDescriptor {
     /// Идентификатор инструмента.
     pub tool_id: String,
@@ -160,7 +160,7 @@ impl ToolDescriptor {
 }
 
 /// Описание выданного разрешения на инструмент (schema, не исполнение).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolGrantDescriptor {
     /// Область действия grant.
     pub scope: ScopeRef,
@@ -173,7 +173,7 @@ pub struct ToolGrantDescriptor {
 }
 
 /// Каталог инструментов, объявленных установками движков.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolCatalog {
     tools: Vec<ToolDescriptor>,
 }

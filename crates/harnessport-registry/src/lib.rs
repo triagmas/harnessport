@@ -25,7 +25,7 @@ pub enum RegistryError {
 }
 
 /// Запись о нативной сессии (адрес + состояние, без истории).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionRecord {
     /// Адрес сессии.
     pub session: SessionRef,
@@ -41,6 +41,7 @@ impl SessionRecord {
 }
 
 /// Реестр метаданных.
+#[derive(Debug)]
 pub struct Registry {
     connection: Connection,
 }

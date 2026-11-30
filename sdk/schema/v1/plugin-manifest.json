@@ -1,0 +1,71 @@
+{
+  "$defs": {
+    "PluginKind": {
+      "description": "Тип плагина.",
+      "oneOf": [
+        {
+          "const": "engine-adapter",
+          "description": "Адаптер движка.",
+          "type": "string"
+        },
+        {
+          "const": "runtime-provider",
+          "description": "Провайдер контейнерного рантайма.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Манифест плагина.",
+  "properties": {
+    "engine": {
+      "default": null,
+      "description": "Движок, который обслуживает адаптер.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "entry": {
+      "default": [],
+      "description": "Команда запуска (отдельные argv, без shell).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "Идентификатор плагина (`harnessport-pi`).",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/PluginKind",
+      "description": "Тип плагина."
+    },
+    "permissions": {
+      "default": [],
+      "description": "Запрошенные разрешения.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "sdk_api": {
+      "description": "Версия SDK-контракта.",
+      "type": "string"
+    },
+    "version": {
+      "description": "Версия плагина.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "kind",
+    "version",
+    "sdk_api"
+  ],
+  "title": "PluginManifest",
+  "type": "object"
+}

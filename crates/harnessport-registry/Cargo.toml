@@ -10,3 +10,4 @@ description = "HarnessPort Core metadata registry (SQLite): environments, instal
 harnessport-protocol = { path = "../harnessport-protocol" }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 thiserror = { workspace = true }
+serde = { workspace = true }

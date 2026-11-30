@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "EngineInstallationRef": {
+      "description": "Ссылка на конкретную установку движка в окружении.",
+      "properties": {
+        "engine_id": {
+          "description": "Идентификатор движка (`dsh`, `pi`, `opencode`, `codex`).",
+          "type": "string"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором находится установка."
+        },
+        "installation_id": {
+          "description": "Идентификатор установки внутри окружения.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "engine_id",
+        "installation_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Инструмент, объявленный адаптером (только описание, не исполнение).",
+  "properties": {
+    "capability": {
+      "description": "Требуемое разрешение: `tool.observe` или `tool.provide`.",
+      "type": "string"
+    },
+    "input_schema": {
+      "description": "JSON-схема входа."
+    },
+    "owner_installation": {
+      "$ref": "#/$defs/EngineInstallationRef",
+      "description": "Установка движка, которой принадлежит инструмент."
+    },
+    "tool_id": {
+      "description": "Идентификатор инструмента.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "tool_id",
+    "owner_installation",
+    "capability",
+    "input_schema"
+  ],
+  "title": "ToolDescriptor",
+  "type": "object"
+}

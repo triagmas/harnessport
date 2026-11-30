@@ -7,7 +7,7 @@ use crate::identity::SessionRef;
 use serde::{Deserialize, Serialize};
 
 /// Ссылка на задачу: один адресованный агенту запрос.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TaskRef {
     /// Идентификатор задачи.
     pub task_id: String,

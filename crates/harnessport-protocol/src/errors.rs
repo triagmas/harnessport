@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Унифицированные коды ошибок Core и Plugin IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     /// Движок не установлен в выбранном окружении.
@@ -31,7 +31,7 @@ pub enum ErrorCode {
 }
 
 /// Ошибка с машинным кодом и человекочитаемым сообщением.
-#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize, schemars::JsonSchema)]
 #[error("{code:?}: {message}")]
 pub struct PortError {
     /// Машинный код.

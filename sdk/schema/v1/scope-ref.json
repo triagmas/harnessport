@@ -1,0 +1,94 @@
+{
+  "$defs": {
+    "EngineInstallationRef": {
+      "description": "Ссылка на конкретную установку движка в окружении.",
+      "properties": {
+        "engine_id": {
+          "description": "Идентификатор движка (`dsh`, `pi`, `opencode`, `codex`).",
+          "type": "string"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором находится установка."
+        },
+        "installation_id": {
+          "description": "Идентификатор установки внутри окружения.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "engine_id",
+        "installation_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "SessionRef": {
+      "description": "Ссылка на нативную сессию движка. Это не копия истории, а адрес источника.",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/EngineInstallationRef",
+          "description": "Установка движка, которой принадлежит сессия."
+        },
+        "native_session_id": {
+          "description": "Нативный идентификатор сессии в движке.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Проект движка, если он известен.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "installation",
+        "native_session_id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Область действия запроса или grant.",
+  "properties": {
+    "environment_id": {
+      "$ref": "#/$defs/EnvironmentId",
+      "description": "Окружение."
+    },
+    "installation_id": {
+      "description": "Необязательная конкретная установка движка.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Необязательная конкретная нативная сессия."
+    },
+    "task_id": {
+      "description": "Необязательная конкретная задача.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "environment_id"
+  ],
+  "title": "ScopeRef",
+  "type": "object"
+}
