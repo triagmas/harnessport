@@ -77,6 +77,48 @@ fn symlink_token_file_is_rejected() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_state_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let real = TempDir::new("state-real");
+    let holder = TempDir::new("state-holder");
+    let _auth = CoreAuth::load_or_create(real.path()).expect("auth в реальном каталоге");
+
+    // --state указывает на симлинк: каталог нельзя открыть без следования.
+    let linked = holder.path().join("state-link");
+    symlink(real.path(), &linked).expect("symlink каталога");
+    let error = CoreAuth::load_or_create(&linked).expect_err("symlink каталога отвергнут");
+    assert!(
+        error.message.contains("отклонён")
+            || error.message.contains("симлинк")
+            || error.message.contains("symbolic"),
+        "{}",
+        error.message
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_state_ancestor_is_rejected() {
+    use std::os::unix::fs::symlink;
+    let real = TempDir::new("anc-real");
+    let holder = TempDir::new("anc-holder");
+    std::fs::create_dir_all(real.path().join("nested")).expect("nested");
+    let _auth = CoreAuth::load_or_create(&real.path().join("nested")).expect("auth");
+
+    // Промежуточный компонент пути — симлинк.
+    let alias = holder.path().join("alias");
+    symlink(real.path(), &alias).expect("symlink предка");
+    let error = CoreAuth::load_or_create(&alias.join("nested"))
+        .expect_err("симлинк в предке пути отвергнут");
+    assert!(
+        error.message.contains("отклонён") || error.message.contains("symbolic"),
+        "{}",
+        error.message
+    );
+}
+
 #[test]
 fn default_state_dir_is_absolute_and_not_relative() {
     let directory = CoreAuth::default_state_dir().expect("state dir по умолчанию");

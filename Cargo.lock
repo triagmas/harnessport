@@ -194,6 +194,7 @@ dependencies = [
  "getrandom",
  "harnessport-protocol",
  "harnessport-registry",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",

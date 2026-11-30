@@ -8,3 +8,4 @@ pub mod grants;
 pub mod plugin_process;
 pub mod ports;
 pub mod registry;
+pub mod state_dir;
