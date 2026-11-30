@@ -41,7 +41,12 @@ const DEFAULT_ROOTS = [REPO]
 const ARGS = process.argv.slice(2).filter(arg => arg !== '--ocr')
 const WITH_OCR = process.argv.includes('--ocr')
 const roots = ARGS.length > 0 ? ARGS : DEFAULT_ROOTS
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64'])
+// target/ и .dsh-worktrees/ — локальные артефакты Rust и рабочие worktree:
+// они не попадают в git, а бинарники >8 МиБ сканер всё равно не проверит.
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64',
+  'target', '.dsh-worktrees',
+])
 const MAX_BYTES = 8 * 1024 * 1024
 
 // Файлы, которые обход не взял: они остаются непроверенными, и скан обязан
