@@ -10,6 +10,7 @@ use std::io::{BufRead, Write};
 const SDK_API: &str = "1";
 
 fn main() {
+    let mut send_count: u64 = 0;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -19,7 +20,12 @@ fn main() {
         }
         let should_exit = line.contains("\"method\":\"shutdown\"");
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(&request),
+            Ok(request) => {
+                if request.get("method").and_then(Value::as_str) == Some("sendMessage") {
+                    send_count += 1;
+                }
+                handle(&request, send_count)
+            }
             Err(error) => json!({
                 "jsonrpc": "2.0",
                 "id": 0,
@@ -36,7 +42,7 @@ fn main() {
     }
 }
 
-fn handle(request: &Value) -> Value {
+fn handle(request: &Value, send_count: u64) -> Value {
     let id = request.get("id").and_then(Value::as_u64).unwrap_or(0);
     let method = request
         .get("method")
@@ -107,6 +113,14 @@ fn handle(request: &Value) -> Value {
                 .unwrap_or_default()
                 .to_string();
             ok(id, json!({ "accepted": true, "requestId": request_id }))
+        }
+        "sendCount" => ok(id, json!(send_count)),
+        // A4: child отдаёт только ИМЕНА переменных (без значений), чтобы тест
+        // мог проверить изоляцию, не утекая секретами в ответ.
+        "env" => {
+            let mut names: Vec<String> = std::env::vars().map(|(name, _)| name).collect();
+            names.sort();
+            ok(id, json!(names))
         }
         "shutdown" => ok(id, json!({ "stopped": true })),
         other => error(id, "UNSUPPORTED", &format!("unknown method {other}")),

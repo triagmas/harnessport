@@ -201,3 +201,22 @@ fn task_ref_is_not_session_ref() {
         second.session_ref.identity_key()
     );
 }
+
+#[test]
+fn tool_owner_installation_must_match() {
+    let catalog = ToolCatalog::from([ToolDescriptor::new(
+        "tool-1",
+        installation("env-a"),
+        "tool.observe",
+        json!({}),
+    )]);
+    let mut foreign = installation("env-a");
+    foreign.installation_id = "другая-установка".to_string();
+    let error = catalog
+        .validate_owner("tool-1", &foreign)
+        .expect_err("чужая установка");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+    catalog
+        .validate_owner("tool-1", &installation("env-a"))
+        .expect("своя установка");
+}

@@ -4,8 +4,10 @@
 //! строка ответа. Битый JSON, превышение лимита кадра и завершение процесса
 //! возвращают типизированную ошибку и не роняют Core.
 
+use crate::events::RequestLedger;
+use crate::grants::{GrantScope, GrantStore};
 use crate::ports::plugin::PluginPort;
-use harnessport_protocol::capability::Capability;
+use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use harnessport_protocol::ipc::{
@@ -41,6 +43,22 @@ impl PluginProcess {
             ));
         }
         let mut command = Command::new(&entry[0]);
+        // A4: сторонний child не наследует окружение Core. Передаём только
+        // минимальный набор, без токенов, профилей и путей к секретам.
+        command.env_clear();
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "SYSTEMROOT",
+            "WINDIR",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
         command
             .args(&entry[1..])
             .stdin(Stdio::piped())
@@ -225,6 +243,9 @@ impl PluginProcess {
 pub struct ProcessAdapter {
     process: Option<PluginProcess>,
     manifest: PluginManifest,
+    capabilities: CapabilitySet,
+    grants: GrantStore,
+    ledger: RequestLedger,
 }
 
 impl ProcessAdapter {
@@ -254,7 +275,20 @@ impl ProcessAdapter {
         Ok(Self {
             process: Some(process),
             manifest,
+            capabilities: CapabilitySet::new(),
+            grants: GrantStore::new(),
+            ledger: RequestLedger::new(),
         })
+    }
+
+    /// Задаёт возможности и выданные разрешения адаптера.
+    ///
+    /// По умолчанию и возможностей, и grant-ов нет: adapter ообязан явно
+    /// объявить capability, а пользователь — выдать scoped grant.
+    pub fn with_policy(mut self, capabilities: CapabilitySet, grants: GrantStore) -> Self {
+        self.capabilities = capabilities;
+        self.grants = grants;
+        self
     }
 
     /// Манифест запущенного адаптера.
@@ -308,6 +342,55 @@ impl PluginPort for ProcessAdapter {
         text: String,
         request_id: String,
     ) -> Result<Value, PortError> {
+        // 1. Ссылка на сессию согласована и принадлежит этой установке движка.
+        session
+            .validate()
+            .map_err(|error| PortError::new(ErrorCode::SessionNotFound, error.to_string()))?;
+        if let Some(engine) = &self.manifest.engine {
+            if &session.installation.engine_id != engine {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!(
+                        "сессия принадлежит движку {}, адаптер обслуживает {engine}",
+                        session.installation.engine_id
+                    ),
+                ));
+            }
+        }
+
+        // 2. Capability: адаптер должен объявить session.send.
+        self.capabilities.require("session.send")?;
+
+        // 3. Scoped grant: только на эту среду/установку/сессию.
+        let scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows("session.send", &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(
+                "нет grant session.send для этой среды/установки/сессии",
+            ));
+        }
+
+        // 4. Идемпотентность: (environment, installation, requestId) не повторяется.
+        let request_key = format!(
+            "{}|{}|{}",
+            session.installation.environment_id.as_str(),
+            session.installation.installation_id,
+            request_id
+        );
+        if !self.ledger.claim(&request_key) {
+            return Ok(serde_json::json!({
+                "deduplicated": true,
+                "requestId": request_id,
+            }));
+        }
+
         self.call(
             "sendMessage",
             serde_json::json!({

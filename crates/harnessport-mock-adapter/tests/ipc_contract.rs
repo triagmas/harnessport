@@ -7,6 +7,7 @@
 use harnessport_core::plugin_process::PluginProcess;
 use harnessport_core::plugin_process::ProcessAdapter;
 use harnessport_core::ports::plugin::PluginPort;
+use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::ErrorCode;
 use harnessport_protocol::identity::EnvironmentId;
 use harnessport_protocol::ipc::{MAX_FRAME_BYTES, PluginKind, PluginManifest};
@@ -226,4 +227,200 @@ async fn child_that_exits_without_answer_is_disconnected() {
         .await
         .expect_err("ответа не будет");
     assert_eq!(error.code, ErrorCode::Disconnected);
+}
+
+// --- A2: default-deny при отправке ---
+
+fn mock_manifest_for_send() -> PluginManifest {
+    mock_manifest()
+}
+
+fn session_for(engine: &str) -> harnessport_protocol::identity::SessionRef {
+    use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
+    SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-mock").expect("id"),
+            engine_id: engine.to_string(),
+            installation_id: "mock-install".to_string(),
+        },
+        native_session_id: "mock-session-1".to_string(),
+        project_id: None,
+    }
+}
+
+fn grants_for(
+    session: &harnessport_protocol::identity::SessionRef,
+) -> harnessport_core::grants::GrantStore {
+    use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+    use std::time::{Duration, SystemTime};
+    GrantStore::from([Grant {
+        id: "grant-send".to_string(),
+        permission: "session.send".to_string(),
+        scope: GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(300),
+    }])
+}
+
+#[tokio::test]
+async fn send_is_unsupported_when_capability_is_false() {
+    // Мок объявляет session.send=false — отправка обязана быть UNSUPPORTED,
+    // даже если grant выдан.
+    use harnessport_core::grants::GrantStore;
+    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт");
+    let session = session_for("mock");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::unsupported(
+            "session.send",
+            "mock adapter is read-only",
+        )]),
+        grants_for(&session),
+    );
+    let error = adapter
+        .send_message(session, "привет".to_string(), "req-1".to_string())
+        .await
+        .expect_err("session.send=false");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    let _ = GrantStore::new();
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_without_grant_is_permission_required() {
+    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт");
+    let session = session_for("mock");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.send",
+        )]),
+        harnessport_core::grants::GrantStore::new(),
+    );
+    let error = adapter
+        .send_message(session, "привет".to_string(), "req-1".to_string())
+        .await
+        .expect_err("нет grant");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_request_id_is_not_resent() {
+    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт");
+    let session = session_for("mock");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.send",
+        )]),
+        grants_for(&session),
+    );
+    let first = adapter
+        .send_message(session.clone(), "раз".to_string(), "req-42".to_string())
+        .await
+        .expect("первая отправка");
+    assert_eq!(first.get("accepted").and_then(|v| v.as_bool()), Some(true));
+
+    let second = adapter
+        .send_message(session, "два".to_string(), "req-42".to_string())
+        .await
+        .expect("повтор идемпотентен");
+    assert_eq!(
+        second.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "повтор не должен уходить в адаптер"
+    );
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(
+        count.as_u64(),
+        Some(1),
+        "адаптер получил ровно одну отправку"
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_of_another_engine_is_rejected() {
+    let adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт");
+    let session = session_for("pi");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.send",
+        )]),
+        grants_for(&session),
+    );
+    let error = adapter
+        .send_message(session, "привет".to_string(), "req-1".to_string())
+        .await
+        .expect_err("чужой движок");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    adapter.shutdown().await;
+}
+
+// --- A4: изоляция env у child ---
+
+#[tokio::test]
+async fn child_does_not_inherit_core_credentials() {
+    // Кладём «секрет» в окружение родителя и проверяем, что child его не видит.
+    unsafe { std::env::set_var("HARNESSPORT_TEST_SECRET", "не-должен-утечь") };
+    unsafe { std::env::set_var("DSH_TOKEN", "тоже-не-должен") };
+    let mut adapter = ProcessAdapter::start(mock_manifest()).await.expect("старт");
+    let env = adapter
+        .call("env", serde_json::json!({}))
+        .await
+        .expect("env child");
+    let names: Vec<&str> = env
+        .as_array()
+        .expect("массив имён")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(
+        !names.contains(&"HARNESSPORT_TEST_SECRET"),
+        "секрет HarnessPort утёк"
+    );
+    assert!(!names.contains(&"DSH_TOKEN"), "токен DSH утёк");
+    assert!(names.contains(&"PATH"), "PATH нужен child");
+    unsafe { std::env::remove_var("HARNESSPORT_TEST_SECRET") };
+    unsafe { std::env::remove_var("DSH_TOKEN") };
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_with_default_policy_is_denied() {
+    // Поведенческий default-deny: без объявленной capability и grant адаптер не
+    // должен получать ни одной отправки. На прежнем коде тест падал (запрос
+    // уходил в мок). Пустая capability-политика честно даёт UNSUPPORTED;
+    // PERMISSION_REQUIRED отдельно проверяет send_without_grant_is_permission_required.
+    let mut adapter = ProcessAdapter::start(mock_manifest_for_send())
+        .await
+        .expect("старт");
+    let error = adapter
+        .send_message(
+            session_for("mock"),
+            "привет".to_string(),
+            "req-default".to_string(),
+        )
+        .await
+        .expect_err("по умолчанию запрещено");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(count.as_u64(), Some(0), "мок не получил ни одной отправки");
+    adapter.shutdown().await;
 }

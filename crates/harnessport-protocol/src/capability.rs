@@ -230,6 +230,35 @@ impl ToolCatalog {
     }
 }
 
+impl ToolCatalog {
+    /// Проверяет, что инструмент принадлежит указанной установке движка.
+    ///
+    /// Так Core не даст выдать grant на tool чужой установки: адресация
+    /// инструмента и установки должна совпадать.
+    pub fn validate_owner(
+        &self,
+        tool_id: &str,
+        installation: &EngineInstallationRef,
+    ) -> Result<(), PortError> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|item| item.tool_id == tool_id)
+            .ok_or_else(|| {
+                PortError::new(
+                    crate::errors::ErrorCode::EngineError,
+                    "инструмент не объявлен",
+                )
+            })?;
+        if &tool.owner_installation != installation {
+            return Err(PortError::permission_required(
+                "инструмент принадлежит другой установке движка",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl From<Vec<ToolDescriptor>> for ToolCatalog {
     fn from(tools: Vec<ToolDescriptor>) -> Self {
         Self { tools }
