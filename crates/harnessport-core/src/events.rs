@@ -94,6 +94,14 @@ impl EventLog {
         Ok(true)
     }
 
+    /// Всё, что журнал ещё держит (окно после вытеснения), без проверки cursor.
+    ///
+    /// Нужно для scoped replay: при вытеснении отдаём уцелевшее окно и явный
+    /// маркер gap, а не пустой ответ.
+    pub fn retained(&self) -> Vec<EventEnvelope> {
+        self.events.iter().cloned().collect()
+    }
+
     /// События после `cursor` (не включая его).
     ///
     /// `CursorGap` — если запрошенный cursor старше самого старого доступного

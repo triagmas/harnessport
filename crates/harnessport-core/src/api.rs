@@ -135,6 +135,12 @@ impl CoreState {
         }
     }
 
+    /// Задаёт ёмкость журнала событий (для проверки вытеснения).
+    pub fn with_event_capacity(mut self, capacity: usize) -> Self {
+        self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
+        self
+    }
+
     /// Добавляет возможность адаптера.
     pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
         self.capabilities = capabilities;
@@ -437,9 +443,9 @@ async fn events(
     // явный маркер gap, чтобы подписчик решил сам. Без фильтра gap — ошибка.
     let replay = match log.replay_after(query.cursor) {
         Ok(events) => (events, false),
-        Err(_) if query.environment_id.is_some() => {
-            (log.replay_after(u64::MAX).unwrap_or_default(), true)
-        }
+        // Отдаём уцелевшее окно, а не пустой список: scoped-клиент терял
+        // доступные события, хотя они ещё в журнале.
+        Err(_) if query.environment_id.is_some() => (log.retained(), true),
         Err(error) => {
             // Дыра в истории: подписчик обязан пересинхронизироваться.
             return (StatusCode::CONFLICT, Json(error)).into_response();

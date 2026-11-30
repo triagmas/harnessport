@@ -567,3 +567,88 @@ async fn scoped_replay_does_not_report_false_gap() {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("\"gap\":false"), "{response}");
 }
+
+#[tokio::test]
+async fn scoped_replay_after_eviction_keeps_retained_window() {
+    // Реальное вытеснение: ёмкость 2, cursor=0 старше самого старого события.
+    // Scoped-клиент должен получить уцелевшее событие своего окружения и
+    // gap=true, а не пустой ответ.
+    let directory = TempDir::new();
+    let mut state = CoreState::new(&directory.0).expect("состояние");
+    state = state.with_event_capacity(2);
+    {
+        let mut log = state.events.lock().expect("events");
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-mock").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-свой".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-свой"),
+        )
+        .expect("своё событие");
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-другой").expect("id"),
+                EventPayload::Task {
+                    task_id: "task-чужой".to_string(),
+                    state: "created".to_string(),
+                },
+            )
+            .with_task("task-чужой"),
+        )
+        .expect("чужое событие");
+        // Самое старое (task-свой) вытеснено следующим, окно = [чужое, третье].
+        log.append(
+            EventEnvelope::new(
+                EnvironmentId::new("env-mock").expect("id"),
+                EventPayload::Session {
+                    session_ref: session_for("env-mock"),
+                    state: "running".to_string(),
+                },
+            )
+            .with_session(session_for("env-mock")),
+        )
+        .expect("новое своё событие");
+    }
+    let token = std::fs::read_to_string(directory.0.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let response = request(
+        address,
+        &get("/v1/events?cursor=0&environment_id=env-mock", Some(&token)),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"gap\":true"), "{response}");
+    assert!(
+        response.contains("sess-1"),
+        "уцелевшее событие своего окружения должно остаться: {response}"
+    );
+    assert!(
+        !response.contains("task-чужой"),
+        "событие другого окружения не попадает: {response}"
+    );
+}
+
+fn session_for(environment: &str) -> harnessport_protocol::identity::SessionRef {
+    harnessport_protocol::identity::SessionRef {
+        installation: harnessport_protocol::identity::EngineInstallationRef {
+            environment_id: EnvironmentId::new(environment).expect("id"),
+            engine_id: "mock".to_string(),
+            installation_id: "install-1".to_string(),
+        },
+        native_session_id: "sess-1".to_string(),
+        project_id: None,
+    }
+}
