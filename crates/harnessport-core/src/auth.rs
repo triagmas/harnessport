@@ -47,23 +47,18 @@ impl CoreAuth {
         for byte in bytes {
             let _ = write!(token, "{byte:02x}");
         }
-        // Файл создаётся сразу с 0600 и с запретом перезаписи: окна, в котором
-        // токен лежит доступным группе/всем, не существует.
-        write_new_owner_only(&path, &token)?;
-        // Проверяем ФАКТИЧЕСКИЕ права: на DrvFs chmod не действует, файл
-        // получит 0777 — тогда старт падает до начала обслуживания, а не при
-        // следующем перезапуске.
-        if let Err(error) = check_owner_only(&path) {
-            let _ = fs::remove_file(&path);
-            return Err(PortError::new(
+        // Права проверяются на открытом дескрипторе ДО записи байтов токена:
+        // иначе на DrvFs секрет успел бы попасть в файл с правами 0777.
+        write_new_owner_only(&path, &token).map_err(|error| {
+            PortError::new(
                 ErrorCode::EngineError,
                 format!(
                     "каталог состояния не поддерживает права 0600 ({}). \
                      Укажите --state на POSIX-ФС, например ~/.local/state/harnessport",
                     error.message
                 ),
-            ));
-        }
+            )
+        })?;
         Ok(Self { token, path })
     }
 
@@ -87,21 +82,67 @@ impl CoreAuth {
     }
 }
 
-/// Создаёт новый файл токена, сразу выставляя права владельца.
+/// Создаёт файл токена: сначала проверяет права дескриптора, потом пишет.
+///
+/// На DrvFs `mode(0o600)` игнорируется и файл открывается как 0777, поэтому
+/// единственный безопасный порядок — открыть, проверить `fstat`, и только при
+/// подтверждённых правах владельца записать секрет. Пустой файл при отказе
+/// удаляется: токен в него не попадал.
 #[cfg(unix)]
 fn write_new_owner_only(path: &Path, token: &str) -> Result<(), PortError> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt};
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+
+    let mode = file
+        .metadata()
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(PortError::new(
+            ErrorCode::EngineError,
+            format!("файл токена открыт с правами {mode:o}: нужно 600"),
+        ));
+    }
+    // Дополнительно сверяем владельца процесса: чужой файл с 0600 не подходит.
+    let owner = file
+        .metadata()
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
+        .uid();
+    if owner != libc_uid() {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(PortError::new(
+            ErrorCode::EngineError,
+            "файл токена принадлежит другому пользователю",
+        ));
+    }
+
     file.write_all(token.as_bytes())
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
     file.sync_all()
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
+}
+
+/// UID текущего процесса без внешних зависимостей.
+#[cfg(unix)]
+fn libc_uid() -> u32 {
+    // getuid всегда успешен и не требует errno-обработки.
+    unsafe { getuid() }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn getuid() -> u32;
 }
 
 #[cfg(not(unix))]

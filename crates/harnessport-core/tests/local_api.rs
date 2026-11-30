@@ -54,10 +54,9 @@ impl Drop for TempDir {
     }
 }
 
-/// Проверяет, действует ли chmod на каталоге состояния по умолчанию.
-fn chmod_is_enforced() -> Result<bool, std::io::Error> {
-    let probe =
-        std::env::temp_dir().join(format!("harnessport-chmod-probe-{}", std::process::id()));
+/// Проверяет, действует ли chmod в конкретном каталоге (без выдумок о ФС).
+fn chmod_enforced_in(directory: &std::path::Path) -> Result<bool, std::io::Error> {
+    let probe = directory.join(format!(".chmod-probe-{}", std::process::id()));
     std::fs::write(&probe, b"probe")?;
     #[cfg(unix)]
     {
@@ -200,21 +199,30 @@ async fn insecure_token_file_is_rejected() {
 
 #[tokio::test]
 async fn creation_fails_closed_when_0600_cannot_be_enforced() {
-    // ФС без chmod (DrvFs в WSL) — реальный случай: файл получит 0777. Core
-    // обязан упасть ДО старта и не оставить токен в каталоге.
-    let Ok(enforcing) = chmod_is_enforced() else {
-        return; // некуда проверить: пропускаем без ложного PASS
+    // Реальный сценарий WSL: state на DrvFs, где chmod не действует. Проверяем
+    // именно тот каталог, а не /tmp, иначе тест молча «проходит» вхолостую.
+    let Some(directory) = TempDir::new_on_drvfs() else {
+        eprintln!("SKIP: /mnt/f/_tmp недоступен, DrvFs-сценарий не проверить");
+        return;
     };
-    if enforcing {
-        return; // ФС умеет 0600 — сценарий недостижим, тест не применим
+    match chmod_enforced_in(&directory.0) {
+        Ok(false) => {}
+        Ok(true) => {
+            eprintln!("SKIP: каталог обеспечивает 0600, сценарий неприменим");
+            return;
+        }
+        Err(error) => panic!("проба прав не удалась: {error}"),
     }
-    let directory = TempDir::new_on_drvfs();
-    let Some(directory) = directory else { return };
+
     let error = CoreState::new(&directory.0).expect_err("должен упасть до старта");
     assert!(error.message.contains("0600"), "{}", error.message);
     assert!(
         !directory.0.join("api-token").exists(),
-        "небезопасный файл токена удалён"
+        "файл токена не остаётся в каталоге"
+    );
+    eprintln!(
+        "ВЫПОЛНЕНО на DrvFs: {} — старт отклонён",
+        directory.0.display()
     );
 }
 
