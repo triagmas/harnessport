@@ -272,6 +272,7 @@ fn incompatible_schema_version_fails_closed() {
         .query_row("SELECT COUNT(*) FROM request_ledger", [], |row| row.get(0))
         .expect("счётчик");
     assert_eq!(count, 1, "данные не удалены");
+    drop(connection);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -476,6 +477,8 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
         )
         .expect("область проставлена");
     assert_eq!(environment, "env-a");
+    drop(connection);
+    drop(registry);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -521,6 +524,7 @@ fn v2_migration_with_conflicts_refuses_and_keeps_data() {
         !columns.iter().any(|column| column == "environment_id"),
         "таблица tasks не пересобрана"
     );
+    drop(connection);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -556,6 +560,7 @@ fn v2_migration_refuses_orphan_tasks_without_losing_them() {
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
         .expect("счёт");
     assert_eq!(count, 2, "обе задачи, включая orphan, на месте");
+    drop(connection);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -645,6 +650,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
             .expect("legacy: повтор dsh блокируется")
     );
+    drop(registry);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -683,6 +689,7 @@ fn legacy_claim_without_engine_blocks_every_engine() {
             .claim_request_scoped("env-a", "install-1", "dsh", "request-new")
             .expect("новый requestId бронируется")
     );
+    drop(registry);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -735,6 +742,7 @@ fn v3_migration_ambiguous_engines_keep_wildcard() {
             .expect("pi"),
         "повтор pi должен блокироваться"
     );
+    drop(registry);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -810,6 +818,7 @@ fn v4_tasks_migration_adds_engine() {
         Some("task-1".to_string()),
         "engine задачи восстановлен из sessions"
     );
+    drop(registry);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -976,6 +985,7 @@ fn failed_verification_does_not_stamp_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("версия");
     assert_eq!(version, 6, "неудачная проверка не штампует новую версию");
+    drop(connection);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -1013,6 +1023,7 @@ fn newer_database_keeps_its_journal_mode() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("версия");
     assert_eq!(version, 99);
+    drop(connection);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
