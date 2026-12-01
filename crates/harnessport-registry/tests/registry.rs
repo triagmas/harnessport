@@ -1017,122 +1017,120 @@ fn newer_database_keeps_its_journal_mode() {
 }
 
 #[test]
-fn http_wildcard_and_scoped_claim_cannot_both_win() {
-    // Два независимых соединения: HTTP (engine='') и dsh-бронь на один
-    // requestId. Транзакции не дают обеим вставкам пройти.
+fn wildcard_and_scoped_claims_are_exclusive_in_both_orders() {
+    // Детерминированно: кто бронирует первым, тот выигрывает; второй получает
+    // false. Порядок не зависит от планировщика.
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
-    let first = Registry::open(&path).expect("соединение 1");
-    let second = Registry::open(&path).expect("соединение 2");
-    let http = first
-        .claim_request_scoped("env-a", "install-1", "", "request-v7")
-        .expect("http");
-    let scoped = second
-        .claim_send_scoped("env-a", "install-1", "dsh", "request-v7", "owner-b", 60)
-        .expect("dsh");
+    let http_conn = Registry::open(&path).expect("соединение http");
+    let scoped_conn = Registry::open(&path).expect("соединение dsh");
+
+    // Порядок 1: HTTP первым.
     assert!(
-        !(http && scoped),
-        "обе брони не могут быть приняты: http={http}, dsh={scoped}"
+        http_conn
+            .claim_request_scoped("env-a", "install-1", "", "request-first-http")
+            .expect("http"),
+        "HTTP-бронь первой"
     );
-    let connection = rusqlite::Connection::open(&path).expect("conn");
-    let rows: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM request_ledger
-             WHERE environment_id = 'env-a' AND installation_id = 'install-1'
-               AND request_id = 'request-v7'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("count");
-    assert_eq!(rows, 1, "в ledger ровно одна бронь");
+    assert!(
+        !scoped_conn
+            .claim_send_scoped(
+                "env-a",
+                "install-1",
+                "dsh",
+                "request-first-http",
+                "owner",
+                60
+            )
+            .expect("dsh после http"),
+        "scoped после HTTP обязан получить отказ"
+    );
+
+    // Порядок 2: scoped первым.
+    assert!(
+        scoped_conn
+            .claim_send_scoped(
+                "env-a",
+                "install-1",
+                "dsh",
+                "request-first-dsh",
+                "owner",
+                60
+            )
+            .expect("dsh"),
+        "scoped-бронь первой"
+    );
+    assert!(
+        !http_conn
+            .claim_request_scoped("env-a", "install-1", "", "request-first-dsh")
+            .expect("http после dsh"),
+        "HTTP после scoped обязан получить отказ"
+    );
+
+    let connection = rusqlite::Connection::open(&path).expect("conn count");
+    for request in ["request-first-http", "request-first-dsh"] {
+        let rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM request_ledger
+                 WHERE environment_id = 'env-a' AND installation_id = 'install-1'
+                   AND request_id = ?1",
+                rusqlite::params![request],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(rows, 1, "{request}: ровно одна строка");
+    }
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[test]
 fn wildcard_and_scoped_claims_race_with_real_overlap() {
-    // Оба порядка реально различаются: порядок spawn и задержка смещают
-    // победителя. На каждый раунд свой requestId; XOR и одна строка в ledger.
+    // Конкурентный прогон: оба потока стартуют по барьеру, каждый со своим
+    // соединением. XOR и ровно одна строка; порядок победителя не утверждается
+    // (его покрывает детерминированный тест выше).
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
     Registry::open(&path).expect("инициализация");
-    let mut http_wins = 0;
-    let mut scoped_wins = 0;
     for round in 0..20 {
-        for http_first in [true, false] {
-            let request = format!("request-race-{round}-{http_first}");
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let http_path = path.clone();
-            let scoped_path = path.clone();
-            let http_request = request.clone();
-            let scoped_request = request.clone();
-            let http_barrier = std::sync::Arc::clone(&barrier);
-            let scoped_barrier = std::sync::Arc::clone(&barrier);
-            // Порядок запуска и задержка делают итерации не эквивалентными.
-            let (http_delay, scoped_delay) = if http_first { (0_u64, 3_u64) } else { (3, 0) };
-            let spawn_http = move || {
-                let registry = Registry::open(&http_path).expect("conn http");
-                http_barrier.wait();
-                if http_delay > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(http_delay));
-                }
-                registry
-                    .claim_request_scoped("env-a", "install-1", "", &http_request)
-                    .expect("http")
-            };
-            let spawn_scoped = move || {
-                let registry = Registry::open(&scoped_path).expect("conn scoped");
-                scoped_barrier.wait();
-                if scoped_delay > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(scoped_delay));
-                }
-                registry
-                    .claim_send_scoped("env-a", "install-1", "dsh", &scoped_request, "owner", 60)
-                    .expect("scoped")
-            };
-            let (http_won, scoped_won) = if http_first {
-                let http = std::thread::spawn(spawn_http);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                let scoped = std::thread::spawn(spawn_scoped);
-                (
-                    http.join().expect("http join"),
-                    scoped.join().expect("scoped join"),
-                )
-            } else {
-                let scoped = std::thread::spawn(spawn_scoped);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                let http = std::thread::spawn(spawn_http);
-                (
-                    http.join().expect("http join"),
-                    scoped.join().expect("scoped join"),
-                )
-            };
-            assert!(
-                http_won ^ scoped_won,
-                "round {round} http_first={http_first}: ожидался XOR, got http={http_won} scoped={scoped_won}"
-            );
-            if http_won {
-                http_wins += 1;
-            } else {
-                scoped_wins += 1;
-            }
-            let connection = rusqlite::Connection::open(&path).expect("conn count");
-            let rows: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM request_ledger
-                     WHERE environment_id = 'env-a' AND installation_id = 'install-1'
-                       AND request_id = ?1",
-                    rusqlite::params![request],
-                    |row| row.get(0),
-                )
-                .expect("count");
-            assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
-        }
+        let request = format!("request-race-{round}");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let http_path = path.clone();
+        let scoped_path = path.clone();
+        let http_request = request.clone();
+        let scoped_request = request.clone();
+        let http_barrier = std::sync::Arc::clone(&barrier);
+        let scoped_barrier = std::sync::Arc::clone(&barrier);
+        let http = std::thread::spawn(move || {
+            let registry = Registry::open(&http_path).expect("conn http");
+            http_barrier.wait();
+            registry
+                .claim_request_scoped("env-a", "install-1", "", &http_request)
+                .expect("http")
+        });
+        let scoped = std::thread::spawn(move || {
+            let registry = Registry::open(&scoped_path).expect("conn scoped");
+            scoped_barrier.wait();
+            registry
+                .claim_send_scoped("env-a", "install-1", "dsh", &scoped_request, "owner", 60)
+                .expect("scoped")
+        });
+        let http_won = http.join().expect("http join");
+        let scoped_won = scoped.join().expect("scoped join");
+        assert!(
+            http_won ^ scoped_won,
+            "round {round}: ожидался XOR, got http={http_won} scoped={scoped_won}"
+        );
+        let connection = rusqlite::Connection::open(&path).expect("conn count");
+        let rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM request_ledger
+                 WHERE environment_id = 'env-a' AND installation_id = 'install-1'
+                   AND request_id = ?1",
+                rusqlite::params![request],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
     }
-    // Оба порядка действительно исполнялись: побеждали обе стороны.
-    assert!(http_wins > 0, "HTTP-бронь ни разу не выиграла: {http_wins}");
-    assert!(
-        scoped_wins > 0,
-        "scoped-бронь ни разу не выиграла: {scoped_wins}"
-    );
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
