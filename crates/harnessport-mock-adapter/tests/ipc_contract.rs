@@ -705,7 +705,7 @@ async fn deduplication_survives_core_restart_with_same_state() {
         "второй процесс не получил отправку"
     );
     second_adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -771,7 +771,7 @@ async fn same_request_id_in_two_engines_is_two_prompts() {
     );
     dsh_adapter.shutdown().await;
     pi_adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -823,7 +823,7 @@ async fn db_error_releases_ram_claim_so_retry_can_send() {
         "ложной брони быть не должно: {retry:?}"
     );
     adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -876,7 +876,7 @@ async fn legacy_claim_without_engine_blocks_retry_end_to_end() {
         .expect("счётчик");
     assert_eq!(count.as_u64(), Some(0), "в сессию ничего не отправлено");
     adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -972,7 +972,7 @@ async fn pending_claim_after_cancellation_is_retryable() {
         "после отправки бронь dispatched: {repeat:?}"
     );
     adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -1088,7 +1088,7 @@ async fn cancelled_caller_recovers_after_lease() {
         "после отправки повтор запрещён: {repeat:?}"
     );
     adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -1196,7 +1196,7 @@ async fn post_handoff_cancel_keeps_adapter_connected() {
         "адаптер обязан остаться подключённым: {next:?}"
     );
     adapter.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -1256,7 +1256,7 @@ async fn two_adapters_same_request_send_once() {
     assert_eq!(count_a + count_b, 1, "два IPC send недопустимы");
     first.shutdown().await;
     second.shutdown().await;
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
 #[tokio::test]
@@ -1307,5 +1307,5 @@ async fn db_refusal_releases_ram_so_retry_after_release_works() {
         .claim_request("env-mock", "install-1", "req-ram")
         .expect("повтор после снятия строки");
     assert!(retried, "RAM-бронь не должна помнить отказ БД");
-    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }
