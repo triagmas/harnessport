@@ -16,6 +16,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 struct TempDir(PathBuf);
 
+/// Монотонный счётчик: nanos может совпасть у параллельных тестов.
+fn unique_suffix() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl TempDir {
     /// Каталог на DrvFs (если он есть), где chmod не действует.
     fn new_on_drvfs() -> Option<Self> {
@@ -37,12 +43,13 @@ impl TempDir {
 
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "harnessport-local-api-{}-{}",
+            "harnessport-local-api-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("время")
-                .as_nanos()
+                .as_nanos(),
+            unique_suffix()
         ));
         std::fs::create_dir_all(&path).expect("tmp");
         // Core теперь отвергает существующий каталог с доступом группе/другим:
