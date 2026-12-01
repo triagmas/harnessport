@@ -291,6 +291,7 @@ async fn spawn_process(entry: &[&str]) -> PluginProcess {
     PluginProcess::spawn(&argv).await.expect("child стартует")
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn oversized_frame_without_newline_is_rejected_and_child_killed() {
     // Child льёт байты без перевода строки и не завершается сам. Старая
@@ -308,6 +309,7 @@ async fn oversized_frame_without_newline_is_rejected_and_child_killed() {
     assert!(!process.is_running(), "child должен быть остановлен");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn late_response_hits_deadline_and_kills_only_own_child() {
     let process = spawn_process(&["sh", "-c", "sleep 5; echo '{\"id\":1}'"]).await;
@@ -322,6 +324,7 @@ async fn late_response_hits_deadline_and_kills_only_own_child() {
     assert!(!process.is_running(), "child остановлен по deadline");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn child_that_exits_without_answer_is_disconnected() {
     let mut process = spawn_process(&["sh", "-c", "exit 0"]).await;
