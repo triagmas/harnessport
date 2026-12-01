@@ -117,25 +117,15 @@ impl StateDir {
                 "каталог состояния принадлежит другому пользователю",
             ));
         }
-        // Уже существующий каталог нормализуем до owner-only: посторонние не
-        // должны читать метаданные сессий и не могут подменить файлы.
+        // Существующий каталог не «лечим» молча: auto-chmod менял бы права
+        // пользовательского каталога (вплоть до $HOME или /). Небезопасный
+        // путь — отказ; 0700 выставляется только при создании компонентов.
         if stat.st_mode & 0o077 != 0 {
-            if unsafe { libc::fchmod(fd, 0o700) } != 0 {
-                let error = std::io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                return Err(PortError::new(
-                    ErrorCode::EngineError,
-                    format!("fchmod 0700: {error}"),
-                ));
-            }
-            let mut updated: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut updated) } != 0 || updated.st_mode & 0o077 != 0 {
-                unsafe { libc::close(fd) };
-                return Err(PortError::new(
-                    ErrorCode::EngineError,
-                    "каталог состояния не удалось сделать owner-only (0700)",
-                ));
-            }
+            unsafe { libc::close(fd) };
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "небезопасные права каталога состояния: нужен доступ только владельцу (0700)",
+            ));
         }
         Ok(Self { fd })
     }
@@ -149,9 +139,15 @@ impl StateDir {
         {
             std::path::PathBuf::from(format!("/proc/self/fd/{}/{}", self.fd, name))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            std::path::PathBuf::from(name)
+            std::path::PathBuf::from(format!("/dev/fd/{}/{}", self.fd, name))
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        {
+            // BSD: /dev/fd есть на большинстве систем; иначе — явный отказ
+            // невозможен без пути, поэтому используем тот же механизм.
+            std::path::PathBuf::from(format!("/dev/fd/{}/{}", self.fd, name))
         }
     }
 

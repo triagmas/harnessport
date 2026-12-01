@@ -59,9 +59,52 @@ async fn mock_adapter_initializes_and_reports_capabilities() {
 
 #[tokio::test]
 async fn mock_adapter_lists_sessions_and_history() {
+    use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+    use std::time::{Duration, SystemTime};
+    let session_for_read = harnessport_protocol::identity::SessionRef {
+        installation: harnessport_protocol::identity::EngineInstallationRef {
+            environment_id: environment("env-mock"),
+            engine_id: "mock".to_string(),
+            installation_id: "mock-install".to_string(),
+        },
+        native_session_id: "mock-session-1".to_string(),
+        project_id: None,
+    };
+    let grants = GrantStore::from([
+        Grant {
+            id: "grant-read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: None,
+                engine_id: None,
+                session_ref: None,
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+        Grant {
+            id: "grant-read-session".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: Some("mock-install".to_string()),
+                engine_id: Some("mock".to_string()),
+                session_ref: Some(session_for_read.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+    ]);
     let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
-        .expect("старт");
+        .expect("старт")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.read",
+            )]),
+            grants,
+        );
     let sessions = adapter
         .list_sessions(environment("env-mock"))
         .await
@@ -76,16 +119,10 @@ async fn mock_adapter_lists_sessions_and_history() {
         Some("mock-session-1")
     );
 
-    let session = harnessport_protocol::identity::SessionRef {
-        installation: harnessport_protocol::identity::EngineInstallationRef {
-            environment_id: environment("env-mock"),
-            engine_id: "mock".to_string(),
-            installation_id: "mock-install".to_string(),
-        },
-        native_session_id: "mock-session-1".to_string(),
-        project_id: None,
-    };
-    let history = adapter.get_history(session).await.expect("getHistory");
+    let history = adapter
+        .get_history(session_for_read)
+        .await
+        .expect("getHistory");
     assert_eq!(
         history.get("source").and_then(|v| v.as_str()),
         Some("mock"),
@@ -840,4 +877,41 @@ async fn legacy_claim_without_engine_blocks_retry_end_to_end() {
     assert_eq!(count.as_u64(), Some(0), "в сессию ничего не отправлено");
     adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn raw_call_cannot_bypass_history_permissions() {
+    // session.read выдан, но getHistory/listSessions через публичный call всё
+    // равно запрещены: типизированный путь проверяет grant и scope.
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
+    let session = session_for("mock");
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.read",
+        )]),
+        harnessport_core::grants::GrantStore::new(),
+    );
+    let history = adapter
+        .call(
+            "getHistory",
+            serde_json::json!({ "sessionRef": session.clone() }),
+        )
+        .await
+        .expect_err("raw getHistory запрещён");
+    assert_eq!(history.code, ErrorCode::PermissionRequired);
+    let sessions = adapter
+        .call("listSessions", serde_json::json!({}))
+        .await
+        .expect_err("raw listSessions запрещён");
+    assert_eq!(sessions.code, ErrorCode::PermissionRequired);
+
+    // Типизированный путь без grant — тоже отказ (default deny).
+    let error = adapter
+        .get_history(session)
+        .await
+        .expect_err("нет grant session.read");
+    assert_eq!(error.code, ErrorCode::PermissionRequired);
+    adapter.shutdown().await;
 }

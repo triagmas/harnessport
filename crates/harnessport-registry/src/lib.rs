@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -71,11 +71,11 @@ impl Registry {
             return Err(RegistryError::Incompatible { found });
         }
         registry.migrate()?;
-        if found == 1 || found == 2 {
-            registry.migrate_tasks_scope()?;
-        }
         if found > 0 && found < 4 {
             registry.migrate_request_ledger_engine()?;
+        }
+        if found > 0 && found < 5 {
+            registry.migrate_tasks_engine()?;
         }
         registry.verify_schema()?;
         registry
@@ -143,10 +143,11 @@ impl Registry {
                 request_id      TEXT NOT NULL,
                 environment_id  TEXT NOT NULL,
                 installation_id TEXT NOT NULL,
+                engine_id       TEXT NOT NULL,
                 session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
                 state           TEXT NOT NULL,
                 updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
-                UNIQUE (environment_id, installation_id, request_id)
+                UNIQUE (environment_id, installation_id, engine_id, request_id)
             );
 
             CREATE TABLE IF NOT EXISTS event_cursors (
@@ -185,14 +186,7 @@ impl Registry {
                      SELECT environment_id, installation_id, '', request_id, created_at
                      FROM request_ledger;
                  DROP TABLE request_ledger;
-                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;
-                 UPDATE request_ledger SET engine_id = COALESCE((
-                     SELECT MIN(s.engine_id) FROM sessions s
-                     WHERE s.environment_id = request_ledger.environment_id
-                       AND s.installation_id = request_ledger.installation_id
-                     GROUP BY s.engine_id HAVING COUNT(DISTINCT s.engine_id) = 1
-                 ), engine_id)
-                 WHERE engine_id = '';",
+                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
             )?;
             Ok(())
         })();
@@ -381,8 +375,8 @@ impl Registry {
     pub fn upsert_task(&self, task: &TaskRef, state: &str) -> Result<(), RegistryError> {
         self.connection.execute(
             "INSERT INTO tasks (task_id, request_id, environment_id, installation_id,
-                                session_key, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                                engine_id, session_key, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(task_id) DO UPDATE SET
                 state=excluded.state, updated_at=datetime('now')",
             params![
@@ -390,6 +384,7 @@ impl Registry {
                 task.request_id,
                 task.session_ref.installation.environment_id.as_str(),
                 task.session_ref.installation.installation_id,
+                task.session_ref.installation.engine_id,
                 task.session_ref.identity_key(),
                 state,
             ],
@@ -412,12 +407,10 @@ impl Registry {
 
     /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
     /// сессии. Таблица пересобирается, данные сохраняются.
-    fn migrate_tasks_scope(&self) -> Result<(), RegistryError> {
-        // BEGIN IMMEDIATE: проверка и пересборка — в одной write-транзакции,
-        // иначе параллельный писатель v2 мог бы добавить конфликт после
-        // preflight, и обычный INSERT упал бы на UNIQUE (это лучше потери).
+    fn migrate_tasks_engine(&self) -> Result<(), RegistryError> {
+        // Проверка и пересборка — в одной write-транзакции.
         self.connection.execute_batch("BEGIN IMMEDIATE;")?;
-        let outcome = self.rewrite_tasks_into_v3();
+        let outcome = self.rewrite_tasks_with_engine();
         match outcome {
             Ok(()) => {
                 self.connection.execute_batch("COMMIT;")?;
@@ -430,14 +423,14 @@ impl Registry {
         }
     }
 
-    fn rewrite_tasks_into_v3(&self) -> Result<(), RegistryError> {
-        // v2 разрешала один requestId в разных сессиях одной установки, а v3 —
-        // нет. Молча выбирать победителя нельзя: это потеря задачи.
+    fn rewrite_tasks_with_engine(&self) -> Result<(), RegistryError> {
+        // После v5 область задачи — environment+installation+engine+requestId.
+        // Совпавшие в этой области строки молча не выбираем: отказ.
         let conflicts: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM (
-                 SELECT s.environment_id, s.installation_id, t.request_id
+                 SELECT s.environment_id, s.installation_id, s.engine_id, t.request_id
                  FROM tasks t JOIN sessions s ON s.identity = t.session_key
-                 GROUP BY s.environment_id, s.installation_id, t.request_id
+                 GROUP BY s.environment_id, s.installation_id, s.engine_id, t.request_id
                  HAVING COUNT(*) > 1
              )",
             [],
@@ -445,42 +438,43 @@ impl Registry {
         )?;
         if conflicts > 0 {
             return Err(RegistryError::SchemaInvalid(format!(
-                "миграция v3: {conflicts} конфликтующих requestId в одной установке; база не изменена"
+                "миграция v5: {conflicts} конфликтующих requestId в одной установке движка; база не изменена"
             )));
         }
         let before: i64 = self
             .connection
             .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
         self.connection.execute_batch(
-            "CREATE TABLE tasks_v3 (
+            "CREATE TABLE tasks_v5 (
                  task_id         TEXT PRIMARY KEY,
                  request_id      TEXT NOT NULL,
                  environment_id  TEXT NOT NULL,
                  installation_id TEXT NOT NULL,
+                 engine_id       TEXT NOT NULL,
                  session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
                  state           TEXT NOT NULL,
                  updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
-                 UNIQUE (environment_id, installation_id, request_id)
+                 UNIQUE (environment_id, installation_id, engine_id, request_id)
              );
-             INSERT INTO tasks_v3
-                 (task_id, request_id, environment_id, installation_id, session_key, state, updated_at)
+             INSERT INTO tasks_v5
+                 (task_id, request_id, environment_id, installation_id, engine_id,
+                  session_key, state, updated_at)
                  SELECT t.task_id, t.request_id, s.environment_id, s.installation_id,
-                        t.session_key, t.state, t.updated_at
+                        s.engine_id, t.session_key, t.state, t.updated_at
                  FROM tasks t JOIN sessions s ON s.identity = t.session_key;",
         )?;
         let after: i64 = self
             .connection
-            .query_row("SELECT COUNT(*) FROM tasks_v3", [], |row| row.get(0))?;
+            .query_row("SELECT COUNT(*) FROM tasks_v5", [], |row| row.get(0))?;
         if after != before {
             // Orphan-задачи (session_key без строки в sessions) не копируются.
-            // Не теряем их молча: откат всей миграции.
             return Err(RegistryError::SchemaInvalid(format!(
-                "миграция v3: скопировано {after} из {before} задач (orphan session_key); база не изменена"
+                "миграция v5: скопировано {after} из {before} задач (orphan session_key); база не изменена"
             )));
         }
         self.connection.execute_batch(
             "DROP TABLE tasks;
-             ALTER TABLE tasks_v3 RENAME TO tasks;",
+             ALTER TABLE tasks_v5 RENAME TO tasks;",
         )?;
         Ok(())
     }
@@ -519,6 +513,7 @@ impl Registry {
                     "request_id",
                     "environment_id",
                     "installation_id",
+                    "engine_id",
                     "session_key",
                     "state",
                 ],
@@ -636,16 +631,18 @@ impl Registry {
         &self,
         environment_id: &str,
         installation_id: &str,
+        engine_id: &str,
         request_id: &str,
     ) -> Result<Option<String>, RegistryError> {
-        // requestId уникален в области environment+installation; без неё
-        // lookup вернул бы произвольную задачу другой установки.
+        // requestId уникален в области environment+installation+engine;
+        // без engine lookup вернул бы задачу другого движка.
         let task = self
             .connection
             .query_row(
                 "SELECT task_id FROM tasks
-                 WHERE environment_id = ?1 AND installation_id = ?2 AND request_id = ?3",
-                params![environment_id, installation_id, request_id],
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND engine_id = ?3 AND request_id = ?4",
+                params![environment_id, installation_id, engine_id, request_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;

@@ -439,20 +439,19 @@ impl ProcessAdapter {
         &self.manifest
     }
 
-    /// Диагностический вызов только read-only методов.
+    /// Диагностический вызов без прав: только методы без нативных данных.
     ///
-    /// Мутирующие методы (`sendMessage`, `cancel`, ...) напрямую недоступны:
-    /// иначе можно было бы обойти проверки capability/grant/dedupe из
-    /// `send_message`. Для отправки есть типизированный метод порта.
+    /// `getHistory`/`listSessions` требуют `session.read` и scoped grant,
+    /// поэтому доступны только через типизированный API порта. Иначе публичный
+    /// `call` был бы обходом permission policy.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
-        const READ_ONLY: [&str; 6] = [
-            "detect",
-            "listSessions",
-            "getHistory",
-            "getCapabilities",
-            "sendCount",
-            "env",
-        ];
+        const READ_ONLY: [&str; 4] = ["detect", "getCapabilities", "sendCount", "env"];
+        const SCOPED_READS: [&str; 2] = ["getHistory", "listSessions"];
+        if SCOPED_READS.contains(&method) {
+            return Err(PortError::permission_required(format!(
+                "метод {method} требует session.read: используйте типизированный API порта"
+            )));
+        }
         if !READ_ONLY.contains(&method) {
             return Err(PortError::unsupported(format!(
                 "метод {method} недоступен напрямую: используйте типизированный API порта"
@@ -502,16 +501,63 @@ impl PluginPort for ProcessAdapter {
     }
 
     async fn list_sessions(&mut self, environment_id: EnvironmentId) -> Result<Value, PortError> {
-        self.call(
+        self.capabilities.require("session.read")?;
+        let scope = GrantScope {
+            environment_id: environment_id.clone(),
+            installation_id: None,
+            engine_id: None,
+            session_ref: None,
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows("session.read", &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(
+                "нет grant session.read для этого окружения",
+            ));
+        }
+        self.call_raw(
             "listSessions",
             serde_json::json!({ "environmentId": environment_id.to_string() }),
+            Some(RequestScope {
+                environment_id: environment_id.clone(),
+                installation_id: None,
+                session_ref: None,
+                task_id: None,
+                request_id: None,
+            }),
         )
         .await
     }
 
     async fn get_history(&mut self, session: SessionRef) -> Result<Value, PortError> {
-        self.call("getHistory", serde_json::json!({ "sessionRef": session }))
-            .await
+        session
+            .validate()
+            .map_err(|error| PortError::new(ErrorCode::SessionNotFound, error.to_string()))?;
+        self.capabilities.require("session.read")?;
+        let scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows("session.read", &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(
+                "нет grant session.read для этой сессии",
+            ));
+        }
+        let request_scope = RequestScope::for_session(&session);
+        self.call_raw(
+            "getHistory",
+            serde_json::json!({ "sessionRef": session }),
+            Some(request_scope),
+        )
+        .await
     }
 
     async fn send_message(

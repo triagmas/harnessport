@@ -155,7 +155,7 @@ fn task_request_id_is_unique() {
     registry.upsert_task(&first, "running").expect("задача");
     assert_eq!(
         registry
-            .task_by_request("env-a", "install-1", "request-1")
+            .task_by_request("env-a", "install-1", "pi", "request-1")
             .expect("поиск"),
         Some("task-1".to_string())
     );
@@ -348,7 +348,7 @@ fn bogus_schema_with_current_version_is_rejected() {
                  CREATE TABLE tasks (wrong TEXT);
                  CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
                  CREATE TABLE request_ledger (environment_id TEXT);
-                 PRAGMA user_version = 4;",
+                 PRAGMA user_version = 5;",
             )
             .expect("схема");
     }
@@ -462,7 +462,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 4);
+    assert_eq!(registry.schema_version().expect("версия"), 5);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -579,19 +579,19 @@ fn task_lookup_is_scoped_by_installation() {
         .expect("t2");
     assert_eq!(
         registry
-            .task_by_request("env-a", "install-1", "request-1")
+            .task_by_request("env-a", "install-1", "dsh", "request-1")
             .expect("lookup 1"),
         Some("task-1".to_string())
     );
     assert_eq!(
         registry
-            .task_by_request("env-a", "install-2", "request-1")
+            .task_by_request("env-a", "install-2", "dsh", "request-1")
             .expect("lookup 2"),
         Some("task-2".to_string())
     );
     assert_eq!(
         registry
-            .task_by_request("env-a", "install-3", "request-1")
+            .task_by_request("env-a", "install-3", "dsh", "request-1")
             .expect("lookup 3"),
         None
     );
@@ -633,9 +633,8 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("tasks v3");
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
-    assert_eq!(registry.schema_version().expect("версия"), 4);
-    // Backfill: в базе один движок для этой установки (dsh), поэтому бронь
-    // получила engine=dsh и блокирует повтор в новом send-пути.
+    assert_eq!(registry.schema_version().expect("версия"), 5);
+    // Legacy-бронь остаётся wildcard: движок неизвестен, повтор блокируется.
     assert!(
         !registry
             .claim_request_scoped("env-a", "install-1", "", "request-old")
@@ -644,7 +643,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
     assert!(
         !registry
             .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
-            .expect("backfill: повтор dsh блокируется")
+            .expect("legacy: повтор dsh блокируется")
     );
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
@@ -683,6 +682,133 @@ fn legacy_claim_without_engine_blocks_every_engine() {
         registry
             .claim_request_scoped("env-a", "install-1", "dsh", "request-new")
             .expect("новый requestId бронируется")
+    );
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn v3_migration_ambiguous_engines_keep_wildcard() {
+    // Ревью #11: при двух движках (pi и dsh) у одной установки нельзя
+    // присваивать legacy-брони произвольный engine — иначе повтор для второго
+    // движка прошёл бы. Бронь обязана остаться wildcard и блокировать оба.
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 3;
+                 INSERT INTO sessions (identity, environment_id, engine_id, installation_id,
+                                       native_session_id, state)
+                     VALUES ('s3', 'env-a', 'pi', 'install-1', 'native-3', 'running');
+                 DROP TABLE request_ledger;
+                 CREATE TABLE request_ledger (
+                     environment_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL,
+                     request_id TEXT NOT NULL,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     PRIMARY KEY (environment_id, installation_id, request_id));
+                 INSERT INTO request_ledger (environment_id, installation_id, request_id)
+                     VALUES ('env-a', 'install-1', 'request-old');
+                 DROP TABLE tasks;
+                 CREATE TABLE tasks (
+                     task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+                     environment_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                     session_key TEXT NOT NULL REFERENCES sessions(identity),
+                     state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     UNIQUE (environment_id, installation_id, request_id));",
+            )
+            .expect("v3 с двумя движками");
+    }
+    let registry = Registry::open(&path).expect("миграция v3→v4");
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-old")
+            .expect("dsh"),
+        "повтор dsh должен блокироваться"
+    );
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "pi", "request-old")
+            .expect("pi"),
+        "повтор pi должен блокироваться"
+    );
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn tasks_of_two_engines_do_not_conflict() {
+    // Pi и DSH с одинаковыми installation_id/requestId — разные задачи.
+    let registry = Registry::in_memory().expect("реестр");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("окружение");
+    let pi = session("env-a", "native-pi");
+    let dsh = session_with("env-a", "install-1", "native-dsh");
+    registry.upsert_session(&pi, "running").expect("pi");
+    registry.upsert_session(&dsh, "running").expect("dsh");
+    registry
+        .upsert_task(&task_for(&pi, "task-pi", "request-1"), "new")
+        .expect("task pi");
+    registry
+        .upsert_task(&task_for(&dsh, "task-dsh", "request-1"), "new")
+        .expect("task dsh");
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-1", "pi", "request-1")
+            .expect("pi lookup"),
+        Some("task-pi".to_string())
+    );
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-1", "dsh", "request-1")
+            .expect("dsh lookup"),
+        Some("task-dsh".to_string())
+    );
+}
+
+#[test]
+fn v4_tasks_migration_adds_engine() {
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    v2_database(&path);
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "PRAGMA user_version = 4;
+                 DROP TABLE request_ledger;
+                 CREATE TABLE request_ledger (
+                     environment_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL,
+                     engine_id TEXT NOT NULL DEFAULT '',
+                     request_id TEXT NOT NULL,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     PRIMARY KEY (environment_id, installation_id, engine_id, request_id));
+                 DROP TABLE tasks;
+                 CREATE TABLE tasks (
+                     task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+                     environment_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                     session_key TEXT NOT NULL REFERENCES sessions(identity),
+                     state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     UNIQUE (environment_id, installation_id, request_id));
+                 INSERT INTO tasks (task_id, request_id, environment_id, installation_id,
+                                    session_key, state)
+                     VALUES ('task-1', 'request-1', 'env-a', 'install-1', 's1', 'new');",
+            )
+            .expect("v4 tasks");
+    }
+    let registry = Registry::open(&path).expect("миграция v4→v5");
+    assert_eq!(registry.schema_version().expect("версия"), 5);
+    assert_eq!(
+        registry
+            .task_by_request("env-a", "install-1", "dsh", "request-1")
+            .expect("lookup"),
+        Some("task-1".to_string()),
+        "engine задачи восстановлен из sessions"
     );
     std::fs::remove_dir_all(&directory).expect("очистка");
 }

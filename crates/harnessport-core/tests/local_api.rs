@@ -45,6 +45,13 @@ impl TempDir {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&path).expect("tmp");
+        // Core теперь отвергает существующий каталог с доступом группе/другим:
+        // тестовый каталог создаётся как owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
         Self(path)
     }
 }
@@ -247,7 +254,7 @@ async fn creation_fails_closed_when_0600_cannot_be_enforced() {
     assert!(
         error.message.contains("0600")
             || error.message.contains("доступен на запись")
-            || error.message.contains("owner-only"),
+            || error.message.contains("небезопасные права"),
         "{}",
         error.message
     );
@@ -760,22 +767,20 @@ async fn state_dir_with_parent_dir_is_rejected() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn world_writable_existing_state_dir_is_normalized_to_0700() {
+async fn world_writable_existing_state_dir_is_rejected() {
     use std::os::unix::fs::PermissionsExt;
     let directory = TempDir::new();
     let state = directory.0.join("state-0777");
     std::fs::create_dir_all(&state).expect("tmp");
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-    CoreState::new(&state).expect("каталог нормализуется, а не отвергается");
+    let error = CoreState::new(&state).expect_err("мир-записываемый каталог");
+    assert_eq!(error.code, ErrorCode::EngineError);
     let mode = std::fs::metadata(&state)
         .expect("метаданные")
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(
-        mode, 0o700,
-        "права существующего каталога сведены к owner-only"
-    );
+    assert_eq!(mode, 0o777, "права пользовательского каталога не меняются");
 }
 
 #[cfg(unix)]

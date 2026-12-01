@@ -16,6 +16,11 @@ impl TempDir {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&path).expect("tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        }
         Self(path)
     }
 
@@ -105,6 +110,15 @@ fn symlinked_state_ancestor_is_rejected() {
     let real = TempDir::new("anc-real");
     let holder = TempDir::new("anc-holder");
     std::fs::create_dir_all(real.path().join("nested")).expect("nested");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            real.path().join("nested"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("0700");
+    }
     let _auth = CoreAuth::load_or_create(&real.path().join("nested")).expect("auth");
 
     // Промежуточный компонент пути — симлинк.

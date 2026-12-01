@@ -305,6 +305,12 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).expect("tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                .expect("0700");
+        }
         let state = crate::state_dir::StateDir::open(&directory).expect("state dir");
 
         let mut writer_called = false;

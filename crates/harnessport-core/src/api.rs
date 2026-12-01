@@ -39,7 +39,30 @@ pub struct CoreState {
     /// Авторизация.
     pub auth: Arc<CoreAuth>,
     /// Закреплённый дескриптор каталога состояния (anchored SQLite).
-    _state_guard: Option<Arc<crate::state_dir::StateDir>>,
+    _state_guard: Option<StateAnchor>,
+}
+
+/// Unix держит каталог открытым; Windows — без fd, путь обычный.
+#[cfg(unix)]
+type StateAnchor = Arc<crate::state_dir::StateDir>;
+#[cfg(not(unix))]
+type StateAnchor = ();
+
+/// Каталог состояния → (путь к SQLite, закреплённый дескриптор).
+#[cfg(unix)]
+fn open_state_anchor(
+    state_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
+    let directory = crate::state_dir::StateDir::open(state_dir)?;
+    let path = directory.anchored_path("registry.sqlite");
+    Ok((path, Arc::new(directory)))
+}
+
+#[cfg(not(unix))]
+fn open_state_anchor(
+    state_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
+    Ok((state_dir.join("registry.sqlite"), ()))
 }
 
 impl CoreState {
@@ -57,8 +80,7 @@ impl CoreState {
         // подмена entry в родителе между проверкой и open не срабатывает.
         // Остаётся: symlink самого файла проверяется lstat-ом ниже, а предки
         // должны быть доверенными (см. threat model в state_dir.rs).
-        let state_guard = crate::state_dir::StateDir::open(state_dir)?;
-        let registry_path = state_guard.anchored_path("registry.sqlite");
+        let (registry_path, state_guard) = open_state_anchor(state_dir)?;
         // Листовая подмена файла симлинком: отказ до открытия SQLite.
         if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
             if metadata.file_type().is_symlink() {
@@ -84,7 +106,7 @@ impl CoreState {
             requests: Arc::new(Mutex::new(RequestLedger::new())),
             adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
             auth: Arc::new(auth),
-            _state_guard: Some(Arc::new(state_guard)),
+            _state_guard: Some(state_guard),
         })
     }
 
@@ -140,12 +162,21 @@ impl CoreState {
                 return Ok(false);
             }
         }
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = match tokio::task::spawn_blocking(move || {
             let registry = registry.lock().expect("registry");
             registry.claim_request(&environment, &installation, &request)
         })
         .await
-        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // JoinError: задача не выполнилась — RAM-бронь снимаем, иначе
+                // восстановление даст ложный «уже принят» без записи в SQLite.
+                let mut ledger = requests.lock().expect("requests");
+                let _ = ledger.release(&key);
+                return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
+            }
+        };
         match outcome {
             Ok(true) => Ok(true),
             Ok(false) => Ok(false),
