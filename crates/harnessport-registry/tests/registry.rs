@@ -348,7 +348,7 @@ fn bogus_schema_with_current_version_is_rejected() {
                  CREATE TABLE tasks (wrong TEXT);
                  CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
                  CREATE TABLE request_ledger (environment_id TEXT);
-                 PRAGMA user_version = 5;",
+                 PRAGMA user_version = 7;",
             )
             .expect("схема");
     }
@@ -890,4 +890,91 @@ fn expired_lease_takeover_fences_old_owner() {
             .mark_dispatched_scoped("env-a", "install-1", "dsh", "request-lease", "owner-b")
             .expect("owner-b mark")
     );
+}
+
+#[test]
+fn concurrent_openers_do_not_rerun_migrations() {
+    // Четыре потока открывают одну БД: версия читается под write-lock, шаг
+    // миграции не повторяется (иначе был бы duplicate column / stale v6).
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    {
+        // v6-база без lease-колонок: миграция v6→v7 должна пройти ровно один раз.
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE environments (id TEXT PRIMARY KEY, host_os TEXT NOT NULL,
+                     kind TEXT NOT NULL, locator TEXT NOT NULL, state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+                 CREATE TABLE sessions (identity TEXT PRIMARY KEY, environment_id TEXT NOT NULL,
+                     engine_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                     native_session_id TEXT NOT NULL, project_id TEXT, state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+                 CREATE TABLE request_ledger (environment_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL, engine_id TEXT NOT NULL DEFAULT '',
+                     request_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'dispatched',
+                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     PRIMARY KEY (environment_id, installation_id, engine_id, request_id));
+                 CREATE TABLE tasks (task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+                     environment_id TEXT NOT NULL, installation_id TEXT NOT NULL,
+                     engine_id TEXT NOT NULL, session_key TEXT NOT NULL, state TEXT NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     UNIQUE (environment_id, installation_id, engine_id, request_id));
+                 CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+                 PRAGMA user_version = 6;",
+            )
+            .expect("v6");
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                Registry::open(&path).map(|registry| registry.schema_version().expect("версия"))
+            })
+        })
+        .collect();
+    for handle in handles {
+        let version = handle
+            .join()
+            .expect("поток")
+            .expect("открытие не должно падать");
+        assert_eq!(version, 7, "все открытия видят актуальную версию");
+    }
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn failed_verification_does_not_stamp_version() {
+    // Схема不具备 обязательных колонок, но version=7: verify падает, штамп
+    // не должен остаться/смениться (проверяем, что база не помечена как валидная).
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "CREATE TABLE sessions (identity TEXT PRIMARY KEY);
+                 CREATE TABLE tasks (wrong TEXT);
+                 CREATE TABLE event_cursors (stream_id TEXT PRIMARY KEY);
+                 CREATE TABLE request_ledger (environment_id TEXT);
+                 PRAGMA user_version = 6;",
+            )
+            .expect("схема");
+    }
+    let error = Registry::open(&path).expect_err("verify обязан упасть");
+    assert!(
+        matches!(error, harnessport_registry::RegistryError::SchemaInvalid(_)),
+        "ожидалась SchemaInvalid: {error:?}"
+    );
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("версия");
+    assert_eq!(version, 6, "неудачная проверка не штампует новую версию");
+    std::fs::remove_dir_all(&directory).expect("очистка");
 }

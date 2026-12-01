@@ -58,24 +58,36 @@ pub struct Registry {
     connection: Connection,
 }
 
+/// Прагмы соединения, которые нельзя менять внутри транзакции.
+fn registry_prepare(connection: &Connection) -> Result<(), RegistryError> {
+    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
 impl Registry {
     /// Открывает (или создаёт) реестр в файле и применяет схему.
+    ///
+    /// Версия читается под `BEGIN IMMEDIATE`: параллельный opener не увидит
+    /// устаревшую версию и не повторит шаг миграции. Проверка схемы идёт до
+    /// штампа `user_version` и до COMMIT, поэтому неудачная проверка не
+    /// оставляет базу помеченной новой версией.
     pub fn open(path: &Path) -> Result<Self, RegistryError> {
         let connection = Connection::open(path)?;
+        // Ждём чужую write-транзакцию вместо мгновенного SQLITE_BUSY.
+        connection.busy_timeout(std::time::Duration::from_secs(10))?;
+        registry_prepare(&connection)?;
         let registry = Self { connection };
-        let found: i64 = registry
-            .connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if found > SCHEMA_VERSION {
-            // Fail-closed: не трогаем БД, которую писал более новый Core.
-            return Err(RegistryError::Incompatible { found });
-        }
-        registry.migrate()?;
-        if found > 0 && found < SCHEMA_VERSION {
-            // Все шаги и user_version — в одной транзакции: прерывание
-            // процесса не оставит промежуточную схему.
-            registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
-            let upgrade = (|| -> Result<(), RegistryError> {
+        registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let opened = (|| -> Result<(), RegistryError> {
+            let found: i64 = registry
+                .connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if found > SCHEMA_VERSION {
+                // Fail-closed: не трогаем БД, которую писал более новый Core.
+                return Err(RegistryError::Incompatible { found });
+            }
+            registry.migrate()?;
+            if found > 0 && found < SCHEMA_VERSION {
                 if found < 4 {
                     registry.migrate_request_ledger_engine()?;
                 }
@@ -88,24 +100,21 @@ impl Registry {
                 if found < 7 {
                     registry.migrate_ledger_lease()?;
                 }
-                registry
-                    .connection
-                    .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-                Ok(())
-            })();
-            match upgrade {
-                Ok(()) => registry.connection.execute_batch("COMMIT;")?,
-                Err(error) => {
-                    let _ = registry.connection.execute_batch("ROLLBACK;");
-                    return Err(error);
-                }
             }
-        } else {
+            // Сначала проверяем, только потом штампуем версию.
+            registry.verify_schema()?;
             registry
                 .connection
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            Ok(())
+        })();
+        match opened {
+            Ok(()) => registry.connection.execute_batch("COMMIT;")?,
+            Err(error) => {
+                let _ = registry.connection.execute_batch("ROLLBACK;");
+                return Err(error);
+            }
         }
-        registry.verify_schema()?;
         Ok(registry)
     }
 
@@ -130,7 +139,6 @@ impl Registry {
     fn migrate(&self) -> Result<(), RegistryError> {
         self.connection.execute_batch(
             r#"
-            PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS environments (
