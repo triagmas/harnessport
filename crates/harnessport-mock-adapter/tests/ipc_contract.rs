@@ -974,3 +974,106 @@ async fn pending_claim_after_cancellation_is_retryable() {
     adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[tokio::test]
+async fn cancelled_caller_leaves_pending_not_dispatched() {
+    // Вызывающего отменяют на границе claim → dispatch (задача брони ждёт
+    // реестр). Строка обязана остаться pending: отправки не было, повтор
+    // должен отправить, а не вернуть outcome_unknown.
+    let directory = std::env::temp_dir().join(format!("dedupe-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    let session = session_for("mock");
+    let adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let adapter = std::sync::Arc::new(tokio::sync::Mutex::new(adapter));
+
+    // Держим реестр: claim-задача встаёт на блокировке, вызывающий отменяется.
+    let registry = std::sync::Arc::clone(&state.registry);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let guard = registry.lock().expect("registry");
+        locked_tx.send(()).expect("signal");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(guard);
+    });
+    locked_rx.recv().expect("реестр занят");
+
+    let sender = tokio::spawn({
+        let adapter = std::sync::Arc::clone(&adapter);
+        let session = session.clone();
+        async move {
+            let mut adapter = adapter.lock().await;
+            adapter
+                .send_message(session, "раз".to_string(), "req-cancel-send".to_string())
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    sender.abort();
+    let _ = sender.await;
+    holder.join().expect("holder");
+
+    let mut status = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(connection) = rusqlite::Connection::open(directory.join("registry.sqlite")) {
+            if let Ok(found) = connection.query_row(
+                "SELECT status FROM request_ledger
+                 WHERE environment_id = 'env-mock' AND installation_id = 'mock-install'
+                   AND engine_id = 'mock' AND request_id = 'req-cancel-send'",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                status = found;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!status.is_empty(), "бронь должна появиться после claim");
+    assert_eq!(
+        status, "pending",
+        "отмена до отправки не должна оставлять dispatched"
+    );
+
+    // Повтор: pending означает «не отправлено» — отправка проходит.
+    let mut adapter = adapter.lock().await;
+    let retry = adapter
+        .send_message(
+            session.clone(),
+            "раз".to_string(),
+            "req-cancel-send".to_string(),
+        )
+        .await
+        .expect("ретрай");
+    assert_eq!(
+        retry.get("accepted").and_then(|v| v.as_bool()),
+        Some(true),
+        "pending-бронь ретраебельна: {retry:?}"
+    );
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(count.as_u64(), Some(1), "ровно одна отправка");
+    let repeat = adapter
+        .send_message(session, "два".to_string(), "req-cancel-send".to_string())
+        .await
+        .expect("повтор");
+    assert_eq!(
+        repeat.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "после отправки повтор запрещён: {repeat:?}"
+    );
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}

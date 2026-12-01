@@ -611,9 +611,8 @@ impl PluginPort for ProcessAdapter {
             session.installation.engine_id.as_str(),
             request_id.as_str(),
         );
-        // Durable claim идёт первым: SQLite решает, первичен ли запрос, и
-        // только победитель занимает RAM. Если future отменят, задачa в
-        // blocking pool доиграет; RAM-бронь при ошибке БД не остаётся.
+        // Бронь-допуск (pending): отправка ещё не началась. Если вызывающего
+        // отменят здесь, строка останется pending и повтор безопасен.
         if let Some(durable) = &self.durable {
             let (environment, installation, engine, request) = (
                 session.installation.environment_id.as_str().to_string(),
@@ -622,20 +621,9 @@ impl PluginPort for ProcessAdapter {
                 request_id.clone(),
             );
             let registry = Arc::clone(durable);
-            let (claim_env, claim_install, claim_engine, claim_request) = (
-                environment.clone(),
-                installation.clone(),
-                engine.clone(),
-                request.clone(),
-            );
             let claimed = tokio::task::spawn_blocking(move || {
                 let registry = registry.lock().expect("registry");
-                registry.claim_send_scoped(
-                    &claim_env,
-                    &claim_install,
-                    &claim_engine,
-                    &claim_request,
-                )
+                registry.claim_send_scoped(&environment, &installation, &engine, &request)
             })
             .await;
             match claimed {
@@ -654,47 +642,81 @@ impl PluginPort for ProcessAdapter {
                     return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
                 }
             }
-            // Начало отправки фиксируется синхронно и без await до call_raw:
-            // отмена future между claim и send не должна оставить dispatched
-            // без реальной отправки. Отмена до этой точки оставляет pending,
-            // и повтор безопасно отправляется заново.
-            {
+        }
+
+        // Отправку владеет отдельная задача: mark dispatched, RAM-бронь и IPC
+        // не зависят от того, дождётся ли вызывающий. Отмена вызывающего после
+        // этой точки не оставляет dispatched без реальной отправки — задача
+        // доиграет sendMessage сама.
+        let Some(process) = self.process.take() else {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "адаптер остановлен",
+            ));
+        };
+        let ledger = Arc::clone(&self.ledger);
+        let durable = self.durable.clone();
+        let params = serde_json::json!({
+            "sessionRef": session,
+            "text": text,
+            "requestId": request_id,
+        });
+        let request_scope = RequestScope::for_session(&session).with_request_id(request_id.clone());
+        let key = request_key;
+        let ids = (
+            session.installation.environment_id.as_str().to_string(),
+            session.installation.installation_id.clone(),
+            session.installation.engine_id.clone(),
+            request_id,
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (environment, installation, engine, request) = ids;
+            if let Some(durable) = &durable {
                 let registry = durable.lock().expect("registry");
-                registry
-                    .mark_dispatched_scoped(&environment, &installation, &engine, &request)
-                    .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+                let marked =
+                    registry.mark_dispatched_scoped(&environment, &installation, &engine, &request);
+                if let Err(error) = marked {
+                    let _ = sender.send((
+                        Err(PortError::new(ErrorCode::EngineError, error.to_string())),
+                        process,
+                    ));
+                    return;
+                }
             }
-        }
-
-        // RAM-бронь: быстрый путь и защита от гонки внутри процесса. При
-        // durable Some запись в SQLite уже сделана, поэтому здесь только
-        // отмечаем запрос (false означает, что параллельный вызов успел раньше).
-        let mut ledger = self.ledger.lock().await;
-        let memory_known = !ledger.claim(&request_key);
-        drop(ledger);
-        if memory_known {
-            return Ok(serde_json::json!({
-                "deduplicated": true,
-                "status": "outcome_unknown",
-                "requestId": request_id,
-            }));
-        }
-
-        let result = self
-            .call_raw(
-                "sendMessage",
-                serde_json::json!({
-                    "sessionRef": session,
-                    "text": text,
-                    "requestId": request_id,
-                }),
-                Some(RequestScope::for_session(&session).with_request_id(request_id.clone())),
-            )
-            .await;
+            let mut ledger = ledger.lock().await;
+            let memory_known = !ledger.claim(&key);
+            drop(ledger);
+            if memory_known {
+                let _ = sender.send((
+                    Ok(serde_json::json!({
+                        "deduplicated": true,
+                        "status": "outcome_unknown",
+                        "requestId": request,
+                    })),
+                    process,
+                ));
+                return;
+            }
+            let mut process = process;
+            let result = process
+                .call_scoped("sendMessage", params, Some(request_scope))
+                .await;
+            let _ = sender.send((result, process));
+        });
         // Бронь НЕ снимается: при неопределённой ошибке IPC неизвестно, дошло ли
         // сообщение до движка. Повтор с тем же requestId вернёт deduplicated,
         // а не отправит второй prompt в нативную сессию.
-        result
+        match receiver.await {
+            Ok((result, process)) => {
+                self.process = Some(process);
+                result
+            }
+            Err(_) => Err(PortError::new(
+                ErrorCode::Disconnected,
+                "отправка не завершилась: задача адаптера остановлена",
+            )),
+        }
     }
 
     async fn shutdown(&mut self) {
