@@ -74,7 +74,7 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
         },
         "then": {
             "properties": {
-                "engine": { "type": "string", "minLength": 1 }
+                "engine": { "type": "string", "minLength": 1, "pattern": "\\S" }
             },
             "required": ["engine"]
         }

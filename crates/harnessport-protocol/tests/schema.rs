@@ -32,20 +32,67 @@ fn schema_snapshot_matches_committed_files() {
 }
 
 #[test]
-fn plugin_manifest_schema_requires_engine_for_engine_adapter() {
-    // Схема и validate() не должны расходиться: EngineAdapter без engine
-    // отвергается и контрактом, и runtime.
+fn plugin_manifest_schema_and_runtime_agree_on_engine() {
+    // Один и тот же набор манифестов прогоняется через JSON Schema и через
+    // PluginManifest::validate(): результаты обязаны совпадать.
+    use harnessport_protocol::ipc::PluginManifest;
+
     let directory = repository_root().join("sdk").join("schema").join("v1");
-    let text = std::fs::read_to_string(directory.join("plugin-manifest.json")).expect("схема");
-    let schema: serde_json::Value = serde_json::from_str(&text).expect("json");
-    let all_of = schema["allOf"].as_array().expect("allOf");
-    let condition = all_of
-        .iter()
-        .find(|rule| rule["if"]["properties"]["kind"]["const"] == "engine-adapter")
-        .expect("условие для engine-adapter");
-    assert_eq!(condition["then"]["required"], serde_json::json!(["engine"]));
-    assert_eq!(
-        condition["then"]["properties"]["engine"]["minLength"],
-        serde_json::json!(1)
+    let schema_text =
+        std::fs::read_to_string(directory.join("plugin-manifest.json")).expect("схема");
+    let schema: serde_json::Value = serde_json::from_str(&schema_text).expect("json");
+    let validator = jsonschema::validator_for(&schema).expect("схема валидна");
+
+    let base = serde_json::json!({
+        "id": "harnessport-test",
+        "kind": "engine-adapter",
+        "version": "0.1.0",
+        "sdk_api": harnessport_protocol::ipc::SDK_API_VERSION,
+        "entry": ["adapter"],
+        "permissions": ["session.read"]
+    });
+    let cases: [(&str, serde_json::Value, bool); 5] = [
+        ("без engine", serde_json::Value::Null, false),
+        ("engine = null", serde_json::Value::Null, false),
+        ("engine = пустая строка", serde_json::json!(""), false),
+        ("engine = пробелы", serde_json::json!("   "), false),
+        ("engine = dsh", serde_json::json!("dsh"), true),
+    ];
+    for (label, engine, expected_ok) in cases {
+        let mut manifest = base.clone();
+        if label != "без engine" {
+            manifest["engine"] = engine;
+        }
+        let schema_ok = validator.is_valid(&manifest);
+        let runtime_ok = serde_json::from_value::<PluginManifest>(manifest.clone())
+            .map(|parsed| parsed.validate().is_ok())
+            .unwrap_or(false);
+        assert_eq!(
+            schema_ok, runtime_ok,
+            "{label}: схема={schema_ok}, runtime={runtime_ok}"
+        );
+        assert_eq!(
+            schema_ok, expected_ok,
+            "{label}: ожидалось {expected_ok}, получено схема={schema_ok}"
+        );
+    }
+
+    // RuntimeProvider без engine допустим и в схеме, и в runtime.
+    let provider = serde_json::json!({
+        "id": "harnessport-runtime",
+        "kind": "runtime-provider",
+        "version": "0.1.0",
+        "sdk_api": harnessport_protocol::ipc::SDK_API_VERSION,
+        "entry": ["provider"],
+        "permissions": []
+    });
+    assert!(
+        validator.is_valid(&provider),
+        "схема: RuntimeProvider без engine"
     );
+    let parsed: PluginManifest =
+        serde_json::from_value(provider).expect("RuntimeProvider десериализуется");
+    parsed
+        .validate()
+        .expect("runtime: RuntimeProvider без engine");
 }
