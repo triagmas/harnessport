@@ -1050,12 +1050,13 @@ fn http_wildcard_and_scoped_claim_cannot_both_win() {
 
 #[test]
 fn wildcard_and_scoped_claims_race_with_real_overlap() {
-    // Оба порядка: HTTP первым и dsh первым. На каждый раунд свой requestId,
-    // потоки стартуют по барьеру, каждый со своим соединением. Ровно одна
-    // бронь и ровно одна строка; оба false недопустимы.
+    // Оба порядка реально различаются: порядок spawn и задержка смещают
+    // победителя. На каждый раунд свой requestId; XOR и одна строка в ledger.
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
     Registry::open(&path).expect("инициализация");
+    let mut http_wins = 0;
+    let mut scoped_wins = 0;
     for round in 0..20 {
         for http_first in [true, false] {
             let request = format!("request-race-{round}-{http_first}");
@@ -1066,27 +1067,54 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
             let scoped_request = request.clone();
             let http_barrier = std::sync::Arc::clone(&barrier);
             let scoped_barrier = std::sync::Arc::clone(&barrier);
-            let http = std::thread::spawn(move || {
+            // Порядок запуска и задержка делают итерации не эквивалентными.
+            let (http_delay, scoped_delay) = if http_first { (0_u64, 3_u64) } else { (3, 0) };
+            let spawn_http = move || {
                 let registry = Registry::open(&http_path).expect("conn http");
                 http_barrier.wait();
+                if http_delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(http_delay));
+                }
                 registry
                     .claim_request_scoped("env-a", "install-1", "", &http_request)
                     .expect("http")
-            });
-            let scoped = std::thread::spawn(move || {
+            };
+            let spawn_scoped = move || {
                 let registry = Registry::open(&scoped_path).expect("conn scoped");
                 scoped_barrier.wait();
+                if scoped_delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(scoped_delay));
+                }
                 registry
                     .claim_send_scoped("env-a", "install-1", "dsh", &scoped_request, "owner", 60)
                     .expect("scoped")
-            });
-            let http_won = http.join().expect("http join");
-            let scoped_won = scoped.join().expect("scoped join");
-            let _ = http_first;
+            };
+            let (http_won, scoped_won) = if http_first {
+                let http = std::thread::spawn(spawn_http);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let scoped = std::thread::spawn(spawn_scoped);
+                (
+                    http.join().expect("http join"),
+                    scoped.join().expect("scoped join"),
+                )
+            } else {
+                let scoped = std::thread::spawn(spawn_scoped);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let http = std::thread::spawn(spawn_http);
+                (
+                    http.join().expect("http join"),
+                    scoped.join().expect("scoped join"),
+                )
+            };
             assert!(
                 http_won ^ scoped_won,
                 "round {round} http_first={http_first}: ожидался XOR, got http={http_won} scoped={scoped_won}"
             );
+            if http_won {
+                http_wins += 1;
+            } else {
+                scoped_wins += 1;
+            }
             let connection = rusqlite::Connection::open(&path).expect("conn count");
             let rows: i64 = connection
                 .query_row(
@@ -1100,5 +1128,11 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
             assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
         }
     }
+    // Оба порядка действительно исполнялись: побеждали обе стороны.
+    assert!(http_wins > 0, "HTTP-бронь ни разу не выиграла: {http_wins}");
+    assert!(
+        scoped_wins > 0,
+        "scoped-бронь ни разу не выиграла: {scoped_wins}"
+    );
     std::fs::remove_dir_all(&directory).expect("очистка");
 }

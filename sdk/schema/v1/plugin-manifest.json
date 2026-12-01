@@ -59,10 +59,12 @@
       "items": {
         "type": "string"
       },
+      "minItems": 1,
       "type": "array"
     },
     "id": {
       "description": "Идентификатор плагина (`harnessport-pi`).",
+      "pattern": "\\S",
       "type": "string"
     },
     "kind": {
@@ -73,16 +75,28 @@
       "default": [],
       "description": "Запрошенные разрешения.",
       "items": {
+        "enum": [
+          "session.read",
+          "session.send",
+          "session.watch",
+          "history.read",
+          "tool.observe",
+          "tool.provide",
+          "task.control",
+          "events.subscribe"
+        ],
         "type": "string"
       },
       "type": "array"
     },
     "sdk_api": {
+      "const": "1",
       "description": "Версия SDK-контракта.",
       "type": "string"
     },
     "version": {
       "description": "Версия плагина.",
+      "pattern": "\\S",
       "type": "string"
     }
   },

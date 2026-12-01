@@ -67,6 +67,18 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
     let mut manifest = to_value(schemars::schema_for!(crate::ipc::PluginManifest));
     // Runtime требует engine у EngineAdapter: схема выражает то же условие,
     // чтобы контракт и validate() не расходились.
+    // Выразимые в схеме семантические правила validate(): непустые id/entry,
+    // фиксированный sdkApi и закрытый список permissions.
+    manifest["properties"]["id"]["pattern"] = serde_json::json!("\\S");
+    manifest["properties"]["version"]["pattern"] = serde_json::json!("\\S");
+    manifest["properties"]["entry"]["minItems"] = serde_json::json!(1);
+    manifest["properties"]["sdk_api"]["const"] = serde_json::json!(crate::ipc::SDK_API_VERSION);
+    manifest["properties"]["permissions"]["items"]["enum"] = serde_json::json!(
+        crate::ipc::KNOWN_PERMISSIONS
+            .iter()
+            .map(|value| serde_json::Value::String((*value).to_string()))
+            .collect::<Vec<_>>()
+    );
     manifest["allOf"] = serde_json::json!([{
         "if": {
             "properties": { "kind": { "const": "engine-adapter" } },

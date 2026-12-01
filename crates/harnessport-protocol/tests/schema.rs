@@ -77,6 +77,37 @@ fn plugin_manifest_schema_and_runtime_agree_on_engine() {
         );
     }
 
+    // Остальные выразимые правила: пустой id/version, пустой entry, чужой
+    // sdkApi, неизвестный permission — обе стороны обязаны отвергнуть.
+    let mut invalid_cases: Vec<(&str, serde_json::Value)> = vec![
+        ("пустой id", serde_json::json!("")),
+        ("id = пробелы", serde_json::json!("   ")),
+        ("пустая version", serde_json::json!("")),
+        ("пустой entry", serde_json::json!([])),
+        ("sdk_api = 999", serde_json::json!("999")),
+        (
+            "неизвестный permission",
+            serde_json::json!(["unknown.permission"]),
+        ),
+    ];
+    for (label, value) in invalid_cases.drain(..) {
+        let mut manifest = base.clone();
+        manifest["engine"] = serde_json::json!("dsh");
+        match label {
+            "пустой id" | "id = пробелы" => manifest["id"] = value,
+            "пустая version" => manifest["version"] = value,
+            "пустой entry" => manifest["entry"] = value,
+            "sdk_api = 999" => manifest["sdk_api"] = value,
+            _ => manifest["permissions"] = value,
+        }
+        let schema_ok = validator.is_valid(&manifest);
+        let runtime_ok = serde_json::from_value::<PluginManifest>(manifest)
+            .map(|parsed| parsed.validate().is_ok())
+            .unwrap_or(false);
+        assert!(!schema_ok, "{label}: схема обязана отвергнуть");
+        assert_eq!(schema_ok, runtime_ok, "{label}: схема и runtime расходятся");
+    }
+
     // RuntimeProvider без engine допустим и в схеме, и в runtime.
     let provider = serde_json::json!({
         "id": "harnessport-runtime",
