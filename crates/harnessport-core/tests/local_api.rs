@@ -836,3 +836,27 @@ fn state_dir_path_swap_is_detected() {
     let error = state.verify_same_inode().expect_err("подмена обнаружена");
     assert!(error.message.contains("подменён"), "{error:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn anchored_registry_file_swap_is_detected() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new();
+    let state_path = directory.0.join("state-file-swap");
+    std::fs::create_dir_all(&state_path).expect("tmp");
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let state = harnessport_core::state_dir::StateDir::open(&state_path).expect("state");
+    let file = state
+        .open_file_anchored("registry.sqlite")
+        .expect("файл через dirfd");
+    state
+        .verify_file_same_inode(&file, "registry.sqlite")
+        .expect("тот же файл");
+    // Подмена: удаляем и создаём другой файл с тем же именем.
+    std::fs::remove_file(state_path.join("registry.sqlite")).expect("remove");
+    std::fs::write(state_path.join("registry.sqlite"), b"not a db").expect("write");
+    let error = state
+        .verify_file_same_inode(&file, "registry.sqlite")
+        .expect_err("подмена обнаружена");
+    assert!(error.message.contains("подменён"), "{error:?}");
+}

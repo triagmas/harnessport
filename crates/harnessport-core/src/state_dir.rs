@@ -156,6 +156,57 @@ impl StateDir {
         }
     }
 
+    /// Открывает (или создаёт) файл внутри проверенного каталога без symlink.
+    ///
+    /// Возвращает дескриптор для последующей сверки inode. Пригодится там, где
+    /// нет `/proc/self/fd`: SQLite откроет путь сам, и мы проверим, что это тот
+    /// же файл, который создали мы.
+    pub fn open_file_anchored(&self, name: &str) -> Result<std::fs::File, PortError> {
+        let c_name = std::ffi::CString::new(name)
+            .map_err(|_| PortError::new(ErrorCode::EngineError, "имя файла состояния с NUL"))?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd,
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("openat {}: {}", name, std::io::Error::last_os_error()),
+            ));
+        }
+        use std::os::unix::io::FromRawFd;
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Сверяет inode файла, который SQLite открыл по пути, с нашим fd.
+    pub fn verify_file_same_inode(
+        &self,
+        file: &std::fs::File,
+        name: &str,
+    ) -> Result<(), PortError> {
+        use std::os::unix::fs::MetadataExt;
+        let ours = file.metadata().map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("fstat {name}: {error}"))
+        })?;
+        let at_path = std::fs::metadata(self.path.join(name)).map_err(|error| {
+            PortError::new(
+                ErrorCode::EngineError,
+                format!("{name} недоступен по пути: {error}"),
+            )
+        })?;
+        if ours.dev() != at_path.dev() || ours.ino() != at_path.ino() {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("{name} подменён после открытия"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Проверяет, что путь всё ещё указывает на открытый каталог.
     ///
     /// Нужно там, где нет `/proc/self/fd` (macOS/BSD): путь резолвится заново,

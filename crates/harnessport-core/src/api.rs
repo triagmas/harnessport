@@ -125,15 +125,18 @@ impl CoreState {
                 ));
             }
         }
-        // На не-Linux путь резолвится заново: убеждаемся, что каталог не
-        // подменили между open и открытием SQLite.
+        // На не-Linux путь резолвится заново. Создаём файл через проверенный
+        // dirfd, открываем SQLite по пути и сверяем inode: подмена предка до
+        // открытия SQLite обнаруживается. Окно после сверки остаётся — SQLite
+        // не принимает fd, поэтому это сужение, а не полная привязка.
         #[cfg(not(target_os = "linux"))]
-        {
-            match &state_guard {
-                Some(directory) => directory.verify_same_inode()?,
-                None => {}
+        let anchored_file = match &state_guard {
+            Some(directory) => {
+                directory.verify_same_inode()?;
+                Some(directory.open_file_anchored("registry.sqlite")?)
             }
-        }
+            None => None,
+        };
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
@@ -143,6 +146,10 @@ impl CoreState {
             };
             PortError::new(code, error.to_string())
         })?;
+        #[cfg(not(target_os = "linux"))]
+        if let (Some(directory), Some(file)) = (&state_guard, &anchored_file) {
+            directory.verify_file_same_inode(file, "registry.sqlite")?;
+        }
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
