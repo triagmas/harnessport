@@ -60,7 +60,10 @@ pub struct Registry {
 
 /// Прагмы соединения, которые нельзя менять внутри транзакции.
 fn registry_prepare(connection: &Connection) -> Result<(), RegistryError> {
-    connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    // Core не меняет journal_mode базы: WAL — свойство файла, и его смена
+    // изменила бы чужую (в том числе более новую) БД до проверки версии.
+    // Режим остаётся таким, каким его создал владелец.
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
 
@@ -770,43 +773,54 @@ impl Registry {
                 "request scope: пустые environment_id/installation_id".to_string(),
             ));
         }
-        // Legacy-бронь (engine='') не знает движка: она должна блокировать
-        // любой, иначе апгрейд потерял бы at-most-once для старых requestId.
-        // Обратная цена — возможная ложная дедупликация для таких строк;
-        // она безопаснее повторной отправки в нативную сессию.
-        // Бронь без движка (engine='') блокирует любой движок; запрос без
-        // движка (HTTP) блокируется любой бронью того же requestId.
-        let already: bool = if engine_id.is_empty() {
-            self.connection.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM request_ledger
-                     WHERE environment_id = ?1 AND installation_id = ?2
-                       AND request_id = ?3
-                 )",
-                params![environment_id, installation_id, request_id],
-                |row| row.get(0),
-            )?
-        } else {
-            self.connection.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM request_ledger
-                     WHERE environment_id = ?1 AND installation_id = ?2
-                       AND request_id = ?3 AND engine_id IN ('', ?4)
-                 )",
-                params![environment_id, installation_id, request_id, engine_id],
-                |row| row.get(0),
-            )?
-        };
-        if already {
-            return Ok(false);
+        // Проверка и вставка — в одной write-транзакции: иначе HTTP wildcard
+        // и engine-scoped бронь могли обе пройти проверку на двух соединениях.
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<bool, RegistryError> {
+            // Бронь без движка (engine='') блокирует любой движок; запрос без
+            // движка (HTTP) блокируется любой бронью того же requestId.
+            let already: bool = if engine_id.is_empty() {
+                self.connection.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM request_ledger
+                         WHERE environment_id = ?1 AND installation_id = ?2
+                           AND request_id = ?3
+                     )",
+                    params![environment_id, installation_id, request_id],
+                    |row| row.get(0),
+                )?
+            } else {
+                self.connection.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM request_ledger
+                         WHERE environment_id = ?1 AND installation_id = ?2
+                           AND request_id = ?3 AND engine_id IN ('', ?4)
+                     )",
+                    params![environment_id, installation_id, request_id, engine_id],
+                    |row| row.get(0),
+                )?
+            };
+            if already {
+                return Ok(false);
+            }
+            let changed = self.connection.execute(
+                "INSERT OR IGNORE INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![environment_id, installation_id, engine_id, request_id],
+            )?;
+            Ok(changed == 1)
+        })();
+        match outcome {
+            Ok(result) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
         }
-        let changed = self.connection.execute(
-            "INSERT OR IGNORE INTO request_ledger
-                 (environment_id, installation_id, engine_id, request_id)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![environment_id, installation_id, engine_id, request_id],
-        )?;
-        Ok(changed == 1)
     }
 
     /// Был ли такой requestId в этой области.

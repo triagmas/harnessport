@@ -125,6 +125,15 @@ impl CoreState {
                 ));
             }
         }
+        // На не-Linux путь резолвится заново: убеждаемся, что каталог не
+        // подменили между open и открытием SQLite.
+        #[cfg(not(target_os = "linux"))]
+        {
+            match &state_guard {
+                Some(directory) => directory.verify_same_inode()?,
+                None => {}
+            }
+        }
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {

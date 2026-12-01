@@ -818,3 +818,21 @@ async fn claim_async_releases_ram_reservation_on_db_error() {
         .expect("повтор после восстановления");
     assert!(accepted, "RAM-бронь не должна пережить ошибку БД");
 }
+
+#[cfg(unix)]
+#[test]
+fn state_dir_path_swap_is_detected() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new();
+    let state_path = directory.0.join("state-swap");
+    std::fs::create_dir_all(&state_path).expect("tmp");
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let state = harnessport_core::state_dir::StateDir::open(&state_path).expect("state");
+    state.verify_same_inode().expect("исходный каталог");
+    // Подмена: старый каталог уводим, на его место кладём новый.
+    std::fs::rename(&state_path, directory.0.join("moved")).expect("rename");
+    std::fs::create_dir_all(&state_path).expect("новый каталог");
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let error = state.verify_same_inode().expect_err("подмена обнаружена");
+    assert!(error.message.contains("подменён"), "{error:?}");
+}

@@ -1015,3 +1015,35 @@ fn newer_database_keeps_its_journal_mode() {
     assert_eq!(version, 99);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
+
+#[test]
+fn http_wildcard_and_scoped_claim_cannot_both_win() {
+    // Два независимых соединения: HTTP (engine='') и dsh-бронь на один
+    // requestId. Транзакции не дают обеим вставкам пройти.
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    let first = Registry::open(&path).expect("соединение 1");
+    let second = Registry::open(&path).expect("соединение 2");
+    let http = first
+        .claim_request_scoped("env-a", "install-1", "", "request-v7")
+        .expect("http");
+    let scoped = second
+        .claim_send_scoped("env-a", "install-1", "dsh", "request-v7", "owner-b", 60)
+        .expect("dsh");
+    assert!(
+        !(http && scoped),
+        "обе брони не могут быть приняты: http={http}, dsh={scoped}"
+    );
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let rows: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM request_ledger
+             WHERE environment_id = 'env-a' AND installation_id = 'install-1'
+               AND request_id = 'request-v7'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(rows, 1, "в ledger ровно одна бронь");
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}

@@ -976,10 +976,11 @@ async fn pending_claim_after_cancellation_is_retryable() {
 }
 
 #[tokio::test]
-async fn cancelled_caller_leaves_pending_not_dispatched() {
+async fn cancelled_caller_recovers_after_lease() {
     // Вызывающего отменяют на границе claim → dispatch (задача брони ждёт
-    // реестр). Строка обязана остаться pending: отправки не было, повтор
-    // должен отправить, а не вернуть outcome_unknown.
+    // реестр). Строка остаётся pending; немедленный повтор получит
+    // deduplicated до истечения lease (eventual recovery, не мгновенный
+    // rollback): guard создаётся только после await claim.
     let directory = std::env::temp_dir().join(format!("dedupe-cancel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     let state = harnessport_core::api::CoreState::new(&directory).expect("Core");

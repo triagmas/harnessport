@@ -119,6 +119,21 @@ impl PluginManifest {
                 "манифест: пустой entry (нужна команда запуска)",
             ));
         }
+        // Engine Adapter обязан назвать движок: иначе fence по manifest.engine
+        // не работает и адаптер примет SessionRef чужого движка.
+        if matches!(self.kind, PluginKind::EngineAdapter)
+            && self
+                .engine
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "манифест: EngineAdapter обязан указать непустой engine",
+            ));
+        }
         // Неизвестное разрешение нельзя «проигнорировать»: это либо опечатка,
         // либо попытка получить больше, чем Core умеет проверять.
         for permission in &self.permissions {

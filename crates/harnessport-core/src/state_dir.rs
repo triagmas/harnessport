@@ -156,6 +156,35 @@ impl StateDir {
         }
     }
 
+    /// Проверяет, что путь всё ещё указывает на открытый каталог.
+    ///
+    /// Нужно там, где нет `/proc/self/fd` (macOS/BSD): путь резолвится заново,
+    /// и подмена предка после `open` иначе осталась бы незамеченной. Сверяем
+    /// dev+ino открытого fd и текущего пути.
+    pub fn verify_same_inode(&self) -> Result<(), PortError> {
+        let mut by_fd: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.fd, &mut by_fd) } != 0 {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "fstat каталога состояния",
+            ));
+        }
+        let metadata = std::fs::metadata(&self.path).map_err(|error| {
+            PortError::new(
+                ErrorCode::EngineError,
+                format!("каталог состояния недоступен по пути: {error}"),
+            )
+        })?;
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != by_fd.st_dev || metadata.ino() != by_fd.st_ino {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "каталог состояния подменён после открытия",
+            ));
+        }
+        Ok(())
+    }
+
     /// Дескриптор каталога.
     pub fn as_raw_fd(&self) -> RawFd {
         self.fd
