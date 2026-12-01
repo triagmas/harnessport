@@ -1045,20 +1045,32 @@ async fn cancelled_caller_leaves_pending_not_dispatched() {
         "отмена до отправки не должна оставлять dispatched"
     );
 
-    // Повтор: pending означает «не отправлено» — отправка проходит.
+    // Повтор: pending означает «не отправлено». Пока lease прежнего владельца
+    // жив, бронь не отдаётся (защита от двух Core); после истечения — отправка.
     let mut adapter = adapter.lock().await;
-    let retry = adapter
-        .send_message(
-            session.clone(),
-            "раз".to_string(),
-            "req-cancel-send".to_string(),
-        )
-        .await
-        .expect("ретрай");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let retry = loop {
+        let attempt = adapter
+            .send_message(
+                session.clone(),
+                "раз".to_string(),
+                "req-cancel-send".to_string(),
+            )
+            .await
+            .expect("ретрай");
+        if attempt.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
+            break attempt;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lease должен истечь и разрешить повтор: {attempt:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(
         retry.get("accepted").and_then(|v| v.as_bool()),
         Some(true),
-        "pending-бронь ретраебельна: {retry:?}"
+        "pending-бронь ретраебельна после lease: {retry:?}"
     );
     let count = adapter
         .call("sendCount", serde_json::json!({}))
@@ -1075,5 +1087,173 @@ async fn cancelled_caller_leaves_pending_not_dispatched() {
         "после отправки повтор запрещён: {repeat:?}"
     );
     adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn history_of_another_engine_is_rejected() {
+    let adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт");
+    let foreign = harnessport_protocol::identity::SessionRef {
+        installation: harnessport_protocol::identity::EngineInstallationRef {
+            environment_id: environment("env-mock"),
+            engine_id: "dsh".to_string(),
+            installation_id: "mock-install".to_string(),
+        },
+        native_session_id: "native-foreign".to_string(),
+        project_id: None,
+    };
+    let mut adapter = adapter.with_policy(
+        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+            "session.read",
+        )]),
+        harnessport_core::grants::GrantStore::new(),
+    );
+    let error = adapter
+        .get_history(foreign)
+        .await
+        .expect_err("чужой движок отклоняется до grant-проверки");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_handoff_cancel_keeps_adapter_connected() {
+    // Отмена вызывающего ПОСЛЕ передачи процесса задаче: отправка доигрывает,
+    // адаптер остаётся рабочим (процесс живёт в общем слоте, не в future).
+    let directory = std::env::temp_dir().join(format!("dedupe-post-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    let session = session_for("mock");
+    let adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let adapter = std::sync::Arc::new(tokio::sync::Mutex::new(adapter));
+    let sender = tokio::spawn({
+        let adapter = std::sync::Arc::clone(&adapter);
+        let session = session.clone();
+        async move {
+            let mut adapter = adapter.lock().await;
+            adapter
+                .send_message(session, "раз".to_string(), "req-post".to_string())
+                .await
+        }
+    });
+    // Ждём dispatched: handoff состоялся, задача владеет отправкой.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(connection) = rusqlite::Connection::open(directory.join("registry.sqlite")) {
+            let dispatched: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM request_ledger
+                     WHERE request_id = 'req-post' AND status = 'dispatched')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if dispatched {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sender.abort();
+    let _ = sender.await;
+
+    // Процесс не убит: адаптер отвечает и отправляет новые запросы.
+    let mut adapter = adapter.lock().await;
+    let mut count = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        count = adapter
+            .call("sendCount", serde_json::json!({}))
+            .await
+            .expect("адаптер жив после отмены")
+            .as_u64()
+            .unwrap_or(0);
+        if count == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(count, 1, "отправка ровно одна");
+    let next = adapter
+        .send_message(session, "два".to_string(), "req-post-2".to_string())
+        .await
+        .expect("новый запрос после отмены");
+    assert_eq!(
+        next.get("accepted").and_then(|v| v.as_bool()),
+        Some(true),
+        "адаптер обязан остаться подключённым: {next:?}"
+    );
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn two_adapters_same_request_send_once() {
+    // Два адаптера (как два Core) на одной БД: lease не даёт отправить дважды.
+    let directory = std::env::temp_dir().join(format!("dedupe-two-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    let session = session_for("mock");
+    let mut first = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер 1")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let mut second = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер 2")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let (a, b) = tokio::join!(
+        first.send_message(session.clone(), "раз".to_string(), "req-two".to_string()),
+        second.send_message(session.clone(), "раз".to_string(), "req-two".to_string()),
+    );
+    let accepted = [&a, &b]
+        .iter()
+        .filter(|r| {
+            r.as_ref()
+                .ok()
+                .and_then(|v| v.get("accepted"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        })
+        .count();
+    assert_eq!(accepted, 1, "ровно один send: {a:?} / {b:?}");
+    let count_a = first
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("count a")
+        .as_u64()
+        .unwrap_or(0);
+    let count_b = second
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("count b")
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(count_a + count_b, 1, "два IPC send недопустимы");
+    first.shutdown().await;
+    second.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }

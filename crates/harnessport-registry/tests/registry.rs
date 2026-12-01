@@ -462,7 +462,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 6);
+    assert_eq!(registry.schema_version().expect("версия"), 7);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -633,7 +633,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("tasks v3");
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
-    assert_eq!(registry.schema_version().expect("версия"), 6);
+    assert_eq!(registry.schema_version().expect("версия"), 7);
     // Legacy-бронь остаётся wildcard: движок неизвестен, повтор блокируется.
     assert!(
         !registry
@@ -802,7 +802,7 @@ fn v4_tasks_migration_adds_engine() {
             .expect("v4 tasks");
     }
     let registry = Registry::open(&path).expect("миграция v4→v5");
-    assert_eq!(registry.schema_version().expect("версия"), 6);
+    assert_eq!(registry.schema_version().expect("версия"), 7);
     assert_eq!(
         registry
             .task_by_request("env-a", "install-1", "dsh", "request-1")
@@ -816,32 +816,78 @@ fn v4_tasks_migration_adds_engine() {
 #[test]
 fn pending_claim_allows_retry_until_dispatch() {
     let registry = Registry::in_memory().expect("реестр");
+    let token = "owner-a";
     assert!(
         registry
-            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending", token, 60)
             .expect("pending")
     );
-    // Отправка ещё не началась (pending): повтор разрешён и переводит в dispatched.
-    assert!(
-        registry
-            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
-            .expect("повтор pending")
-    );
-    // После начала отправки повтор блокируется.
+    // Живая бронь другого владельца не отдаётся: иначе два Core отправят дважды.
     assert!(
         !registry
-            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
+            .claim_send_scoped(
+                "env-a",
+                "install-1",
+                "dsh",
+                "request-pending",
+                "owner-b",
+                60
+            )
+            .expect("owner-b")
+    );
+    // Тот же владелец возобновляет бронь.
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending", token, 60)
+            .expect("owner-a повтор")
+    );
+    // После dispatched повтор запрещён всем.
+    assert!(
+        registry
+            .mark_dispatched_scoped("env-a", "install-1", "dsh", "request-pending", token)
+            .expect("mark")
+    );
+    assert!(
+        !registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending", token, 60)
             .expect("dispatched")
     );
     // Legacy/HTTP-бронь сразу dispatched.
     assert!(
         registry
-            .claim_send_scoped("env-a", "install-1", "dsh", "request-http")
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-http", token, 60)
             .expect("новая")
     );
     assert!(
         !registry
             .claim_request_scoped("env-a", "install-1", "dsh", "request-http")
             .expect("HTTP-бронь блокирует")
+    );
+}
+
+#[test]
+fn expired_lease_takeover_fences_old_owner() {
+    let registry = Registry::in_memory().expect("реестр");
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-lease", "owner-a", 0)
+            .expect("owner-a")
+    );
+    // lease=0 уже истёк: новый владелец забирает бронь.
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-lease", "owner-b", 0)
+            .expect("owner-b takeover")
+    );
+    // Старый владелец больше не может пометить dispatched — отправки не будет.
+    assert!(
+        !registry
+            .mark_dispatched_scoped("env-a", "install-1", "dsh", "request-lease", "owner-a")
+            .expect("fenced")
+    );
+    assert!(
+        registry
+            .mark_dispatched_scoped("env-a", "install-1", "dsh", "request-lease", "owner-b")
+            .expect("owner-b mark")
     );
 }

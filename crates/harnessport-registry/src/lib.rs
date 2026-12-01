@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -71,19 +71,41 @@ impl Registry {
             return Err(RegistryError::Incompatible { found });
         }
         registry.migrate()?;
-        if found > 0 && found < 4 {
-            registry.migrate_request_ledger_engine()?;
-        }
-        if found > 0 && found < 5 {
-            registry.migrate_tasks_engine()?;
-        }
-        if found > 0 && found < 6 {
-            registry.migrate_ledger_status()?;
+        if found > 0 && found < SCHEMA_VERSION {
+            // Все шаги и user_version — в одной транзакции: прерывание
+            // процесса не оставит промежуточную схему.
+            registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
+            let upgrade = (|| -> Result<(), RegistryError> {
+                if found < 4 {
+                    registry.migrate_request_ledger_engine()?;
+                }
+                if found < 5 {
+                    registry.rewrite_tasks_with_engine()?;
+                }
+                if found < 6 {
+                    registry.migrate_ledger_status()?;
+                }
+                if found < 7 {
+                    registry.migrate_ledger_lease()?;
+                }
+                registry
+                    .connection
+                    .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+                Ok(())
+            })();
+            match upgrade {
+                Ok(()) => registry.connection.execute_batch("COMMIT;")?,
+                Err(error) => {
+                    let _ = registry.connection.execute_batch("ROLLBACK;");
+                    return Err(error);
+                }
+            }
+        } else {
+            registry
+                .connection
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
         registry.verify_schema()?;
-        registry
-            .connection
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(registry)
     }
 
@@ -167,10 +189,20 @@ impl Registry {
                 -- pending: бронь есть, отправка ещё не началась (ретрай
                 -- разрешён); dispatched: отправка началась (at-most-once).
                 status          TEXT NOT NULL DEFAULT 'dispatched',
+                owner_token     TEXT NOT NULL DEFAULT '',
+                lease_until     INTEGER NOT NULL DEFAULT 0,
                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
             );
             "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_ledger_lease(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch(
+            "ALTER TABLE request_ledger ADD COLUMN owner_token TEXT NOT NULL DEFAULT '';
+             ALTER TABLE request_ledger ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;",
         )?;
         Ok(())
     }
@@ -185,36 +217,24 @@ impl Registry {
     }
 
     fn migrate_request_ledger_engine(&self) -> Result<(), RegistryError> {
-        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
-        let outcome = (|| -> Result<(), RegistryError> {
-            self.connection.execute_batch(
-                "CREATE TABLE request_ledger_v4 (
-                     environment_id  TEXT NOT NULL,
-                     installation_id TEXT NOT NULL,
-                     engine_id       TEXT NOT NULL DEFAULT '',
-                     request_id      TEXT NOT NULL,
-                     created_at      TEXT NOT NULL DEFAULT (datetime('now')),
-                     PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
-                 );
-                 INSERT INTO request_ledger_v4
-                     (environment_id, installation_id, engine_id, request_id, created_at)
-                     SELECT environment_id, installation_id, '', request_id, created_at
-                     FROM request_ledger;
-                 DROP TABLE request_ledger;
-                 ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
-            )?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                self.connection.execute_batch("COMMIT;")?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = self.connection.execute_batch("ROLLBACK;");
-                Err(error)
-            }
-        }
+        // Без своей транзакции: вызывается внутри общей транзакции open().
+        self.connection.execute_batch(
+            "CREATE TABLE request_ledger_v4 (
+                 environment_id  TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 engine_id       TEXT NOT NULL DEFAULT '',
+                 request_id      TEXT NOT NULL,
+                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                 PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
+             );
+             INSERT INTO request_ledger_v4
+                 (environment_id, installation_id, engine_id, request_id, created_at)
+                 SELECT environment_id, installation_id, '', request_id, created_at
+                 FROM request_ledger;
+             DROP TABLE request_ledger;
+             ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
+        )?;
+        Ok(())
     }
 
     /// Сколько таблиц создано (для проверки схемы в тестах).
@@ -422,22 +442,6 @@ impl Registry {
 
     /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
     /// сессии. Таблица пересобирается, данные сохраняются.
-    fn migrate_tasks_engine(&self) -> Result<(), RegistryError> {
-        // Проверка и пересборка — в одной write-транзакции.
-        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
-        let outcome = self.rewrite_tasks_with_engine();
-        match outcome {
-            Ok(()) => {
-                self.connection.execute_batch("COMMIT;")?;
-                Ok(())
-            }
-            Err(error) => {
-                let _ = self.connection.execute_batch("ROLLBACK;");
-                Err(error)
-            }
-        }
-    }
-
     fn rewrite_tasks_with_engine(&self) -> Result<(), RegistryError> {
         // После v5 область задачи — environment+installation+engine+requestId.
         // Совпавшие в этой области строки молча не выбираем: отказ.
@@ -520,6 +524,8 @@ impl Registry {
                     "engine_id",
                     "request_id",
                     "status",
+                    "owner_token",
+                    "lease_until",
                 ],
             ),
             (
@@ -582,9 +588,39 @@ impl Registry {
         installation_id: &str,
         engine_id: &str,
         request_id: &str,
+        owner_token: &str,
+        lease_seconds: i64,
     ) -> Result<bool, RegistryError> {
-        // Legacy-бронь без движка (engine='') блокирует любой движок:
-        // at-most-once важнее возможной ложной дедупликации.
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = self.claim_send_locked(
+            environment_id,
+            installation_id,
+            engine_id,
+            request_id,
+            owner_token,
+            lease_seconds,
+        );
+        match outcome {
+            Ok(result) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    fn claim_send_locked(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+        lease_seconds: i64,
+    ) -> Result<bool, RegistryError> {
         let legacy: bool = self.connection.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM request_ledger
@@ -597,37 +633,90 @@ impl Registry {
         if legacy {
             return Ok(false);
         }
-        let existing: Option<String> = self
+        let existing: Option<(String, String, i64)> = self
             .connection
             .query_row(
-                "SELECT status FROM request_ledger
+                "SELECT status, owner_token, lease_until FROM request_ledger
                  WHERE environment_id = ?1 AND installation_id = ?2
                    AND engine_id = ?3 AND request_id = ?4",
                 params![environment_id, installation_id, engine_id, request_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        match existing.as_deref() {
+        let now: i64 = self
+            .connection
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        match existing {
             None => {
                 self.connection.execute(
                     "INSERT INTO request_ledger
-                         (environment_id, installation_id, engine_id, request_id, status)
-                     VALUES (?1, ?2, ?3, ?4, 'pending')",
-                    params![environment_id, installation_id, engine_id, request_id],
+                         (environment_id, installation_id, engine_id, request_id,
+                          status, owner_token, lease_until)
+                     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+                    params![
+                        environment_id,
+                        installation_id,
+                        engine_id,
+                        request_id,
+                        owner_token,
+                        now + lease_seconds
+                    ],
                 )?;
                 Ok(true)
             }
-            Some("pending") => {
-                self.mark_dispatched_scoped(
-                    environment_id,
-                    installation_id,
-                    engine_id,
-                    request_id,
+            Some((ref status, ref token, lease)) => {
+                if status == "dispatched" {
+                    return Ok(false);
+                }
+                // Живой владелец не отдаёт бронь: иначе два Core отправят дважды.
+                if lease > now && token != owner_token {
+                    return Ok(false);
+                }
+                let changed = self.connection.execute(
+                    "UPDATE request_ledger
+                     SET owner_token = ?5, lease_until = ?6
+                     WHERE environment_id = ?1 AND installation_id = ?2
+                       AND engine_id = ?3 AND request_id = ?4
+                       AND status = 'pending'
+                       AND (lease_until <= ?7 OR owner_token = ?5)",
+                    params![
+                        environment_id,
+                        installation_id,
+                        engine_id,
+                        request_id,
+                        owner_token,
+                        now + lease_seconds,
+                        now
+                    ],
                 )?;
-                Ok(true)
+                Ok(changed == 1)
             }
-            Some(_) => Ok(false),
         }
+    }
+
+    /// Снимает pending-бронь своего владельца (отмена до отправки).
+    pub fn release_pending_claim(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+    ) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "DELETE FROM request_ledger
+             WHERE environment_id = ?1 AND installation_id = ?2
+               AND engine_id = ?3 AND request_id = ?4
+               AND status = 'pending' AND owner_token = ?5",
+            params![
+                environment_id,
+                installation_id,
+                engine_id,
+                request_id,
+                owner_token
+            ],
+        )?;
+        Ok(())
     }
 
     /// Фиксирует начало отправки: ретраи становятся неразрешёнными.
@@ -637,14 +726,22 @@ impl Registry {
         installation_id: &str,
         engine_id: &str,
         request_id: &str,
-    ) -> Result<(), RegistryError> {
-        self.connection.execute(
-            "UPDATE request_ledger SET status = 'dispatched'
+        owner_token: &str,
+    ) -> Result<bool, RegistryError> {
+        let changed = self.connection.execute(
+            "UPDATE request_ledger SET status = 'dispatched', lease_until = 0
              WHERE environment_id = ?1 AND installation_id = ?2
-               AND engine_id = ?3 AND request_id = ?4",
-            params![environment_id, installation_id, engine_id, request_id],
+               AND engine_id = ?3 AND request_id = ?4
+               AND status = 'pending' AND owner_token = ?5",
+            params![
+                environment_id,
+                installation_id,
+                engine_id,
+                request_id,
+                owner_token
+            ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Бронь с явным движком: dsh и pi с одним installation_id различаются.

@@ -15,6 +15,7 @@ use std::path::{Component, Path};
 #[derive(Debug)]
 pub struct StateDir {
     fd: RawFd,
+    path: std::path::PathBuf,
 }
 
 impl StateDir {
@@ -127,7 +128,10 @@ impl StateDir {
                 "небезопасные права каталога состояния: нужен доступ только владельцу (0700)",
             ));
         }
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Путь к файлу через закреплённый дескриптор каталога (Linux).
@@ -135,19 +139,20 @@ impl StateDir {
     /// Открытие через `/proc/self/fd/<fd>/...` резолвится от уже проверенного
     /// каталога, а не от строкового пути: подмена entry в родителе не работает.
     pub fn anchored_path(&self, name: &str) -> std::path::PathBuf {
+        // На Linux путь каталога не нужен (есть /proc/self/fd), но поле
+        // хранится для macOS/BSD-ветки.
+        let _ = &self.path;
         #[cfg(target_os = "linux")]
         {
             std::path::PathBuf::from(format!("/proc/self/fd/{}/{}", self.fd, name))
         }
-        #[cfg(target_os = "macos")]
+        // macOS/BSD: /dev/fd/<dirfd>/<name> не открывает файл (ENOENT), поэтому
+        // используем путь каталога. TOCTOU здесь закрыт проверкой прав/владельца
+        // и lstat-проверкой листа; полностью — только на Linux (/proc/self/fd).
+        #[cfg(not(target_os = "linux"))]
         {
-            std::path::PathBuf::from(format!("/dev/fd/{}/{}", self.fd, name))
-        }
-        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-        {
-            // BSD: /dev/fd есть на большинстве систем; иначе — явный отказ
-            // невозможен без пути, поэтому используем тот же механизм.
-            std::path::PathBuf::from(format!("/dev/fd/{}/{}", self.fd, name))
+            let _ = self.fd;
+            self.path.join(name)
         }
     }
 

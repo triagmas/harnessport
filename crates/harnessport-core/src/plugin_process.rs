@@ -302,10 +302,53 @@ impl PluginProcess {
     }
 }
 
+/// Откат pending-брони, если вызывающего отменили до передачи отправки задаче.
+///
+/// Удаляет только свою строку (owner_token), поэтому не может снять чужую
+/// живую бронь. После handoff guard разоружается: дальнейшая отмена относится
+/// к уже начатой отправке, и строка обязана остаться dispatched.
+struct ClaimRollback {
+    registry: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
+    ids: Option<(String, String, String, String)>,
+    token: String,
+    armed: bool,
+}
+
+impl Drop for ClaimRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (Some(registry), Some((environment, installation, engine, request))) =
+            (self.registry.take(), self.ids.take())
+        else {
+            return;
+        };
+        let token = std::mem::take(&mut self.token);
+        let release = move || {
+            let registry = registry.lock().expect("registry");
+            let _ = registry.release_pending_claim(
+                &environment,
+                &installation,
+                &engine,
+                &request,
+                &token,
+            );
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(release);
+        } else {
+            release();
+        }
+    }
+}
+
 /// Адаптер движка, исполняемый отдельным процессом.
 #[derive(Debug)]
 pub struct ProcessAdapter {
-    process: Option<PluginProcess>,
+    // Владелец процесса общий: фоновая отправка держит Arc, но адаптер
+    // сохраняет доступ и после отмены вызывающего.
+    process: Option<Arc<tokio::sync::Mutex<PluginProcess>>>,
     manifest: PluginManifest,
     capabilities: CapabilitySet,
     grants: GrantStore,
@@ -415,7 +458,7 @@ impl ProcessAdapter {
             ));
         }
         Ok(Self {
-            process: Some(process),
+            process: Some(Arc::new(tokio::sync::Mutex::new(process))),
             manifest,
             capabilities: CapabilitySet::new(),
             grants: GrantStore::new(),
@@ -467,13 +510,14 @@ impl ProcessAdapter {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        match self.process.as_mut() {
-            Some(process) => process.call_scoped(method, params, scope).await,
-            None => Err(PortError::new(
+        let Some(slot) = self.process.clone() else {
+            return Err(PortError::new(
                 ErrorCode::Disconnected,
                 "адаптер остановлен",
-            )),
-        }
+            ));
+        };
+        let mut process = slot.lock().await;
+        process.call_scoped(method, params, scope).await
     }
 }
 
@@ -535,6 +579,18 @@ impl PluginPort for ProcessAdapter {
         session
             .validate()
             .map_err(|error| PortError::new(ErrorCode::SessionNotFound, error.to_string()))?;
+        // Адаптер не читает историю чужого движка, даже при env-wide grant.
+        if let Some(engine) = &self.manifest.engine {
+            if &session.installation.engine_id != engine {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!(
+                        "сессия принадлежит движку {}, адаптер обслуживает {engine}",
+                        session.installation.engine_id
+                    ),
+                ));
+            }
+        }
         self.capabilities.require("session.read")?;
         let scope = GrantScope {
             environment_id: session.installation.environment_id.clone(),
@@ -611,6 +667,17 @@ impl PluginPort for ProcessAdapter {
             session.installation.engine_id.as_str(),
             request_id.as_str(),
         );
+        // Уникальный токен попытки: только его владелец может пометить
+        // dispatched. Другой Core не отнимет живую бронь, а после истечения
+        // lease — отнимет и запретит отправку старому владельцу (fencing).
+        static ATTEMPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let attempt_token = format!(
+            "{}-{}",
+            std::process::id(),
+            ATTEMPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let lease_seconds: i64 = 2;
+
         // Бронь-допуск (pending): отправка ещё не началась. Если вызывающего
         // отменят здесь, строка останется pending и повтор безопасен.
         if let Some(durable) = &self.durable {
@@ -621,9 +688,17 @@ impl PluginPort for ProcessAdapter {
                 request_id.clone(),
             );
             let registry = Arc::clone(durable);
+            let claim_token = attempt_token.clone();
             let claimed = tokio::task::spawn_blocking(move || {
                 let registry = registry.lock().expect("registry");
-                registry.claim_send_scoped(&environment, &installation, &engine, &request)
+                registry.claim_send_scoped(
+                    &environment,
+                    &installation,
+                    &engine,
+                    &request,
+                    &claim_token,
+                    lease_seconds,
+                )
             })
             .await;
             match claimed {
@@ -644,11 +719,25 @@ impl PluginPort for ProcessAdapter {
             }
         }
 
+        let mut rollback = ClaimRollback {
+            registry: self.durable.clone(),
+            ids: self.durable.as_ref().map(|_| {
+                (
+                    session.installation.environment_id.as_str().to_string(),
+                    session.installation.installation_id.clone(),
+                    session.installation.engine_id.clone(),
+                    request_id.clone(),
+                )
+            }),
+            token: attempt_token.clone(),
+            armed: self.durable.is_some(),
+        };
+
         // Отправку владеет отдельная задача: mark dispatched, RAM-бронь и IPC
         // не зависят от того, дождётся ли вызывающий. Отмена вызывающего после
         // этой точки не оставляет dispatched без реальной отправки — задача
         // доиграет sendMessage сама.
-        let Some(process) = self.process.take() else {
+        let Some(process) = self.process.clone() else {
             return Err(PortError::new(
                 ErrorCode::Disconnected,
                 "адаптер остановлен",
@@ -669,49 +758,84 @@ impl PluginPort for ProcessAdapter {
             session.installation.engine_id.clone(),
             request_id,
         );
+        let token = attempt_token;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (environment, installation, engine, request) = ids;
             if let Some(durable) = &durable {
-                let registry = durable.lock().expect("registry");
-                let marked =
-                    registry.mark_dispatched_scoped(&environment, &installation, &engine, &request);
-                if let Err(error) = marked {
-                    let _ = sender.send((
-                        Err(PortError::new(ErrorCode::EngineError, error.to_string())),
-                        process,
-                    ));
-                    return;
+                let registry = Arc::clone(durable);
+                let mark_token = token.clone();
+                let (mark_env, mark_install, mark_engine, mark_request) = (
+                    environment.clone(),
+                    installation.clone(),
+                    engine.clone(),
+                    request.clone(),
+                );
+                let marked = tokio::task::spawn_blocking(move || {
+                    let registry = registry.lock().expect("registry");
+                    registry.mark_dispatched_scoped(
+                        &mark_env,
+                        &mark_install,
+                        &mark_engine,
+                        &mark_request,
+                        &mark_token,
+                    )
+                })
+                .await;
+                match marked {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        // Владелец сменился (lease/fencing) — отправлять нельзя.
+                        let _ = sender.send(Ok(serde_json::json!({
+                            "deduplicated": true,
+                            "status": "outcome_unknown",
+                            "requestId": request,
+                        })));
+                        return;
+                    }
+                    Ok(Err(error)) => {
+                        let _ = sender.send(Err(PortError::new(
+                            ErrorCode::EngineError,
+                            error.to_string(),
+                        )));
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(PortError::new(
+                            ErrorCode::EngineError,
+                            error.to_string(),
+                        )));
+                        return;
+                    }
                 }
             }
             let mut ledger = ledger.lock().await;
             let memory_known = !ledger.claim(&key);
             drop(ledger);
             if memory_known {
-                let _ = sender.send((
-                    Ok(serde_json::json!({
-                        "deduplicated": true,
-                        "status": "outcome_unknown",
-                        "requestId": request,
-                    })),
-                    process,
-                ));
+                let _ = sender.send(Ok(serde_json::json!({
+                    "deduplicated": true,
+                    "status": "outcome_unknown",
+                    "requestId": request,
+                })));
                 return;
             }
-            let mut process = process;
+            let mut process = process.lock().await;
             let result = process
                 .call_scoped("sendMessage", params, Some(request_scope))
                 .await;
-            let _ = sender.send((result, process));
+            let _ = sender.send(result);
         });
+        // Отправка передана задаче: отмена вызывающего больше не откатывает
+        // бронь — dispatched обязан пережить её (at-most-once).
+        rollback.armed = false;
+        drop(rollback);
+
         // Бронь НЕ снимается: при неопределённой ошибке IPC неизвестно, дошло ли
         // сообщение до движка. Повтор с тем же requestId вернёт deduplicated,
         // а не отправит второй prompt в нативную сессию.
         match receiver.await {
-            Ok((result, process)) => {
-                self.process = Some(process);
-                result
-            }
+            Ok(result) => result,
             Err(_) => Err(PortError::new(
                 ErrorCode::Disconnected,
                 "отправка не завершилась: задача адаптера остановлена",
@@ -720,8 +844,9 @@ impl PluginPort for ProcessAdapter {
     }
 
     async fn shutdown(&mut self) {
-        if let Some(process) = self.process.take() {
-            process.shutdown().await;
+        if let Some(slot) = self.process.take() {
+            let mut process = slot.lock().await;
+            let _ = process.child.kill().await;
         }
     }
 }
