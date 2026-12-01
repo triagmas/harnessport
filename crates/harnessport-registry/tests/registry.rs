@@ -1080,6 +1080,10 @@ fn wildcard_and_scoped_claims_are_exclusive_in_both_orders() {
             .expect("count");
         assert_eq!(rows, 1, "{request}: ровно одна строка");
     }
+    // Windows не удалит каталог, пока SQLite держит файлы открытыми.
+    drop(connection);
+    drop(http_conn);
+    drop(scoped_conn);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
