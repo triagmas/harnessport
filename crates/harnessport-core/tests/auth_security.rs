@@ -1,3 +1,6 @@
+//! Unix-only: проверки POSIX-прав и symlink.
+//! Windows fail-closed проверяется отдельно в windows_fail_closed.rs.
+#![cfg(unix)]
 //! A3: токен не утекает в Debug/логи, symlink и TOCTOU закрыты (R1).
 
 use harnessport_core::auth::CoreAuth;

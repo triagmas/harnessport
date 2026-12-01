@@ -1,3 +1,6 @@
+//! Unix-only: CoreAuth в текущем R1 требует POSIX-каталог 0700.
+//! Windows fail-closed проверяется отдельно в windows_fail_closed.rs.
+#![cfg(unix)]
 //! Локальный API: только loopback, только bearer-токен, только метаданные (R1.7).
 
 use harnessport_core::api::{CoreState, build_router, ensure_loopback};

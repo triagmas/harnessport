@@ -265,7 +265,7 @@ fn write_new_owner_only(path: &Path, token: &str) -> Result<(), PortError> {
         .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
