@@ -669,6 +669,8 @@ async fn deduplication_survives_core_restart_with_same_state() {
         .await
         .expect("первая отправка");
     first_adapter.shutdown().await;
+    // Освобождаем SQLite до имитации перезапуска.
+    drop(first_adapter);
     drop(first_state);
 
     // Второй Core на том же каталоге состояния.
@@ -709,7 +711,6 @@ async fn deduplication_survives_core_restart_with_same_state() {
     second_adapter.shutdown().await;
     drop(second_state);
     drop(second_adapter);
-    drop(first_adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
