@@ -84,6 +84,7 @@ fn plugin_manifest_schema_and_runtime_agree_on_engine() {
         ("id = пробелы", serde_json::json!("   ")),
         ("пустая version", serde_json::json!("")),
         ("пустой entry", serde_json::json!([])),
+        ("entry пропущен", serde_json::json!(null)),
         ("sdk_api = 999", serde_json::json!("999")),
         (
             "неизвестный permission",
@@ -97,6 +98,9 @@ fn plugin_manifest_schema_and_runtime_agree_on_engine() {
             "пустой id" | "id = пробелы" => manifest["id"] = value,
             "пустая version" => manifest["version"] = value,
             "пустой entry" => manifest["entry"] = value,
+            "entry пропущен" => {
+                manifest.as_object_mut().expect("объект").remove("entry");
+            }
             "sdk_api = 999" => manifest["sdk_api"] = value,
             _ => manifest["permissions"] = value,
         }

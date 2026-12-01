@@ -54,7 +54,6 @@
       ]
     },
     "entry": {
-      "default": [],
       "description": "Команда запуска (отдельные argv, без shell).",
       "items": {
         "type": "string"
@@ -104,7 +103,8 @@
     "id",
     "kind",
     "version",
-    "sdk_api"
+    "sdk_api",
+    "entry"
   ],
   "title": "PluginManifest",
   "type": "object"

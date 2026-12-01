@@ -71,7 +71,17 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
     // фиксированный sdkApi и закрытый список permissions.
     manifest["properties"]["id"]["pattern"] = serde_json::json!("\\S");
     manifest["properties"]["version"]["pattern"] = serde_json::json!("\\S");
+    // entry обязателен: Serde default [] и validate() отвергает пустой entry,
+    // поэтому схема не должна принимать отсутствующее поле.
+    if let Some(required) = manifest["required"].as_array_mut() {
+        if !required.iter().any(|value| value == "entry") {
+            required.push(serde_json::json!("entry"));
+        }
+    }
     manifest["properties"]["entry"]["minItems"] = serde_json::json!(1);
+    if let Some(entry) = manifest["properties"]["entry"].as_object_mut() {
+        entry.remove("default");
+    }
     manifest["properties"]["sdk_api"]["const"] = serde_json::json!(crate::ipc::SDK_API_VERSION);
     manifest["properties"]["permissions"]["items"]["enum"] = serde_json::json!(
         crate::ipc::KNOWN_PERMISSIONS
