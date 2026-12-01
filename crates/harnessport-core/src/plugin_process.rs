@@ -611,17 +611,9 @@ impl PluginPort for ProcessAdapter {
             session.installation.engine_id.as_str(),
             request_id.as_str(),
         );
-        let mut ledger = self.ledger.lock().await;
-        let memory_known = !ledger.claim(&request_key);
-        drop(ledger);
-        if memory_known {
-            // Принят ли prompt движком — неизвестно; не утверждаем accepted.
-            return Ok(serde_json::json!({
-                "deduplicated": true,
-                "status": "outcome_unknown",
-                "requestId": request_id,
-            }));
-        }
+        // Durable claim идёт первым: SQLite решает, первичен ли запрос, и
+        // только победитель занимает RAM. Если future отменят, задачa в
+        // blocking pool доиграет; RAM-бронь при ошибке БД не остаётся.
         if let Some(durable) = &self.durable {
             let (environment, installation, engine, request) = (
                 session.installation.environment_id.as_str().to_string(),
@@ -630,7 +622,6 @@ impl PluginPort for ProcessAdapter {
                 request_id.clone(),
             );
             let registry = Arc::clone(durable);
-            // SQLite — в blocking pool: не держим async-воркер на диске.
             let claimed = tokio::task::spawn_blocking(move || {
                 let registry = registry.lock().expect("registry");
                 registry.claim_request_scoped(&environment, &installation, &engine, &request)
@@ -645,19 +636,27 @@ impl PluginPort for ProcessAdapter {
                         "requestId": request_id,
                     }));
                 }
-                // Ошибка/паника БД: снимаем только что взятую RAM-бронь, иначе
-                // восстановление даст ложный outcome_unknown без отправки.
                 Ok(Err(error)) => {
-                    let mut ledger = self.ledger.lock().await;
-                    let _ = ledger.release(&request_key);
                     return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
                 }
                 Err(error) => {
-                    let mut ledger = self.ledger.lock().await;
-                    let _ = ledger.release(&request_key);
                     return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
                 }
             }
+        }
+
+        // RAM-бронь: быстрый путь и защита от гонки внутри процесса. При
+        // durable Some запись в SQLite уже сделана, поэтому здесь только
+        // отмечаем запрос (false означает, что параллельный вызов успел раньше).
+        let mut ledger = self.ledger.lock().await;
+        let memory_known = !ledger.claim(&request_key);
+        drop(ledger);
+        if memory_known {
+            return Ok(serde_json::json!({
+                "deduplicated": true,
+                "status": "outcome_unknown",
+                "requestId": request_id,
+            }));
         }
 
         let result = self

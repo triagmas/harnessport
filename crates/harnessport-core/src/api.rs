@@ -65,6 +65,41 @@ fn open_state_anchor(
     Ok((state_dir.join("registry.sqlite"), ()))
 }
 
+/// Бронь в RAM + SQLite с откатом RAM при ошибке БД.
+///
+/// Вся работа — в одном блокирующем вызове: если async-future отменят, задача
+/// в blocking pool всё равно доиграет до конца и снимет RAM-бронь при ошибке,
+/// а не оставит её «висеть» без записи в SQLite.
+pub(crate) fn claim_durably(
+    requests: &std::sync::Mutex<RequestLedger>,
+    registry: &std::sync::Mutex<Registry>,
+    key: &str,
+    environment_id: &str,
+    installation_id: &str,
+    engine_id: &str,
+    request_id: &str,
+) -> Result<bool, PortError> {
+    {
+        let mut ledger = requests.lock().expect("requests");
+        if !ledger.claim(key) {
+            return Ok(false);
+        }
+    }
+    let outcome = {
+        let registry = registry.lock().expect("registry");
+        registry.claim_request_scoped(environment_id, installation_id, engine_id, request_id)
+    };
+    match outcome {
+        Ok(true) => Ok(true),
+        Ok(false) => Ok(false),
+        Err(error) => {
+            let mut ledger = requests.lock().expect("requests");
+            let _ = ledger.release(key);
+            Err(PortError::new(ErrorCode::EngineError, error.to_string()))
+        }
+    }
+}
+
 impl CoreState {
     /// Создаёт состояние: реестр в файле каталога состояния, авторизация рядом.
     ///
@@ -122,23 +157,15 @@ impl CoreState {
         request_id: &str,
     ) -> Result<bool, PortError> {
         let key = request_scope_key(environment_id, installation_id, request_id);
-        {
-            let mut requests = self.requests.lock().expect("requests");
-            if !requests.claim(&key) {
-                return Ok(false);
-            }
-        }
-        let registry = self.registry.lock().expect("registry");
-        match registry.claim_request(environment_id, installation_id, request_id) {
-            Ok(true) => Ok(true),
-            Ok(false) => Ok(false),
-            Err(error) => {
-                // Ошибка БД: не считаем запрос принятым, снимаем RAM-бронь.
-                let mut requests = self.requests.lock().expect("requests");
-                let _ = requests.release(&key);
-                Err(PortError::new(ErrorCode::EngineError, error.to_string()))
-            }
-        }
+        claim_durably(
+            &self.requests,
+            &self.registry,
+            &key,
+            environment_id,
+            installation_id,
+            "",
+            request_id,
+        )
     }
 
     /// Асинхронная бронь для HTTP: синхронный SQLite не держит async-воркер.
@@ -156,36 +183,21 @@ impl CoreState {
             request_id.to_string(),
         );
         let key = request_scope_key(&environment, &installation, &request);
-        {
-            let mut ledger = requests.lock().expect("requests");
-            if !ledger.claim(&key) {
-                return Ok(false);
-            }
-        }
-        let outcome = match tokio::task::spawn_blocking(move || {
-            let registry = registry.lock().expect("registry");
-            registry.claim_request(&environment, &installation, &request)
+        // Вся бронь — в blocking pool: отмена future не оставит RAM-бронь без
+        // записи в SQLite, closure доиграет и сама снимет её при ошибке БД.
+        tokio::task::spawn_blocking(move || {
+            claim_durably(
+                &requests,
+                &registry,
+                &key,
+                &environment,
+                &installation,
+                "",
+                &request,
+            )
         })
         .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // JoinError: задача не выполнилась — RAM-бронь снимаем, иначе
-                // восстановление даст ложный «уже принят» без записи в SQLite.
-                let mut ledger = requests.lock().expect("requests");
-                let _ = ledger.release(&key);
-                return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
-            }
-        };
-        match outcome {
-            Ok(true) => Ok(true),
-            Ok(false) => Ok(false),
-            Err(error) => {
-                let mut ledger = requests.lock().expect("requests");
-                let _ = ledger.release(&key);
-                Err(PortError::new(ErrorCode::EngineError, error.to_string()))
-            }
-        }
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
     }
 
     /// Общий журнал идемпотентности для `ProcessAdapter::send_message`.

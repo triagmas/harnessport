@@ -793,3 +793,28 @@ async fn owner_only_existing_state_dir_is_accepted() {
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     CoreState::new(&state).expect("каталог владельца 0700");
 }
+
+#[tokio::test]
+async fn claim_async_releases_ram_reservation_on_db_error() {
+    // SQLITE_BUSY: бронь возвращает ошибку и НЕ оставляет RAM-резерв — после
+    // восстановления БД тот же requestId принимается как первичный.
+    let directory = TempDir::new();
+    let state = CoreState::new(&directory.0).expect("состояние");
+    let blocker = rusqlite::Connection::open(directory.0.join("registry.sqlite"))
+        .expect("блокирующее соединение");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("внешняя транзакция");
+    let error = state
+        .claim_request_async("env-a", "install-1", "req-busy")
+        .await
+        .expect_err("БД занята");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    blocker.execute_batch("ROLLBACK;").expect("разблокировать");
+    drop(blocker);
+    let accepted = state
+        .claim_request_async("env-a", "install-1", "req-busy")
+        .await
+        .expect("повтор после восстановления");
+    assert!(accepted, "RAM-бронь не должна пережить ошибку БД");
+}
