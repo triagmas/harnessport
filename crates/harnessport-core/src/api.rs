@@ -91,7 +91,13 @@ pub(crate) fn claim_durably(
     };
     match outcome {
         Ok(true) => Ok(true),
-        Ok(false) => Ok(false),
+        Ok(false) => {
+            // Бронь БД не приняла: RAM-резерв нельзя оставлять навсегда, иначе
+            // этот Core будет отвечать deduplicated и после снятия строки.
+            let mut ledger = requests.lock().expect("requests");
+            let _ = ledger.release(key);
+            Ok(false)
+        }
         Err(error) => {
             let mut ledger = requests.lock().expect("requests");
             let _ = ledger.release(key);
@@ -129,8 +135,8 @@ impl CoreState {
         // dirfd, открываем SQLite по пути и сверяем inode: подмена предка до
         // открытия SQLite обнаруживается. Окно после сверки остаётся — SQLite
         // не принимает fd, поэтому это сужение, а не полная привязка.
-        #[cfg(not(target_os = "linux"))]
-        let anchored_file = match &state_guard {
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let anchored_file = match state_guard.as_ref() {
             Some(directory) => {
                 directory.verify_same_inode()?;
                 Some(directory.open_file_anchored("registry.sqlite")?)
@@ -146,8 +152,8 @@ impl CoreState {
             };
             PortError::new(code, error.to_string())
         })?;
-        #[cfg(not(target_os = "linux"))]
-        if let (Some(directory), Some(file)) = (&state_guard, &anchored_file) {
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let (Some(directory), Some(file)) = (state_guard.as_ref(), anchored_file.as_ref()) {
             directory.verify_file_same_inode(file, "registry.sqlite")?;
         }
         Ok(Self {

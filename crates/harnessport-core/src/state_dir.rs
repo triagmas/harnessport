@@ -227,7 +227,13 @@ impl StateDir {
             )
         })?;
         use std::os::unix::fs::MetadataExt;
-        if metadata.dev() != by_fd.st_dev || metadata.ino() != by_fd.st_ino {
+        // dev_t/ino_t имеют разную ширину на Linux и Apple: приводим к u64.
+        // На Linux приведение тождественно, поэтому clippy его не любит.
+        #[allow(clippy::unnecessary_cast)]
+        let fd_dev = by_fd.st_dev as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let fd_ino = by_fd.st_ino as u64;
+        if metadata.dev() != fd_dev || metadata.ino() != fd_ino {
             return Err(PortError::new(
                 ErrorCode::EngineError,
                 "каталог состояния подменён после открытия",

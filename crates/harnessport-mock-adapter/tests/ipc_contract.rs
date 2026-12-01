@@ -1258,3 +1258,54 @@ async fn two_adapters_same_request_send_once() {
     second.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[tokio::test]
+async fn runtime_provider_manifest_is_rejected_by_adapter() {
+    let mut manifest = mock_manifest();
+    manifest.kind = harnessport_protocol::ipc::PluginKind::RuntimeProvider;
+    manifest.engine = None;
+    let error = ProcessAdapter::start_memory_only(manifest, fresh_ledger())
+        .await
+        .expect_err("RuntimeProvider не обслуживается ProcessAdapter");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+}
+
+#[tokio::test]
+async fn db_refusal_releases_ram_so_retry_after_release_works() {
+    // pending-строка чужого владельца блокирует HTTP-бронь; после её удаления
+    // тот же Core обязан принять запрос, а не помнить отказ в RAM.
+    let directory = std::env::temp_dir().join(format!("dedupe-ram-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    {
+        let connection =
+            rusqlite::Connection::open(directory.join("registry.sqlite")).expect("conn");
+        connection
+            .execute(
+                "INSERT INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id, status, owner_token)
+                 VALUES ('env-mock', 'install-1', 'dsh', 'req-ram', 'pending', 'other')",
+                [],
+            )
+            .expect("pending");
+    }
+    let refused = state
+        .claim_request("env-mock", "install-1", "req-ram")
+        .expect("первая попытка");
+    assert!(!refused, "pending-строка блокирует HTTP-бронь");
+    {
+        let connection =
+            rusqlite::Connection::open(directory.join("registry.sqlite")).expect("conn");
+        connection
+            .execute(
+                "DELETE FROM request_ledger WHERE request_id = 'req-ram'",
+                [],
+            )
+            .expect("release");
+    }
+    let retried = state
+        .claim_request("env-mock", "install-1", "req-ram")
+        .expect("повтор после снятия строки");
+    assert!(retried, "RAM-бронь не должна помнить отказ БД");
+    let _ = std::fs::remove_dir_all(&directory);
+}

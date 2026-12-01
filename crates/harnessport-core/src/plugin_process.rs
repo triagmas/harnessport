@@ -11,7 +11,7 @@ use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use harnessport_protocol::ipc::{
-    MAX_FRAME_BYTES, PluginManifest, Request, RequestScope, Response, SDK_API_VERSION,
+    MAX_FRAME_BYTES, PluginKind, PluginManifest, Request, RequestScope, Response, SDK_API_VERSION,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -425,6 +425,14 @@ impl ProcessAdapter {
         durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
     ) -> Result<Self, PortError> {
         manifest.validate()?;
+        // ProcessAdapter обслуживает только EngineAdapter: RuntimeProvider с
+        // engine=None иначе обходил бы fence по движку.
+        if !matches!(manifest.kind, PluginKind::EngineAdapter) {
+            return Err(PortError::new(
+                ErrorCode::Unsupported,
+                "ProcessAdapter принимает только EngineAdapter",
+            ));
+        }
         // Никаких переписываний argv: литералы и флаги остаются как в манифесте.
         // Разрешается только относительный путь самого исполняемого файла:
         // "node" — через PATH, "./bin/adapter" или "bin/adapter" — от каталога
