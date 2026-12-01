@@ -64,10 +64,22 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
         "event-payload",
         to_value(schemars::schema_for!(crate::events::EventPayload)),
     );
-    result.insert(
-        "plugin-manifest",
-        to_value(schemars::schema_for!(crate::ipc::PluginManifest)),
-    );
+    let mut manifest = to_value(schemars::schema_for!(crate::ipc::PluginManifest));
+    // Runtime требует engine у EngineAdapter: схема выражает то же условие,
+    // чтобы контракт и validate() не расходились.
+    manifest["allOf"] = serde_json::json!([{
+        "if": {
+            "properties": { "kind": { "const": "engine-adapter" } },
+            "required": ["kind"]
+        },
+        "then": {
+            "properties": {
+                "engine": { "type": "string", "minLength": 1 }
+            },
+            "required": ["engine"]
+        }
+    }]);
+    result.insert("plugin-manifest", manifest);
     result
 }
 

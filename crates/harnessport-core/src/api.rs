@@ -136,12 +136,9 @@ impl CoreState {
         // открытия SQLite обнаруживается. Окно после сверки остаётся — SQLite
         // не принимает fd, поэтому это сужение, а не полная привязка.
         #[cfg(all(unix, not(target_os = "linux")))]
-        let anchored_file = match state_guard.as_ref() {
-            Some(directory) => {
-                directory.verify_same_inode()?;
-                Some(directory.open_file_anchored("registry.sqlite")?)
-            }
-            None => None,
+        let anchored_file = {
+            state_guard.verify_same_inode()?;
+            state_guard.open_file_anchored("registry.sqlite")?
         };
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
@@ -153,9 +150,7 @@ impl CoreState {
             PortError::new(code, error.to_string())
         })?;
         #[cfg(all(unix, not(target_os = "linux")))]
-        if let (Some(directory), Some(file)) = (state_guard.as_ref(), anchored_file.as_ref()) {
-            directory.verify_file_same_inode(file, "registry.sqlite")?;
-        }
+        state_guard.verify_file_same_inode(&anchored_file, "registry.sqlite")?;
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),

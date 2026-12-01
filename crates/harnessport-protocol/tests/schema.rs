@@ -30,3 +30,22 @@ fn schema_snapshot_matches_committed_files() {
         );
     }
 }
+
+#[test]
+fn plugin_manifest_schema_requires_engine_for_engine_adapter() {
+    // Схема и validate() не должны расходиться: EngineAdapter без engine
+    // отвергается и контрактом, и runtime.
+    let directory = repository_root().join("sdk").join("schema").join("v1");
+    let text = std::fs::read_to_string(directory.join("plugin-manifest.json")).expect("схема");
+    let schema: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let all_of = schema["allOf"].as_array().expect("allOf");
+    let condition = all_of
+        .iter()
+        .find(|rule| rule["if"]["properties"]["kind"]["const"] == "engine-adapter")
+        .expect("условие для engine-adapter");
+    assert_eq!(condition["then"]["required"], serde_json::json!(["engine"]));
+    assert_eq!(
+        condition["then"]["properties"]["engine"]["minLength"],
+        serde_json::json!(1)
+    );
+}

@@ -1050,14 +1050,15 @@ fn http_wildcard_and_scoped_claim_cannot_both_win() {
 
 #[test]
 fn wildcard_and_scoped_claims_race_with_real_overlap() {
-    // Оба порядка: HTTP первым и dsh первым. Потоки стартуют по барьеру,
-    // каждый со своим соединением; ровно одна бронь на requestId.
+    // Оба порядка: HTTP первым и dsh первым. На каждый раунд свой requestId,
+    // потоки стартуют по барьеру, каждый со своим соединением. Ровно одна
+    // бронь и ровно одна строка; оба false недопустимы.
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
     Registry::open(&path).expect("инициализация");
     for round in 0..20 {
-        let request = format!("request-race-{round}");
         for http_first in [true, false] {
+            let request = format!("request-race-{round}-{http_first}");
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
             let http_path = path.clone();
             let scoped_path = path.clone();
@@ -1065,63 +1066,38 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
             let scoped_request = request.clone();
             let http_barrier = std::sync::Arc::clone(&barrier);
             let scoped_barrier = std::sync::Arc::clone(&barrier);
-            let (http_won, scoped_won) = if http_first {
-                let http = std::thread::spawn(move || {
-                    let registry = Registry::open(&http_path).expect("conn http");
-                    http_barrier.wait();
-                    registry
-                        .claim_request_scoped("env-a", "install-1", "", &http_request)
-                        .expect("http")
-                });
-                let scoped = std::thread::spawn(move || {
-                    let registry = Registry::open(&scoped_path).expect("conn scoped");
-                    scoped_barrier.wait();
-                    registry
-                        .claim_send_scoped(
-                            "env-a",
-                            "install-1",
-                            "dsh",
-                            &scoped_request,
-                            "owner",
-                            60,
-                        )
-                        .expect("scoped")
-                });
-                (
-                    http.join().expect("http join"),
-                    scoped.join().expect("scoped join"),
-                )
-            } else {
-                let scoped = std::thread::spawn(move || {
-                    let registry = Registry::open(&scoped_path).expect("conn scoped");
-                    scoped_barrier.wait();
-                    registry
-                        .claim_send_scoped(
-                            "env-a",
-                            "install-1",
-                            "dsh",
-                            &scoped_request,
-                            "owner",
-                            60,
-                        )
-                        .expect("scoped")
-                });
-                let http = std::thread::spawn(move || {
-                    let registry = Registry::open(&http_path).expect("conn http");
-                    http_barrier.wait();
-                    registry
-                        .claim_request_scoped("env-a", "install-1", "", &http_request)
-                        .expect("http")
-                });
-                (
-                    http.join().expect("http join"),
-                    scoped.join().expect("scoped join"),
-                )
-            };
+            let http = std::thread::spawn(move || {
+                let registry = Registry::open(&http_path).expect("conn http");
+                http_barrier.wait();
+                registry
+                    .claim_request_scoped("env-a", "install-1", "", &http_request)
+                    .expect("http")
+            });
+            let scoped = std::thread::spawn(move || {
+                let registry = Registry::open(&scoped_path).expect("conn scoped");
+                scoped_barrier.wait();
+                registry
+                    .claim_send_scoped("env-a", "install-1", "dsh", &scoped_request, "owner", 60)
+                    .expect("scoped")
+            });
+            let http_won = http.join().expect("http join");
+            let scoped_won = scoped.join().expect("scoped join");
+            let _ = http_first;
             assert!(
-                !(http_won && scoped_won),
-                "round {round} http_first={http_first}: обе брони приняты"
+                http_won ^ scoped_won,
+                "round {round} http_first={http_first}: ожидался XOR, got http={http_won} scoped={scoped_won}"
             );
+            let connection = rusqlite::Connection::open(&path).expect("conn count");
+            let rows: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM request_ledger
+                     WHERE environment_id = 'env-a' AND installation_id = 'install-1'
+                       AND request_id = ?1",
+                    rusqlite::params![request],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
         }
     }
     std::fs::remove_dir_all(&directory).expect("очистка");

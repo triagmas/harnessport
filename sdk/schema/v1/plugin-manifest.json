@@ -17,6 +17,31 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "engine-adapter"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "engine": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "engine"
+        ]
+      }
+    }
+  ],
   "description": "Манифест плагина.",
   "properties": {
     "engine": {
