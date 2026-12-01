@@ -73,6 +73,11 @@ impl Registry {
     /// оставляет базу помеченной новой версией.
     pub fn open(path: &Path) -> Result<Self, RegistryError> {
         let connection = Connection::open(path)?;
+        // Только чтение версии: не меняем journal_mode у чужой новой БД.
+        let precheck: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if precheck > SCHEMA_VERSION {
+            return Err(RegistryError::Incompatible { found: precheck });
+        }
         // Ждём чужую write-транзакцию вместо мгновенного SQLITE_BUSY.
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         registry_prepare(&connection)?;

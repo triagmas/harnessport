@@ -978,3 +978,40 @@ fn failed_verification_does_not_stamp_version() {
     assert_eq!(version, 6, "неудачная проверка не штампует новую версию");
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
+
+#[test]
+fn newer_database_keeps_its_journal_mode() {
+    // Fail-closed: версия проверяется до WAL-прагмы, поэтому чужую новую БД
+    // Core не переводит в WAL и не меняет.
+    let directory = tempdir();
+    let path = directory.join("registry.sqlite");
+    let expected_mode: String = {
+        let connection = rusqlite::Connection::open(&path).expect("conn");
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE guard_table (id INTEGER);
+                 PRAGMA user_version = 99;",
+            )
+            .expect("новая БД");
+        connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("режим")
+    };
+    assert_ne!(expected_mode, "wal", "до open режим не WAL");
+    let error = Registry::open(&path).expect_err("версия новее");
+    assert!(matches!(
+        error,
+        harnessport_registry::RegistryError::Incompatible { found: 99 }
+    ));
+    let connection = rusqlite::Connection::open(&path).expect("conn");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("режим");
+    assert_eq!(mode, expected_mode, "отклонение не меняет journal_mode");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("версия");
+    assert_eq!(version, 99);
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
