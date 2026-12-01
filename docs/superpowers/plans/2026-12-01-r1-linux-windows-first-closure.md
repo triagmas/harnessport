@@ -1,8 +1,8 @@
 # R1 Linux/Windows-first closure — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: use `superpowers:subagent-driven-development` or `superpowers:executing-plans` **only after owner approval of this proposed gate**. Track every step with `- [ ]`; do not start R2 from this document.
+> **For agentic workers:** REQUIRED SUB-SKILL: use `superpowers:subagent-driven-development` or `superpowers:executing-plans` **for the owner-directed R1 sequencing recorded below**. Track every step with `- [ ]`; do not start R2 from this document.
 
-**Status:** PROPOSED — requested review/plan correction, 2026-12-01. This is **not** a retroactive PASS, merge permission, or replacement for Issue #2 without an explicit owner decision.
+**Status:** **OWNER-DIRECTED R1 SEQUENCING**, 2026-12-01. Владелец уже зафиксировал Linux/WSL + Windows как текущий фокус и поручил обновить план; **повторное утверждение этого порядка не требуется**. Это не ретроактивный PASS, не разрешение на merge и не начало R2. Кодовые работы — только в рамках Issue #2 и утверждённого R1.
 
 **Goal:** Close R1 Rust Core / Plugin SDK on the available Linux/WSL and Windows environments without turning full macOS security work into an accidental R1 dependency.
 
@@ -20,7 +20,7 @@
 | Windows 11 | Real **Windows** Rust build/check and supported contract tests; document current `CoreAuth` ACL fail-closed behavior | Running Windows Core until owner-only ACL/token storage is implemented and tested |
 | macOS / BSD | Keep portable interfaces and known bugs registered; optional cross-target check when feasible | macOS compiled, tested, secured or shipping-ready; path-TOCTOU P1 remains OPEN |
 
-**Proposed decision:** the absence of a Mac does not stop **Linux R1 technical verification** or preparation of an R1 review. It does not silently waive the macOS issue, certify multi-OS readiness, authorize merge, or advance to R2. Before any PR #3 merge, the owner must explicitly accept this staged R1 gate and remaining platform limitations. macOS remains mandatory for v2 and its R2b/release gate.
+**Owner direction:** отсутствие Mac **не блокирует Linux R1 technical verification** и подготовку ревью. Текущий фокус — Linux/WSL, затем Windows; работа над кастомным Mac VFS отложена до отдельного macOS security gate. Проблема TOCTOU остаётся открытой; macOS не объявляется готовой. Для PR #3 merge по-прежнему нужно отдельное прямое разрешение владельца; R2 автоматически не начинается.
 
 **Invariants:** `daemon/`, `frontend/`, `profiles/`, real DSH/Pi/OpenCode/Codex installs, native sessions, WSL distros, containers, secrets and external services are untouched. No installing engines, paid CI, native session writing, public bind, forced push, merge, or R2.
 
@@ -96,7 +96,7 @@
 
 - [ ] T1–T4 have per-platform test logs, exit codes and explicit limitations; T5 has a tracked open Mac security item and no false PASS.
 - [ ] Known regressions in Rust Core/API, engine ownership and idempotency are addressed on the tested Linux path; Windows is classified precisely (compile-only / partial / blocked), not assumed ready.
-- [ ] Owner confirms whether **Linux-tested R1 + Windows compilation evidence + macOS deferred** is an acceptable *R1 technical gate*. If not, keep current gate `BLOCKED`; do not reinterpret existing accepted documents unilaterally.
+- [x] **Очередность принята владельцем:** R1 проверяется на Linux/WSL с доступными Windows build/evidence; работа над macOS VFS отложена до отдельного Mac security gate. **Повторно согласовывать эту очередность не нужно.** Фактический R1 PASS по-прежнему зависит от тестов T1–T4, а Windows/macOS не получают фиктивный PASS.
 - [ ] Regardless of acceptance, **PR #3 merge requires a separate explicit owner authorization; R2 remains not authorized.**
 
-**Rollback:** this document is a proposal; abandoning it requires no product rollback. Later source changes should be small reversible commits. The original macOS plan remains available; no existing security evidence is deleted or reclassified as PASS.
+**Rollback:** смена порядка работ сама по себе не изменяет продукт. Позднейшие изменения кода должны быть маленькими обратимыми коммитами. План macOS остаётся доступен; никакие security-факты не удаляются и не переклассифицируются как PASS.
