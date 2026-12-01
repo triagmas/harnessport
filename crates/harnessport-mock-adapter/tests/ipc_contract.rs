@@ -915,3 +915,62 @@ async fn raw_call_cannot_bypass_history_permissions() {
     assert_eq!(error.code, ErrorCode::PermissionRequired);
     adapter.shutdown().await;
 }
+
+#[tokio::test]
+async fn pending_claim_after_cancellation_is_retryable() {
+    // Отмена future между броней и отправкой оставляет status='pending':
+    // ничего не ушло, поэтому повтор обязан отправить, а затем заблокировать
+    // следующий повтор (dispatched).
+    let directory = std::env::temp_dir().join(format!("dedupe-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    {
+        let connection =
+            rusqlite::Connection::open(directory.join("registry.sqlite")).expect("conn");
+        connection
+            .execute(
+                "INSERT INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id, status)
+                 VALUES ('env-mock', 'mock-install', 'mock', 'req-cancel', 'pending')",
+                [],
+            )
+            .expect("pending claim");
+    }
+    let session = session_for("mock");
+    let mut adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
+                "session.send",
+            )]),
+            grants_for(&session),
+        );
+    let sent = adapter
+        .send_message(session.clone(), "раз".to_string(), "req-cancel".to_string())
+        .await
+        .expect("ретрай pending");
+    assert_eq!(
+        sent.get("accepted").and_then(|v| v.as_bool()),
+        Some(true),
+        "pending означает «не отправлено» — повтор должен уйти: {sent:?}"
+    );
+    let count = adapter
+        .call("sendCount", serde_json::json!({}))
+        .await
+        .expect("счётчик");
+    assert_eq!(count.as_u64(), Some(1), "отправка ровно одна");
+
+    let repeat = adapter
+        .send_message(session, "два".to_string(), "req-cancel".to_string())
+        .await
+        .expect("повтор");
+    assert_eq!(
+        repeat.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "после отправки бронь dispatched: {repeat:?}"
+    );
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
+}

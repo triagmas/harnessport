@@ -622,9 +622,20 @@ impl PluginPort for ProcessAdapter {
                 request_id.clone(),
             );
             let registry = Arc::clone(durable);
+            let (claim_env, claim_install, claim_engine, claim_request) = (
+                environment.clone(),
+                installation.clone(),
+                engine.clone(),
+                request.clone(),
+            );
             let claimed = tokio::task::spawn_blocking(move || {
                 let registry = registry.lock().expect("registry");
-                registry.claim_request_scoped(&environment, &installation, &engine, &request)
+                registry.claim_send_scoped(
+                    &claim_env,
+                    &claim_install,
+                    &claim_engine,
+                    &claim_request,
+                )
             })
             .await;
             match claimed {
@@ -642,6 +653,16 @@ impl PluginPort for ProcessAdapter {
                 Err(error) => {
                     return Err(PortError::new(ErrorCode::EngineError, error.to_string()));
                 }
+            }
+            // Начало отправки фиксируется синхронно и без await до call_raw:
+            // отмена future между claim и send не должна оставить dispatched
+            // без реальной отправки. Отмена до этой точки оставляет pending,
+            // и повтор безопасно отправляется заново.
+            {
+                let registry = durable.lock().expect("registry");
+                registry
+                    .mark_dispatched_scoped(&environment, &installation, &engine, &request)
+                    .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
             }
         }
 

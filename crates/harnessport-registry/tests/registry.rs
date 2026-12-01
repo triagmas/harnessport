@@ -462,7 +462,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 5);
+    assert_eq!(registry.schema_version().expect("версия"), 6);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -633,7 +633,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("tasks v3");
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
-    assert_eq!(registry.schema_version().expect("версия"), 5);
+    assert_eq!(registry.schema_version().expect("версия"), 6);
     // Legacy-бронь остаётся wildcard: движок неизвестен, повтор блокируется.
     assert!(
         !registry
@@ -802,7 +802,7 @@ fn v4_tasks_migration_adds_engine() {
             .expect("v4 tasks");
     }
     let registry = Registry::open(&path).expect("миграция v4→v5");
-    assert_eq!(registry.schema_version().expect("версия"), 5);
+    assert_eq!(registry.schema_version().expect("версия"), 6);
     assert_eq!(
         registry
             .task_by_request("env-a", "install-1", "dsh", "request-1")
@@ -811,4 +811,37 @@ fn v4_tasks_migration_adds_engine() {
         "engine задачи восстановлен из sessions"
     );
     std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[test]
+fn pending_claim_allows_retry_until_dispatch() {
+    let registry = Registry::in_memory().expect("реестр");
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
+            .expect("pending")
+    );
+    // Отправка ещё не началась (pending): повтор разрешён и переводит в dispatched.
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
+            .expect("повтор pending")
+    );
+    // После начала отправки повтор блокируется.
+    assert!(
+        !registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-pending")
+            .expect("dispatched")
+    );
+    // Legacy/HTTP-бронь сразу dispatched.
+    assert!(
+        registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "request-http")
+            .expect("новая")
+    );
+    assert!(
+        !registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "request-http")
+            .expect("HTTP-бронь блокирует")
+    );
 }

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +76,9 @@ impl Registry {
         }
         if found > 0 && found < 5 {
             registry.migrate_tasks_engine()?;
+        }
+        if found > 0 && found < 6 {
+            registry.migrate_ledger_status()?;
         }
         registry.verify_schema()?;
         registry
@@ -161,10 +164,22 @@ impl Registry {
                 installation_id TEXT NOT NULL,
                 engine_id       TEXT NOT NULL DEFAULT '',
                 request_id      TEXT NOT NULL,
+                -- pending: бронь есть, отправка ещё не началась (ретрай
+                -- разрешён); dispatched: отправка началась (at-most-once).
+                status          TEXT NOT NULL DEFAULT 'dispatched',
                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
             );
             "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_ledger_status(&self) -> Result<(), RegistryError> {
+        // Старые брони считаются начавшими отправку: at-most-once важнее.
+        self.connection.execute_batch(
+            "ALTER TABLE request_ledger
+                 ADD COLUMN status TEXT NOT NULL DEFAULT 'dispatched';",
         )?;
         Ok(())
     }
@@ -504,6 +519,7 @@ impl Registry {
                     "installation_id",
                     "engine_id",
                     "request_id",
+                    "status",
                 ],
             ),
             (
@@ -552,6 +568,83 @@ impl Registry {
         request_id: &str,
     ) -> Result<bool, RegistryError> {
         self.claim_request_scoped(environment_id, installation_id, "", request_id)
+    }
+
+    /// Бронь send-пути: pending разрешает ретрай, пока отправка не началась.
+    ///
+    /// Семантика: новая бронь — `pending`; повторный вызов при `pending`
+    /// переводит её в `dispatched` и разрешает отправку (до отправки ничего не
+    /// ушло, ретрай безопасен). `dispatched` (включая legacy ''-брони)
+    /// блокирует повтор навсегда — at-most-once.
+    pub fn claim_send_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        // Legacy-бронь без движка (engine='') блокирует любой движок:
+        // at-most-once важнее возможной ложной дедупликации.
+        let legacy: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND request_id = ?3 AND engine_id = '' AND status = 'dispatched'
+             )",
+            params![environment_id, installation_id, request_id],
+            |row| row.get(0),
+        )?;
+        if legacy {
+            return Ok(false);
+        }
+        let existing: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT status FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND engine_id = ?3 AND request_id = ?4",
+                params![environment_id, installation_id, engine_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match existing.as_deref() {
+            None => {
+                self.connection.execute(
+                    "INSERT INTO request_ledger
+                         (environment_id, installation_id, engine_id, request_id, status)
+                     VALUES (?1, ?2, ?3, ?4, 'pending')",
+                    params![environment_id, installation_id, engine_id, request_id],
+                )?;
+                Ok(true)
+            }
+            Some("pending") => {
+                self.mark_dispatched_scoped(
+                    environment_id,
+                    installation_id,
+                    engine_id,
+                    request_id,
+                )?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// Фиксирует начало отправки: ретраи становятся неразрешёнными.
+    pub fn mark_dispatched_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+    ) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "UPDATE request_ledger SET status = 'dispatched'
+             WHERE environment_id = ?1 AND installation_id = ?2
+               AND engine_id = ?3 AND request_id = ?4",
+            params![environment_id, installation_id, engine_id, request_id],
+        )?;
+        Ok(())
     }
 
     /// Бронь с явным движком: dsh и pi с одним installation_id различаются.
