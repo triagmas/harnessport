@@ -708,6 +708,8 @@ async fn deduplication_survives_core_restart_with_same_state() {
     );
     second_adapter.shutdown().await;
     drop(second_state);
+    drop(second_adapter);
+    drop(first_adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -776,6 +778,8 @@ async fn same_request_id_in_two_engines_is_two_prompts() {
     dsh_adapter.shutdown().await;
     pi_adapter.shutdown().await;
     drop(state);
+    drop(pi_adapter);
+    drop(dsh_adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -830,6 +834,7 @@ async fn db_error_releases_ram_claim_so_retry_can_send() {
     );
     adapter.shutdown().await;
     drop(state);
+    drop(adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -885,6 +890,7 @@ async fn legacy_claim_without_engine_blocks_retry_end_to_end() {
     assert_eq!(count.as_u64(), Some(0), "в сессию ничего не отправлено");
     adapter.shutdown().await;
     drop(state);
+    drop(adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -983,6 +989,7 @@ async fn pending_claim_after_cancellation_is_retryable() {
     );
     adapter.shutdown().await;
     drop(state);
+    drop(adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -1101,6 +1108,7 @@ async fn cancelled_caller_recovers_after_lease() {
     );
     adapter.shutdown().await;
     drop(state);
+    drop(adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -1211,6 +1219,7 @@ async fn post_handoff_cancel_keeps_adapter_connected() {
     );
     adapter.shutdown().await;
     drop(state);
+    drop(adapter);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
@@ -1273,6 +1282,8 @@ async fn two_adapters_same_request_send_once() {
     first.shutdown().await;
     second.shutdown().await;
     drop(state);
+    drop(second);
+    drop(first);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }
 
