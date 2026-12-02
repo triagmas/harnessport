@@ -9,6 +9,61 @@ use harnessport_protocol::identity::HostOs;
 use harnessport_runtimes::{CliRuntimeProvider, RuntimeKind, RuntimeProvider};
 use std::path::PathBuf;
 
+/// Заполняет инвентарь Core при старте демона (read-only, без запуска движков).
+pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Result<(), PortError> {
+    let host = harnessport_environments::current_host();
+    let roots = match host {
+        HostOs::Windows => harnessport_environments::windows::default_roots(),
+        HostOs::MacOs => harnessport_environments::macos::default_roots(),
+        HostOs::Linux => harnessport_environments::linux::default_roots(),
+    };
+    let scope = DiscoveryScope {
+        permitted_hosts: vec![host],
+        permitted_roots: roots,
+        include_stopped: true,
+    };
+    let local = LocalProvider::new(FsProbe, host);
+    use harnessport_environments::EnvironmentProvider;
+    let mut environments = local.discover(&scope).await?;
+    if host == HostOs::Windows {
+        let wsl_scope = DiscoveryScope {
+            permitted_hosts: vec![HostOs::Linux],
+            permitted_roots: Vec::new(),
+            include_stopped: true,
+        };
+        let provider = WslProvider::new(
+            SystemCommandRunner,
+            NoSpawner,
+            PathBuf::from("wsl.exe"),
+            host,
+        );
+        if let Ok(items) = provider.discover(&wsl_scope).await {
+            environments.extend(items);
+        }
+    }
+    let runner = SystemCommandRunner;
+    let environment_id =
+        harnessport_protocol::identity::EnvironmentId::new("env-host").map_err(|error| {
+            PortError::new(
+                harnessport_protocol::errors::ErrorCode::EngineError,
+                error.to_string(),
+            )
+        })?;
+    let mut runtimes = harnessport_runtimes::RuntimeInventory::default();
+    for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
+        let provider = CliRuntimeProvider::new(runner, kind, environment_id.clone());
+        if let Ok(inventory) = provider.discover().await {
+            runtimes.runtimes.extend(inventory.runtimes);
+            runtimes.containers.extend(inventory.containers);
+        }
+    }
+    state.set_inventory(harnessport_core::api::InventorySnapshot {
+        environments,
+        runtimes,
+    });
+    Ok(())
+}
+
 /// Собирает read-only отчёт: среды, кандидаты движков, runtime.
 pub async fn doctor_report(
     roots: Vec<PathBuf>,

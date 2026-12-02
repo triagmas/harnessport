@@ -3,7 +3,6 @@ use harnessport_environments::{DiscoveryScope, current_host};
 use harnessport_protocol::identity::{
     EnvironmentDescriptor, EnvironmentKind, EnvironmentState, HostOs,
 };
-use std::path::PathBuf;
 
 #[tokio::test]
 async fn discovers_only_allowed_roots_and_does_not_run_engines() {

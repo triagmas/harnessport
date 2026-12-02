@@ -111,6 +111,9 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         None => harnessport_core::auth::CoreAuth::default_state_dir()?,
     };
     let state = CoreState::new(&state_dir)?;
+    if let Err(error) = harnessportd::refresh_inventory(&state).await {
+        eprintln!("discovery при старте: {error}");
+    }
     let listener = TcpListener::bind(bind).await.map_err(|error| {
         PortError::new(
             harnessport_protocol::errors::ErrorCode::EngineError,
