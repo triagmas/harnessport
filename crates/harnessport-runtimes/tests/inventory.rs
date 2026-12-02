@@ -171,3 +171,22 @@ async fn remote_context_is_rejected_without_info_or_ps() {
     assert_eq!(calls.len(), 1, "после отказа не должно быть info/ps");
     assert!(!calls.iter().any(|call| call.contains(&"ps".to_string())));
 }
+
+#[tokio::test]
+async fn ps_is_pinned_to_verified_transport_uri() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![
+            output("default\n"),
+            output("unix:///var/run/docker.sock\n"),
+            output("daemon-id\n"),
+            output(DOCKER_PS),
+        ],
+    );
+    provider.discover().await.expect("discover");
+    let calls = calls.lock().expect("calls");
+    let ps = calls.iter().find(|call| call.contains(&"ps".to_string())).expect("ps");
+    let position = ps.iter().position(|item| item == "-H").expect("-H");
+    assert_eq!(ps[position + 1], "unix:///var/run/docker.sock");
+    assert!(!ps.iter().any(|item| item.starts_with("local:")));
+}

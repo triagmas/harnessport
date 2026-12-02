@@ -148,7 +148,7 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
             .await
     }
 
-    async fn endpoint(&self) -> Result<String, PortError> {
+    async fn endpoint(&self) -> Result<(String, String), PortError> {
         // Явно default context: пользовательский remote context не выбирается.
         let context = self.call(&["context", "show"]).await?;
         if context.status != 0 {
@@ -183,9 +183,9 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 "endpoint не локальный; запрос отклонён без подключения",
             ));
         }
-        let endpoint_flag = endpoint_host.clone();
+        let transport = endpoint_host.clone();
         let output = self
-            .call(&["-H", &endpoint_flag, "info", "--format", "{{.ID}}"])
+            .call(&["-H", &transport, "info", "--format", "{{.ID}}"])
             .await?;
         if output.status != 0 {
             return Err(PortError::new(
@@ -200,7 +200,7 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 "runtime вернул пустой endpoint id",
             ));
         }
-        Ok(format!("local:{}:{id}", self.kind.executable()))
+        Ok((transport, format!("local:{}:{id}", self.kind.executable())))
     }
 }
 
@@ -268,12 +268,12 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
 #[async_trait]
 impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
     async fn discover(&self) -> Result<RuntimeInventory, PortError> {
-        let endpoint = self.endpoint().await?;
+        let (transport, endpoint) = self.endpoint().await?;
         let output = match self.kind {
             RuntimeKind::Docker => {
                 self.call(&[
                     "-H",
-                    &endpoint,
+                    &transport,
                     "ps",
                     "-a",
                     "--no-trunc",
@@ -283,7 +283,7 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
                 .await?
             }
             RuntimeKind::Podman => {
-                self.call(&["-H", &endpoint, "ps", "-a", "--format", "json"])
+                self.call(&["-H", &transport, "ps", "-a", "--format", "json"])
                     .await?
             }
         };
