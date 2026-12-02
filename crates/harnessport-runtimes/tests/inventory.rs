@@ -1,0 +1,147 @@
+use async_trait::async_trait;
+use harnessport_environments::command::{CommandOutput, CommandRunner};
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::identity::EnvironmentId;
+use harnessport_runtimes::{
+    CliRuntimeProvider, ContainerState, Control, Origin, RuntimeInventory, RuntimeKind,
+    RuntimeProvider, dedup_inventory,
+};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct FakeRunner {
+    outputs: Mutex<VecDeque<Result<CommandOutput, PortError>>>,
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl CommandRunner for FakeRunner {
+    async fn run(
+        &self,
+        _executable: &Path,
+        argv: &[OsString],
+        _timeout: Duration,
+        _max_bytes: usize,
+    ) -> Result<CommandOutput, PortError> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(argv.iter().map(|item| item.to_string_lossy().into_owned()).collect());
+        self.outputs
+            .lock()
+            .expect("outputs")
+            .pop_front()
+            .expect("нет вывода")
+    }
+}
+
+fn output(text: &str) -> CommandOutput {
+    CommandOutput {
+        status: 0,
+        stdout: text.as_bytes().to_vec(),
+        truncated: false,
+    }
+}
+
+fn provider(
+    kind: RuntimeKind,
+    outputs: Vec<CommandOutput>,
+) -> (CliRuntimeProvider<FakeRunner>, Arc<Mutex<Vec<Vec<String>>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        outputs: Mutex::new(outputs.into_iter().map(Ok).collect()),
+        calls: calls.clone(),
+    };
+    (
+        CliRuntimeProvider::new(
+            runner,
+            kind,
+            EnvironmentId::new("env-host").expect("id"),
+        ),
+        calls,
+    )
+}
+
+const DOCKER_PS: &str = r#"{"ID":"abc123","Names":"dsh-agent","Image":"ghcr.io/acme/dsh:1","State":"running","Labels":"harnessport.engine=dsh,com.docker.compose.project=work,SECRET=hunter2"}
+{"ID":"def456","Names":"old-agent","Image":"ghcr.io/acme/pi:2","State":"exited","Labels":"com.docker.compose.service=pi"}"#;
+
+#[tokio::test]
+async fn docker_inventory_is_sanitized_and_read_only() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![output("daemon-id\n"), output(DOCKER_PS)],
+    );
+    let inventory = provider.discover().await.expect("discover");
+    assert_eq!(inventory.runtimes.len(), 1);
+    assert_eq!(inventory.containers.len(), 2);
+    let running = &inventory.containers[0];
+    assert_eq!(running.state, ContainerState::Running);
+    assert_eq!(running.engine_candidates, vec!["dsh"]);
+    assert_eq!(running.origin, Origin::External);
+    assert_eq!(running.control, Control::Observe);
+    assert!(!running.labels.contains_key("SECRET"));
+    let json = serde_json::to_string(&inventory).expect("json");
+    assert!(!json.contains("hunter2"));
+    assert!(!json.contains("SECRET"));
+    assert_eq!(inventory.containers[1].state, ContainerState::Stopped);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls[0], vec!["info", "--format", "{{.ID}}"]);
+    for call in calls.iter() {
+        assert!(!call.iter().any(|arg| matches!(arg.as_str(), "start" | "stop" | "rm" | "exec" | "run")));
+    }
+}
+
+#[tokio::test]
+async fn podman_array_and_labels_object_are_parsed() {
+    let text = r#"[{"Id":"p1","Names":"codex-box","Image":"localhost/codex:latest","State":"running","Labels":{"harnessport.engine":"codex","SECRET":"x"}},{"Id":"p2","Names":"stopped","Image":"image","State":"exited","Labels":{}}]"#;
+    let (provider, _calls) = provider(
+        RuntimeKind::Podman,
+        vec![output("podman-id\n"), output(text)],
+    );
+    let inventory = provider.discover().await.expect("discover");
+    assert_eq!(inventory.containers.len(), 2);
+    assert_eq!(inventory.containers[0].engine_candidates, vec!["codex"]);
+    assert!(!inventory.containers[0].labels.contains_key("SECRET"));
+    assert_eq!(inventory.containers[1].state, ContainerState::Stopped);
+}
+
+#[tokio::test]
+async fn missing_runtime_is_not_installed() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([Err(PortError::new(
+            ErrorCode::NotInstalled,
+            "docker not found",
+        ))])),
+        calls,
+    };
+    let provider = CliRuntimeProvider::new(
+        runner,
+        RuntimeKind::Docker,
+        EnvironmentId::new("env-host").expect("id"),
+    );
+    let error = provider.discover().await.expect_err("нет runtime");
+    assert_eq!(error.code, ErrorCode::NotInstalled);
+}
+
+#[test]
+fn dedup_merges_same_endpoint_and_keeps_distinct() {
+    let env = EnvironmentId::new("env-host").expect("id");
+    let mut first = RuntimeInventory::default();
+    first.runtimes.push(harnessport_runtimes::RuntimeRef {
+        environment_id: env.clone(),
+        kind: RuntimeKind::Docker,
+        endpoint: "local:docker:same".to_string(),
+    });
+    let mut second = RuntimeInventory::default();
+    second.runtimes.push(harnessport_runtimes::RuntimeRef {
+        environment_id: EnvironmentId::new("env-wsl").expect("id"),
+        kind: RuntimeKind::Docker,
+        endpoint: "local:docker:same".to_string(),
+    });
+    let merged = dedup_inventory(vec![first, second]);
+    assert_eq!(merged.runtimes.len(), 1, "общий daemon не дублируется");
+}

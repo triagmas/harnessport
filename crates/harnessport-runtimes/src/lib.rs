@@ -1,1 +1,375 @@
-//! stub
+//! R2c: локальный read-only inventory Docker/Podman.
+//!
+//! Провайдер выполняет только `ps`/`info` через argv. Env, mounts и прочие
+//! сырые поля не покидают крейт: наружу идут allowlisted-метаданные.
+
+use async_trait::async_trait;
+use harnessport_environments::command::{CommandOutput, CommandRunner};
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::identity::EnvironmentId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const CALL_LIMIT: usize = 4 * 1024 * 1024;
+const ALLOWED_LABELS: [&str; 4] = [
+    "com.docker.compose.project",
+    "com.docker.compose.service",
+    "harnessport.engine",
+    "io.podman.compose.project",
+];
+const ENGINE_HINTS: [&str; 4] = ["dsh", "pi", "opencode", "codex"];
+
+/// Тип локального runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    /// Docker.
+    Docker,
+    /// Podman.
+    Podman,
+}
+
+impl RuntimeKind {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
+
+/// Состояние контейнера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerState {
+    /// Работает.
+    Running,
+    /// Остановлен.
+    Stopped,
+    /// Неизвестно.
+    Unknown,
+}
+
+/// Происхождение контейнера: всегда external в R2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Внешний контейнер.
+    External,
+}
+
+/// Управление: только наблюдение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Control {
+    /// Наблюдение без stop/remove.
+    Observe,
+}
+
+/// Локальный runtime endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeRef {
+    /// Среда, в которой найден runtime.
+    pub environment_id: EnvironmentId,
+    /// Тип runtime.
+    pub kind: RuntimeKind,
+    /// Идентичность endpoint (не путь произвольного context).
+    pub endpoint: String,
+}
+
+/// Кандидат-контейнер. Не HarnessPort-owned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerCandidate {
+    /// Короткий id.
+    pub id: String,
+    /// Имя.
+    pub name: String,
+    /// Образ.
+    pub image: String,
+    /// Состояние.
+    pub state: ContainerState,
+    /// Runtime endpoint.
+    pub runtime_kind: RuntimeKind,
+    /// Endpoint.
+    pub endpoint: String,
+    /// Всегда external.
+    pub origin: Origin,
+    /// Всегда observe.
+    pub control: Control,
+    /// Движки, угаданные по allowlisted-метаданным.
+    pub engine_candidates: Vec<String>,
+    /// Sanitized labels.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Инвентарь локальных runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInventory {
+    /// Runtime endpoints.
+    pub runtimes: Vec<RuntimeRef>,
+    /// Контейнеры.
+    pub containers: Vec<ContainerCandidate>,
+}
+
+/// Провайдер runtime.
+#[async_trait]
+pub trait RuntimeProvider: Send + Sync {
+    /// Read-only inventory.
+    async fn discover(&self) -> Result<RuntimeInventory, PortError>;
+}
+
+/// CLI-провайдер конкретного runtime.
+pub struct CliRuntimeProvider<R: CommandRunner> {
+    runner: R,
+    executable: PathBuf,
+    kind: RuntimeKind,
+    environment_id: EnvironmentId,
+}
+
+impl<R: CommandRunner> CliRuntimeProvider<R> {
+    /// Создаёт провайдер.
+    pub fn new(
+        runner: R,
+        kind: RuntimeKind,
+        environment_id: EnvironmentId,
+    ) -> Self {
+        Self {
+            runner,
+            executable: PathBuf::from(kind.executable()),
+            kind,
+            environment_id,
+        }
+    }
+
+    async fn call(&self, argv: &[&str]) -> Result<CommandOutput, PortError> {
+        let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        self.runner
+            .run(&self.executable, &argv, CALL_TIMEOUT, CALL_LIMIT)
+            .await
+    }
+
+    async fn endpoint(&self) -> Result<String, PortError> {
+        let output = self.call(&["info", "--format", "{{.ID}}"]).await?;
+        if output.status != 0 {
+            return Err(PortError::new(
+                ErrorCode::NotInstalled,
+                format!("{}: info недоступен", self.kind.executable()),
+            ));
+        }
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if id.is_empty() {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "runtime вернул пустой endpoint id",
+            ));
+        }
+        Ok(format!("local:{}:{id}", self.kind.executable()))
+    }
+}
+
+fn parse_state(raw: &str) -> ContainerState {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "up" => ContainerState::Running,
+        "exited" | "stopped" | "created" | "paused" => ContainerState::Stopped,
+        _ => ContainerState::Unknown,
+    }
+}
+
+fn sanitized_labels(raw: &str) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for pair in raw.split(',') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if ALLOWED_LABELS.contains(&key) {
+            labels.insert(key.to_string(), value.trim().to_string());
+        }
+    }
+    labels
+}
+
+fn engine_candidates(labels: &BTreeMap<String, String>, image: &str) -> Vec<String> {
+    let mut engines: BTreeSet<String> = BTreeSet::new();
+    if let Some(engine) = labels.get("harnessport.engine") {
+        engines.insert(engine.trim().to_ascii_lowercase());
+    }
+    let image_lower = image.to_ascii_lowercase();
+    for engine in ENGINE_HINTS {
+        if image_lower.contains(engine) {
+            engines.insert(engine.to_string());
+        }
+    }
+    engines.into_iter().collect()
+}
+
+impl<R: CommandRunner> CliRuntimeProvider<R> {
+    fn candidate(
+        &self,
+        endpoint: &str,
+        id: &str,
+        name: &str,
+        image: &str,
+        state: &str,
+        labels: BTreeMap<String, String>,
+    ) -> ContainerCandidate {
+        ContainerCandidate {
+            id: id.to_string(),
+            name: name.to_string(),
+            image: image.to_string(),
+            state: parse_state(state),
+            runtime_kind: self.kind,
+            endpoint: endpoint.to_string(),
+            origin: Origin::External,
+            control: Control::Observe,
+            engine_candidates: engine_candidates(&labels, image),
+            labels,
+        }
+    }
+}
+
+#[async_trait]
+impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
+    async fn discover(&self) -> Result<RuntimeInventory, PortError> {
+        let endpoint = self.endpoint().await?;
+        let output = match self.kind {
+            RuntimeKind::Docker => self.call(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"]).await?,
+            RuntimeKind::Podman => self.call(&["ps", "-a", "--format", "json"]).await?,
+        };
+        if output.status != 0 {
+            return Err(PortError::new(
+                ErrorCode::NotInstalled,
+                format!("{}: ps недоступен", self.kind.executable()),
+            ));
+        }
+        let candidates = match self.kind {
+            RuntimeKind::Docker => parse_docker_ps(&String::from_utf8_lossy(&output.stdout))?,
+            RuntimeKind::Podman => parse_podman_ps(&String::from_utf8_lossy(&output.stdout))?,
+        };
+        let containers = candidates
+            .into_iter()
+            .map(|row| {
+                self.candidate(
+                    &endpoint,
+                    &row.id,
+                    &row.name,
+                    &row.image,
+                    &row.state,
+                    row.labels,
+                )
+            })
+            .collect();
+        Ok(RuntimeInventory {
+            runtimes: vec![RuntimeRef {
+                environment_id: self.environment_id.clone(),
+                kind: self.kind,
+                endpoint,
+            }],
+            containers,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RawRow {
+    id: String,
+    name: String,
+    image: String,
+    state: String,
+    labels: BTreeMap<String, String>,
+}
+
+fn parse_docker_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
+    let mut rows = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("docker ps JSON: {error}"))
+        })?;
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(|item| item.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let labels_raw = field("Labels");
+        rows.push(RawRow {
+            id: field("ID"),
+            name: field("Names"),
+            image: field("Image"),
+            state: field("State"),
+            labels: sanitized_labels(&labels_raw),
+        });
+    }
+    Ok(rows)
+}
+
+fn parse_podman_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
+    let values: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|error| {
+        PortError::new(ErrorCode::EngineError, format!("podman ps JSON: {error}"))
+    })?;
+    let mut rows = Vec::new();
+    for value in values {
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(|item| item.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let labels_value = value.get("Labels");
+        let labels_raw = match labels_value {
+            Some(serde_json::Value::Object(map)) => map
+                .iter()
+                .filter(|(key, _)| ALLOWED_LABELS.contains(&key.as_str()))
+                .filter_map(|(key, value)| value.as_str().map(|text| format!("{key}={text}")))
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(serde_json::Value::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let pick = |first: &str, second: &str| {
+            let value = field(first);
+            if value.is_empty() { field(second) } else { value }
+        };
+        rows.push(RawRow {
+            id: pick("Id", "ID"),
+            name: pick("Names", "Name"),
+            image: field("Image"),
+            state: pick("State", "Status"),
+            labels: sanitized_labels(&labels_raw),
+        });
+    }
+    Ok(rows)
+}
+
+/// Удаляет дубликаты runtime по (kind, endpoint). Win/WSL с одним daemon
+/// остаются одним endpoint только при совпадении доказанной идентичности.
+pub fn dedup_inventory(inventories: Vec<RuntimeInventory>) -> RuntimeInventory {
+    let mut seen: BTreeSet<(RuntimeKind, String)> = BTreeSet::new();
+    let mut result = RuntimeInventory::default();
+    for inventory in inventories {
+        for runtime in inventory.runtimes {
+            if seen.insert((runtime.kind, runtime.endpoint.clone())) {
+                result.runtimes.push(runtime);
+            }
+        }
+        for container in inventory.containers {
+            if !seen.contains(&(container.runtime_kind, container.endpoint.clone())) {
+                continue;
+            }
+            if !result.containers.iter().any(|item| {
+                item.id == container.id
+                    && item.runtime_kind == container.runtime_kind
+                    && item.endpoint == container.endpoint
+            }) {
+                result.containers.push(container);
+            }
+        }
+    }
+    result
+}
