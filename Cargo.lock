@@ -438,6 +438,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "windows-sys",
 ]
 
 [[package]]

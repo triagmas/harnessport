@@ -4,7 +4,7 @@
 //! доступа к файлам: только ответы на запросы и явный `environment.disconnect`.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 const MAX_LINE: usize = 64 * 1024;
 const METHODS: [&str; 4] = [
@@ -65,17 +65,56 @@ fn handle(request: &Value) -> (Value, bool) {
     (reply, method == "environment.disconnect")
 }
 
+fn respond(line: &str) -> std::io::Result<(Value, bool)> {
+    let Ok(request) = serde_json::from_str::<Value>(line) else {
+        return Ok((
+            json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {"code": -32700, "message": "parse error"}
+            }),
+            false,
+        ));
+    };
+    Ok(handle(&request))
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args != ["--stdio"] {
         eprintln!("harnessport-connector --stdio");
         std::process::exit(2);
     }
-    let stdin = std::io::stdin();
+    use std::io::Read;
+    let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > MAX_LINE {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut oversized = false;
+    loop {
+        let read = stdin.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        pending.extend_from_slice(&chunk[..read]);
+        while let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
+            let frame: Vec<u8> = pending.drain(..=position).collect();
+            if oversized {
+                oversized = false;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&frame[..frame.len() - 1]);
+            let (reply, stop) = respond(&line)?;
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
+            if stop {
+                return Ok(());
+            }
+        }
+        if pending.len() > MAX_LINE {
+            // Ограничение до аллокации: кадр без newline не растёт бесконечно.
+            pending.clear();
+            oversized = true;
             let reply = json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -83,23 +122,6 @@ fn main() -> std::io::Result<()> {
             });
             writeln!(stdout, "{reply}")?;
             stdout.flush()?;
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            let reply = json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {"code": -32700, "message": "parse error"}
-            });
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
-            continue;
-        };
-        let (reply, stop) = handle(&request);
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
-        if stop {
-            break;
         }
     }
     Ok(())

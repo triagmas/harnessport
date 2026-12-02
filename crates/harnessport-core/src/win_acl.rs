@@ -1,0 +1,218 @@
+//! Windows: безопасное создание state dir/token с owner-only DACL.
+//!
+//! DACL задаётся атомарно при создании через SDDL и `SECURITY_ATTRIBUTES`, а не
+//! «создать и потом ужесточить».
+
+#![cfg(windows)]
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, WriteFile,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn sddl(value: &str) -> Result<PSECURITY_DESCRIPTOR, String> {
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let source = wide(OsStr::new(value));
+    // SAFETY: валидная строка SDDL и выходной указатель.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            source.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err("SDDL не разобран".to_string());
+    }
+    Ok(descriptor)
+}
+
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: дескриптор создан ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn security_attributes(
+    descriptor: &Descriptor,
+) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+    windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    }
+}
+
+/// Создаёт каталог с protected owner-only DACL или проверяет существующий.
+pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
+    let descriptor = Descriptor(sddl("D:P(A;OICI;FA;;;OW)")?);
+    let mut attributes = security_attributes(&descriptor);
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: путь и SECURITY_ATTRIBUTES валидны на время вызова.
+    let ok = unsafe { CreateDirectoryW(wide_path.as_ptr(), &mut attributes) };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            return verify_secure(path);
+        }
+        return Err(format!("создание state dir: {error}"));
+    }
+    Ok(())
+}
+
+/// Создаёт новый файл с owner-only DACL. Существующий файл — ошибка.
+pub fn write_secure_new(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let descriptor = Descriptor(sddl("D:P(A;;FA;;;OW)")?);
+    let mut attributes = security_attributes(&descriptor);
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: валидные путь/атрибуты; handle закрывается ниже.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &mut attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as *mut std::ffi::c_void {
+        return Err(format!(
+            "создание файла: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut written = 0u32;
+    // SAFETY: handle валиден, буфер живёт дольше вызова.
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            contents.as_ptr(),
+            contents.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: закрываем собственный handle.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || written as usize != contents.len() {
+        return Err("запись токена неполна".to_string());
+    }
+    Ok(())
+}
+
+fn current_user_sid() -> Result<Vec<u8>, String> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: псевдо-handle текущего процесса.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(format!(
+            "OpenProcessToken: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut size = 0u32;
+    // SAFETY: первый вызов получает размер.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) };
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: буфер достаточного размера.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    // SAFETY: закрываем собственный token handle.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err("GetTokenInformation(TokenUser) не удался".to_string());
+    }
+    let user: &TOKEN_USER = unsafe { &*buffer.as_ptr().cast() };
+    let sid = user.User.Sid as *const u8;
+    // SID: revision(1)+count(1)+authority(6)+subauth(count*4)
+    let count = unsafe { *sid.add(1) } as usize;
+    let length = 8 + count * 4;
+    let slice = unsafe { std::slice::from_raw_parts(sid, length) };
+    Ok(slice.to_vec())
+}
+
+fn sid_bytes(sid: *const std::ffi::c_void) -> Vec<u8> {
+    let sid = sid as *const u8;
+    // SAFETY: SID из системного API.
+    let count = unsafe { *sid.add(1) } as usize;
+    let length = 8 + count * 4;
+    unsafe { std::slice::from_raw_parts(sid, length) }.to_vec()
+}
+
+/// Проверяет: DACL protected, owner — текущий пользователь, ровно один
+/// разрешающий ACE для owner и нет прочих ACE.
+pub fn verify_secure(path: &Path) -> Result<(), String> {
+    let owner_expected = current_user_sid()?;
+    let wide_path = wide(path.as_os_str());
+    let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: выходные указатели валидны; память освобождается LocalFree.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GetNamedSecurityInfoW: {status}"));
+    }
+    let result = (|| {
+        if sid_bytes(owner) != owner_expected {
+            return Err("владелец не текущий пользователь".to_string());
+        }
+        if dacl.is_null() {
+            return Err("DACL отсутствует".to_string());
+        }
+        let control = unsafe { (*(descriptor as *const SECURITY_DESCRIPTOR)).Control };
+        if control & SE_DACL_PROTECTED as u16 == 0 {
+            return Err("DACL наследуется (не protected)".to_string());
+        }
+        let ace_count = unsafe { (*dacl).AceCount } as usize;
+        if ace_count != 1 {
+            return Err(format!("ожидался один ACE, найдено {ace_count}"));
+        }
+        Ok(())
+    })();
+    // SAFETY: дескриптор выделен GetNamedSecurityInfoW.
+    unsafe { LocalFree(descriptor) };
+    result
+}

@@ -121,7 +121,7 @@ fn provider() -> (Provider, Calls, Calls) {
 }
 
 fn connector_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("harnessport-connector")
+    std::path::PathBuf::from("/opt/harnessport/connector")
 }
 
 fn scope() -> DiscoveryScope {
@@ -158,6 +158,8 @@ async fn connect_requires_explicit_grant_and_does_not_spawn() {
     let denied = ConnectorGrant {
         environment_id: id.clone(),
         allow_connect: false,
+        allow_boot: false,
+        trusted_helper_roots: vec![std::path::PathBuf::from("/opt")],
     };
     let error = provider
         .connect(&denied, connector_path().as_path())
@@ -172,6 +174,8 @@ async fn connect_requires_explicit_grant_and_does_not_spawn() {
     let allowed = ConnectorGrant {
         environment_id: id,
         allow_connect: true,
+        allow_boot: false,
+        trusted_helper_roots: vec![std::path::PathBuf::from("/opt")],
     };
     let error = provider
         .connect(&allowed, connector_path().as_path())
@@ -192,6 +196,8 @@ async fn unknown_environment_is_rejected_before_spawn() {
         environment_id: harnessport_protocol::identity::EnvironmentId::new("env-unknown")
             .expect("id"),
         allow_connect: true,
+        allow_boot: false,
+        trusted_helper_roots: vec![std::path::PathBuf::from("/opt")],
     };
     let error = provider
         .connect(&grant, connector_path().as_path())

@@ -85,6 +85,23 @@ fn host_tag(host: HostOs) -> &'static str {
     }
 }
 
+/// Локатор host-среды: ОС + стабильный instance hint (имя хоста хэшируется).
+pub fn host_locator(host: HostOs) -> String {
+    let instance = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(b"harnessport-host-instance-v1");
+    hasher.update(host_tag(host).as_bytes());
+    hasher.update(instance.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("host://{}-{hex}", host_tag(host))
+}
+
 fn kind_tag(kind: EnvironmentKind) -> &'static str {
     match kind {
         EnvironmentKind::Host => "host",
@@ -124,7 +141,7 @@ pub fn host_descriptor(scope: &DiscoveryScope) -> Result<Option<EnvironmentDescr
     if !scope.allows_host(host) {
         return Ok(None);
     }
-    let locator = format!("host://{}", host_tag(host));
+    let locator = host_locator(host);
     let id = stable_environment_id(host, EnvironmentKind::Host, &locator)?;
     Ok(Some(EnvironmentDescriptor {
         id,

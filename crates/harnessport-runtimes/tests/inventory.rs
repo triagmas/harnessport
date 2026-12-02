@@ -71,7 +71,12 @@ const DOCKER_PS: &str = r#"{"ID":"abc123","Names":"dsh-agent","Image":"ghcr.io/a
 async fn docker_inventory_is_sanitized_and_read_only() {
     let (provider, calls) = provider(
         RuntimeKind::Docker,
-        vec![output("daemon-id\n"), output(DOCKER_PS)],
+        vec![
+            output("default\n"),
+            output("unix:///var/run/docker.sock\n"),
+            output("daemon-id\n"),
+            output(DOCKER_PS),
+        ],
     );
     let inventory = provider.discover().await.expect("discover");
     assert_eq!(inventory.runtimes.len(), 1);
@@ -87,7 +92,9 @@ async fn docker_inventory_is_sanitized_and_read_only() {
     assert!(!json.contains("SECRET"));
     assert_eq!(inventory.containers[1].state, ContainerState::Stopped);
     let calls = calls.lock().expect("calls");
-    assert_eq!(calls[0], vec!["info", "--format", "{{.ID}}"]);
+    assert_eq!(calls[0], vec!["context", "show"]);
+    assert_eq!(calls[1][0], "context");
+    assert_eq!(calls[2], vec!["info", "--format", "{{.ID}}"]);
     for call in calls.iter() {
         assert!(
             !call
@@ -102,7 +109,12 @@ async fn podman_array_and_labels_object_are_parsed() {
     let text = r#"[{"Id":"p1","Names":"codex-box","Image":"localhost/codex:latest","State":"running","Labels":{"harnessport.engine":"codex","SECRET":"x"}},{"Id":"p2","Names":"stopped","Image":"image","State":"exited","Labels":{}}]"#;
     let (provider, _calls) = provider(
         RuntimeKind::Podman,
-        vec![output("podman-id\n"), output(text)],
+        vec![
+            output("default\n"),
+            output("unix:///run/podman/podman.sock\n"),
+            output("podman-id\n"),
+            output(text),
+        ],
     );
     let inventory = provider.discover().await.expect("discover");
     assert_eq!(inventory.containers.len(), 2);
@@ -147,4 +159,14 @@ fn dedup_merges_same_endpoint_and_keeps_distinct() {
     });
     let merged = dedup_inventory(vec![first, second]);
     assert_eq!(merged.runtimes.len(), 1, "общий daemon не дублируется");
+}
+
+#[tokio::test]
+async fn remote_context_is_rejected_without_info_or_ps() {
+    let (provider, calls) = provider(RuntimeKind::Docker, vec![output("production\n")]);
+    let error = provider.discover().await.expect_err("remote context");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1, "после отказа не должно быть info/ps");
+    assert!(!calls.iter().any(|call| call.contains(&"ps".to_string())));
 }

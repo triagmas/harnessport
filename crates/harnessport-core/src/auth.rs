@@ -83,12 +83,7 @@ impl CoreAuth {
         }
         #[cfg(windows)]
         {
-            let _ = state_dir;
-            // ACL owner-only не реализован: не пишем секрет вовсе.
-            Err(PortError::new(
-                ErrorCode::EngineError,
-                "Windows: ACL для файла токена не реализован, Core не запускается (fail-closed)",
-            ))
+            load_or_create_windows(state_dir)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -396,4 +391,38 @@ mod tests {
         eprintln!("ВЫПОЛНЕНО: писатель не вызван, файл удалён");
         let _ = std::fs::remove_dir_all(&directory);
     }
+}
+
+#[cfg(windows)]
+fn load_or_create_windows(state_dir: &Path) -> Result<CoreAuth, PortError> {
+    use harnessport_protocol::errors::ErrorCode;
+
+    crate::win_acl::ensure_secure_dir(state_dir).map_err(|error| {
+        PortError::new(ErrorCode::EngineError, format!("state dir ACL: {error}"))
+    })?;
+    let path = state_dir.join("api-token");
+    if path.exists() {
+        crate::win_acl::verify_secure(&path).map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("token ACL: {error}"))
+        })?;
+        let token = fs::read_to_string(&path)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let token = token.trim().to_string();
+        if token.len() != TOKEN_BYTES * 2 || !token.chars().all(|symbol| symbol.is_ascii_hexdigit())
+        {
+            return Err(PortError::new(ErrorCode::EngineError, "невалидный токен"));
+        }
+        return Ok(CoreAuth { token, path });
+    }
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+    let mut token = String::with_capacity(TOKEN_BYTES * 2);
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    crate::win_acl::write_secure_new(&path, token.as_bytes()).map_err(|error| {
+        PortError::new(ErrorCode::EngineError, format!("token create: {error}"))
+    })?;
+    Ok(CoreAuth { token, path })
 }

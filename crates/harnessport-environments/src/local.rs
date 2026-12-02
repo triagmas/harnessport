@@ -131,15 +131,11 @@ impl<P: ExecutableProbe> crate::EnvironmentProvider for LocalProvider<P> {
 
 /// Идентификатор host environment.
 pub fn host_environment_id(host_os: HostOs) -> Result<EnvironmentId, PortError> {
-    let locator = format!(
-        "host://{}",
-        match host_os {
-            HostOs::Windows => "windows",
-            HostOs::Linux => "linux",
-            HostOs::MacOs => "macos",
-        }
-    );
-    stable_environment_id(host_os, EnvironmentKind::Host, &locator)
+    stable_environment_id(
+        host_os,
+        EnvironmentKind::Host,
+        &crate::host_locator(host_os),
+    )
 }
 
 /// Отказ, если кандидат вне разрешённых корней.

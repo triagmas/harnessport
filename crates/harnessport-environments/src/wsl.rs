@@ -156,6 +156,10 @@ pub struct ConnectorGrant {
     pub environment_id: EnvironmentId,
     /// Подключение разрешено явно.
     pub allow_connect: bool,
+    /// Явно разрешён запуск остановленной среды (в остальных случаях отказ).
+    pub allow_boot: bool,
+    /// Корни, из которых разрешён helper.
+    pub trusted_helper_roots: Vec<PathBuf>,
 }
 
 /// Провайдер WSL.
@@ -203,14 +207,27 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             return Ok(Vec::new());
         }
         let argv = vec![OsString::from("--list"), OsString::from("--verbose")];
-        let output = self
+        let output = match self
             .runner
             .run(&self.wsl_executable, &argv, LIST_TIMEOUT, LIST_LIMIT)
-            .await?;
-        if output.status != 0 {
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                // Stale/failed refresh не оставляет доверенный snapshot.
+                if let Ok(mut known) = self.known.lock() {
+                    known.clear();
+                }
+                return Err(error);
+            }
+        };
+        if output.status != 0 || output.truncated {
+            if let Ok(mut known) = self.known.lock() {
+                known.clear();
+            }
             return Err(PortError::new(
                 ErrorCode::EngineError,
-                format!("wsl --list завершился с кодом {}", output.status),
+                format!("wsl --list неполон (код {})", output.status),
             ));
         }
         let text = decode_wsl_output(&output.stdout);
@@ -245,10 +262,21 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
                 "нет явного разрешения на connect",
             ));
         }
-        if connector.as_os_str().is_empty() || !connector.is_absolute() {
+        let connector_text = connector.to_string_lossy();
+        if !connector_text.starts_with('/') || connector_text.contains('\\') {
             return Err(PortError::new(
                 ErrorCode::EngineError,
-                "путь connector должен быть абсолютным",
+                "helper: нужен absolute Linux-путь (/...)",
+            ));
+        }
+        if !grant
+            .trusted_helper_roots
+            .iter()
+            .any(|root| connector.starts_with(root))
+        {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "helper вне trusted_helper_roots",
             ));
         }
         let distro = self
@@ -269,6 +297,12 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
                     "среда не найдена; сначала выполните discovery",
                 )
             })?;
+        if distro.state != EnvironmentState::Online && !grant.allow_boot {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "среда offline/unknown; нужен явный allow_boot",
+            ));
+        }
         let argv: Vec<OsString> = [
             "-d".to_string(),
             distro.name,

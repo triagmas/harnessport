@@ -149,6 +149,40 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
     }
 
     async fn endpoint(&self) -> Result<String, PortError> {
+        // Явно default context: пользовательский remote context не выбирается.
+        let context = self.call(&["context", "show"]).await?;
+        if context.status != 0 {
+            return Err(PortError::new(
+                ErrorCode::NotInstalled,
+                "context show недоступен",
+            ));
+        }
+        let selected = String::from_utf8_lossy(&context.stdout).trim().to_string();
+        if selected != "default" {
+            return Err(PortError::new(
+                ErrorCode::Unsupported,
+                format!("remote/неизвестный context отклонён: {selected}"),
+            ));
+        }
+        let host = self
+            .call(&[
+                "context",
+                "inspect",
+                "default",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ])
+            .await?;
+        let endpoint_host = String::from_utf8_lossy(&host.stdout).trim().to_string();
+        let local = endpoint_host.starts_with("unix://")
+            || endpoint_host.starts_with("npipe://")
+            || (endpoint_host.is_empty() && cfg!(windows));
+        if host.status != 0 || !local {
+            return Err(PortError::new(
+                ErrorCode::Unsupported,
+                "endpoint не локальный; запрос отклонён без подключения",
+            ));
+        }
         let output = self.call(&["info", "--format", "{{.ID}}"]).await?;
         if output.status != 0 {
             return Err(PortError::new(

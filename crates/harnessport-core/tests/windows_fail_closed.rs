@@ -1,14 +1,32 @@
-//! Windows: CoreAuth намеренно fail-closed (ACL ещё не реализован).
-//!
-//! Тест проверяет наблюдаемое поведение: `CoreState::new` возвращает ошибку,
-//! токен и база не создаются. ACL не обходим.
+//! Windows: state dir и token создаются с owner-only protected DACL.
 
 #![cfg(windows)]
 
 #[test]
-fn core_state_fails_closed_and_creates_no_files() {
+fn secure_core_state_creates_owner_only_token() {
     let directory = std::env::temp_dir().join(format!(
-        "harnessport-win-fail-closed-{}-{}",
+        "harnessport-win-secure-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("secure state");
+    drop(state);
+    harnessport_core::win_acl::verify_secure(&directory).expect("state dir owner-only");
+    let token_path = directory.join("api-token");
+    harnessport_core::win_acl::verify_secure(&token_path).expect("token owner-only");
+    let token = std::fs::read_to_string(&token_path).expect("token");
+    assert_eq!(token.trim().len(), 64, "токен из 32 байт hex");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn existing_insecure_token_is_rejected() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-win-insecure-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -16,18 +34,9 @@ fn core_state_fails_closed_and_creates_no_files() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&directory).expect("tmp");
+    std::fs::write(directory.join("api-token"), "00".repeat(32)).expect("write");
     let error = harnessport_core::api::CoreState::new(&directory)
-        .expect_err("Windows CoreAuth обязан вернуть ошибку");
-    assert!(
-        error.message.to_lowercase().contains("acl")
-            || error.message.to_lowercase().contains("windows")
-            || error.message.to_lowercase().contains("права"),
-        "ожидалась fail-closed ошибка: {error:?}"
-    );
-    assert!(!directory.join("api-token").exists(), "токен не создан");
-    assert!(
-        !directory.join("registry.sqlite").exists(),
-        "registry.sqlite не создан"
-    );
+        .expect_err("обычный файл без DACL должен быть отклонён");
+    assert!(!error.message.is_empty());
     let _ = std::fs::remove_dir_all(&directory);
 }
