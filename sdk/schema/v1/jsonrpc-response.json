@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "Унифицированные коды ошибок Core и Plugin IPC.",
+      "oneOf": [
+        {
+          "const": "NOT_INSTALLED",
+          "description": "Движок не установлен в выбранном окружении.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_AUTHENTICATED",
+          "description": "Движок установлен, но требует входа.",
+          "type": "string"
+        },
+        {
+          "const": "UNSUPPORTED",
+          "description": "Возможность не поддерживается адаптером.",
+          "type": "string"
+        },
+        {
+          "const": "INCOMPATIBLE_VERSION",
+          "description": "Версия несовместима с контрактом.",
+          "type": "string"
+        },
+        {
+          "const": "SESSION_NOT_FOUND",
+          "description": "Нативная сессия не найдена.",
+          "type": "string"
+        },
+        {
+          "const": "BUSY",
+          "description": "Ресурс занят другим владельцем.",
+          "type": "string"
+        },
+        {
+          "const": "DISCONNECTED",
+          "description": "Транспорт отключён.",
+          "type": "string"
+        },
+        {
+          "const": "PERMISSION_REQUIRED",
+          "description": "Нужен явный scoped grant.",
+          "type": "string"
+        },
+        {
+          "const": "ENGINE_ERROR",
+          "description": "Ошибка внутри движка.",
+          "type": "string"
+        },
+        {
+          "const": "CURSOR_GAP",
+          "description": "Запрошенный cursor старше доступной истории событий.",
+          "type": "string"
+        }
+      ]
+    },
+    "WireError": {
+      "description": "Ошибка на проводе (код + сообщение, без приватных данных).",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Машинный код из [`ErrorCode`]."
+        },
+        "message": {
+          "description": "Пояснение.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Ответ плагина.",
+  "properties": {
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WireError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Ошибка, если результата нет."
+    },
+    "id": {
+      "description": "Идентификатор исходного запроса.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "jsonrpc": {
+      "description": "Всегда `2.0`.",
+      "type": "string"
+    },
+    "result": {
+      "description": "Результат, если ошибки нет."
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id"
+  ],
+  "title": "Response",
+  "type": "object"
+}

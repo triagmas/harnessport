@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Возможность конкретного адаптера/установки.",
+  "properties": {
+    "limits": {
+      "description": "Ограничения (лимиты, scope), если есть."
+    },
+    "name": {
+      "description": "Имя, например `session.watch`.",
+      "type": "string"
+    },
+    "reason": {
+      "description": "Почему не поддерживается (без секретов).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "supported": {
+      "description": "Поддерживается ли.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "name",
+    "supported"
+  ],
+  "title": "Capability",
+  "type": "object"
+}

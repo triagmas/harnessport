@@ -1,0 +1,615 @@
+//! Минимальный loopback Core API (R1.7).
+//!
+//! Только 127.0.0.1/::1, только bearer-токен владельца, только чтение
+//! метаданных и поток событий. Никаких движков, remote-доступа и секретов в
+//! ответах: R1 проверяет контракт, а не интеграцию.
+
+use crate::auth::CoreAuth;
+use crate::events::{EventLog, RequestLedger, request_scope_key};
+use crate::registry::Registry;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use harnessport_protocol::capability::Capability;
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::events::EventEnvelope;
+use harnessport_protocol::identity::EnvironmentId;
+use serde::Deserialize;
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Состояние Core для headless API.
+#[derive(Clone, Debug)]
+pub struct CoreState {
+    /// Реестр метаданных.
+    pub registry: Arc<Mutex<Registry>>,
+    /// Журнал событий.
+    pub events: Arc<Mutex<EventLog>>,
+    /// Журнал идемпотентности для send-пути адаптеров: живёт дольше адаптера.
+    adapter_ledger: Arc<tokio::sync::Mutex<RequestLedger>>,
+    /// Возможности подключённых адаптеров.
+    pub capabilities: Vec<Capability>,
+    /// RAM-реестр принятых requestId (быстрый путь, без SQLite).
+    pub requests: Arc<Mutex<RequestLedger>>,
+    /// Авторизация.
+    pub auth: Arc<CoreAuth>,
+    /// Закреплённый дескриптор каталога состояния (anchored SQLite).
+    _state_guard: Option<StateAnchor>,
+}
+
+/// Unix держит каталог открытым; Windows — без fd, путь обычный.
+#[cfg(unix)]
+type StateAnchor = Arc<crate::state_dir::StateDir>;
+#[cfg(not(unix))]
+type StateAnchor = ();
+
+/// Каталог состояния → (путь к SQLite, закреплённый дескриптор).
+#[cfg(unix)]
+fn open_state_anchor(
+    state_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
+    let directory = crate::state_dir::StateDir::open(state_dir)?;
+    let path = directory.anchored_path("registry.sqlite");
+    Ok((path, Arc::new(directory)))
+}
+
+#[cfg(not(unix))]
+fn open_state_anchor(
+    state_dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
+    Ok((state_dir.join("registry.sqlite"), ()))
+}
+
+/// Бронь в RAM + SQLite с откатом RAM при ошибке БД.
+///
+/// Вся работа — в одном блокирующем вызове: если async-future отменят, задача
+/// в blocking pool всё равно доиграет до конца и снимет RAM-бронь при ошибке,
+/// а не оставит её «висеть» без записи в SQLite.
+pub(crate) fn claim_durably(
+    requests: &std::sync::Mutex<RequestLedger>,
+    registry: &std::sync::Mutex<Registry>,
+    key: &str,
+    environment_id: &str,
+    installation_id: &str,
+    engine_id: &str,
+    request_id: &str,
+) -> Result<bool, PortError> {
+    {
+        let mut ledger = requests.lock().expect("requests");
+        if !ledger.claim(key) {
+            return Ok(false);
+        }
+    }
+    let outcome = {
+        let registry = registry.lock().expect("registry");
+        registry.claim_request_scoped(environment_id, installation_id, engine_id, request_id)
+    };
+    match outcome {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            // Бронь БД не приняла: RAM-резерв нельзя оставлять навсегда, иначе
+            // этот Core будет отвечать deduplicated и после снятия строки.
+            let mut ledger = requests.lock().expect("requests");
+            let _ = ledger.release(key);
+            Ok(false)
+        }
+        Err(error) => {
+            let mut ledger = requests.lock().expect("requests");
+            let _ = ledger.release(key);
+            Err(PortError::new(ErrorCode::EngineError, error.to_string()))
+        }
+    }
+}
+
+impl CoreState {
+    /// Создаёт состояние: реестр в файле каталога состояния, авторизация рядом.
+    ///
+    /// Файл, а не память: scoped requestId, задачи и курсоры должны переживать
+    /// перезапуск Core (B2).
+    pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
+        // Сначала безопасность каталога состояния: CoreAuth открывает state dir
+        // без симлинков и падает до любых побочных файлов. Только потом SQLite,
+        // чтобы небезопасный путь не оставлял после себя registry.sqlite.
+        let auth = CoreAuth::load_or_create(state_dir)?;
+        // Закреплённый дескриптор каталога: SQLite открывается через
+        // `/proc/self/fd/<fd>/registry.sqlite`, а не по строковому пути, поэтому
+        // подмена entry в родителе между проверкой и open не срабатывает.
+        // Остаётся: symlink самого файла проверяется lstat-ом ниже, а предки
+        // должны быть доверенными (см. threat model в state_dir.rs).
+        let (registry_path, state_guard) = open_state_anchor(state_dir)?;
+        // Листовая подмена файла симлинком: отказ до открытия SQLite.
+        if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
+            if metadata.file_type().is_symlink() {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "registry.sqlite не должен быть симлинком",
+                ));
+            }
+        }
+        // На не-Linux путь резолвится заново. Создаём файл через проверенный
+        // dirfd, открываем SQLite по пути и сверяем inode: подмена предка до
+        // открытия SQLite обнаруживается. Окно после сверки остаётся — SQLite
+        // не принимает fd, поэтому это сужение, а не полная привязка.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let anchored_file = {
+            state_guard.verify_same_inode()?;
+            state_guard.open_file_anchored("registry.sqlite")?
+        };
+        let registry = Registry::open(&registry_path).map_err(|error| {
+            let code = match error {
+                crate::registry::RegistryError::Incompatible { .. } => {
+                    ErrorCode::IncompatibleVersion
+                }
+                _ => ErrorCode::EngineError,
+            };
+            PortError::new(code, error.to_string())
+        })?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        state_guard.verify_file_same_inode(&anchored_file, "registry.sqlite")?;
+        Ok(Self {
+            registry: Arc::new(Mutex::new(registry)),
+            events: Arc::new(Mutex::new(EventLog::new(1_000))),
+            capabilities: Vec::new(),
+            requests: Arc::new(Mutex::new(RequestLedger::new())),
+            adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
+            auth: Arc::new(auth),
+            _state_guard: Some(state_guard),
+        })
+    }
+
+    /// Пытается «забронировать» requestId в области environment+installation.
+    ///
+    /// Два уровня: сначала RAM-реестр (быстро, без диска), затем SQLite
+    /// (переживает перезапуск). Повтор в том же процессе отсекается RAM-ом и до
+    /// диска не доходит; повтор после рестарта отсекает SQLite.
+    pub fn claim_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, PortError> {
+        let key = request_scope_key(environment_id, installation_id, request_id);
+        claim_durably(
+            &self.requests,
+            &self.registry,
+            &key,
+            environment_id,
+            installation_id,
+            "",
+            request_id,
+        )
+    }
+
+    /// Асинхронная бронь для HTTP: синхронный SQLite не держит async-воркер.
+    pub async fn claim_request_async(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, PortError> {
+        let requests = Arc::clone(&self.requests);
+        let registry = Arc::clone(&self.registry);
+        let (environment, installation, request) = (
+            environment_id.to_string(),
+            installation_id.to_string(),
+            request_id.to_string(),
+        );
+        let key = request_scope_key(&environment, &installation, &request);
+        // Вся бронь — в blocking pool: отмена future не оставит RAM-бронь без
+        // записи в SQLite, closure доиграет и сама снимет её при ошибке БД.
+        tokio::task::spawn_blocking(move || {
+            claim_durably(
+                &requests,
+                &registry,
+                &key,
+                &environment,
+                &installation,
+                "",
+                &request,
+            )
+        })
+        .await
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
+    }
+
+    /// Общий журнал идемпотентности для `ProcessAdapter::send_message`.
+    ///
+    /// Адаптер пересоздаётся при разрыве транспорта, но бронь requestId должна
+    /// пережить перезапуск: повтор после неопределённой ошибки недопустим.
+    pub fn idempotency_ledger(&self) -> Arc<tokio::sync::Mutex<RequestLedger>> {
+        Arc::clone(&self.adapter_ledger)
+    }
+
+    /// Запускает адаптер из манифеста с общим журналом идемпотентности.
+    ///
+    /// Журнал передаётся прямо в конструктор (он обязателен), поэтому адаптер
+    /// не «донастраивается» после создания. Фабрика использует журнал Core;
+    /// вызывающий код вне Core может собрать адаптер только с явным журналом.
+    /// Политику (capabilities/grants) задаёт тот, кто знает установку.
+    pub async fn start_adapter(
+        &self,
+        manifest: harnessport_protocol::ipc::PluginManifest,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        crate::plugin_process::ProcessAdapter::start(
+            manifest,
+            self.idempotency_ledger(),
+            Arc::clone(&self.registry),
+        )
+        .await
+    }
+
+    /// То же, но из файла манифеста.
+    pub async fn start_adapter_from_manifest_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        crate::plugin_process::ProcessAdapter::from_manifest_path(
+            path,
+            self.idempotency_ledger(),
+            Arc::clone(&self.registry),
+        )
+        .await
+    }
+
+    /// Задаёт ёмкость журнала событий (для проверки вытеснения).
+    pub fn with_event_capacity(mut self, capacity: usize) -> Self {
+        self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
+        self
+    }
+
+    /// Добавляет возможность адаптера.
+    pub fn with_capabilities(mut self, capabilities: Vec<Capability>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+}
+
+/// Отклоняет привязку не к loopback.
+pub fn ensure_loopback(bind: SocketAddr) -> Result<SocketAddr, PortError> {
+    match bind.ip() {
+        IpAddr::V4(address) if address.is_loopback() => Ok(bind),
+        IpAddr::V6(address) if address.is_loopback() => Ok(bind),
+        other => Err(PortError::new(
+            ErrorCode::PermissionRequired,
+            format!("bind {other} запрещён: Core API слушает только loopback"),
+        )),
+    }
+}
+
+/// Строит router локального API.
+pub fn build_router(state: CoreState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/environments", get(environments))
+        .route("/v1/capabilities", get(capabilities))
+        .route("/v1/events", get(events))
+        .route("/v1/sessions", get(sessions))
+        .route("/v1/requests", post(claim_request_endpoint))
+        .route(
+            "/v1/requests/{environment_id}/{installation_id}/{request_id}",
+            get(request_status),
+        )
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct CursorQuery {
+    #[serde(default)]
+    cursor: u64,
+    #[serde(default)]
+    environment_id: Option<String>,
+    #[serde(default)]
+    stream_id: Option<String>,
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok", "protocolVersion": "1" }))
+}
+
+fn authorized(state: &CoreState, headers: &HeaderMap) -> bool {
+    let header = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let token = header.strip_prefix("Bearer ").unwrap_or_default();
+    state.auth.accepts(token)
+}
+
+fn unauthorized() -> Response {
+    let error = PortError::new(ErrorCode::NotAuthenticated, "нужен bearer-токен");
+    (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+}
+
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(PortError::new(ErrorCode::EngineError, message)),
+    )
+        .into_response()
+}
+
+async fn environments(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let registry = state.registry.lock().expect("registry");
+    match registry.list_environments() {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn capabilities(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(json!({ "items": state.capabilities })).into_response()
+}
+
+async fn sessions(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Query(query): Query<CursorQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(environment_id) = query.environment_id else {
+        return bad_request("нужен environment_id");
+    };
+    let requested = match EnvironmentId::new(environment_id) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&error.to_string()),
+    };
+    let registry = state.registry.lock().expect("registry");
+    let known = match registry.list_environments() {
+        Ok(items) => items,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+            )
+                .into_response();
+        }
+    };
+    if !known.iter().any(|item| item.id == requested) {
+        // Чужой/неизвестный scope не раскрывает даже список сессий.
+        return (
+            StatusCode::FORBIDDEN,
+            Json(PortError::permission_required(
+                "окружение не зарегистрировано в этом Core",
+            )),
+        )
+            .into_response();
+    }
+    match registry.list_sessions() {
+        Ok(items) => {
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.session.installation.environment_id == requested)
+                .collect();
+            Json(json!({ "items": filtered })).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestClaim {
+    environment_id: String,
+    installation_id: String,
+    request_id: String,
+}
+
+/// Приём запроса: это именно бронь requestId, а не создание задачи.
+///
+/// Возвращает 201 на новую область, 409 `BUSY` на повтор. Забронированный
+/// requestId можно прочитать через `GET /v1/requests/...` (в том числе после
+/// перезапуска Core) — 201 не выдаёт себя за созданную задачу.
+/// Проверяет идентификатор области: он должен однозначно читаться из URL.
+fn validate_scope_id(field: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("{field} не может быть пустым"));
+    }
+    if value != value.trim() {
+        return Err(format!("{field} не должен содержать пробелы по краям"));
+    }
+    if value == "." || value == ".." {
+        return Err(format!(
+            "{field} не может быть '.' или '..' (нормализуется URL)"
+        ));
+    }
+    if value
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err(format!(
+            "{field} не должен содержать '/', '\\' или управляющие символы"
+        ));
+    }
+    if value.chars().count() > 128 {
+        return Err(format!("{field} длиннее 128 символов"));
+    }
+    Ok(())
+}
+
+async fn claim_request_endpoint(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Json(body): Json<RequestClaim>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    // Идентификаторы должны переживать путь URL: клиенты нормализуют сегменты
+    // "." и "..", поэтому такие значения нельзя даже принимать в бронь.
+    for (field, value) in [
+        ("environment_id", body.environment_id.as_str()),
+        ("installation_id", body.installation_id.as_str()),
+        ("request_id", body.request_id.as_str()),
+    ] {
+        if let Err(message) = validate_scope_id(field, value) {
+            return bad_request(&message);
+        }
+    }
+    // Синхронный SQLite не должен держать async-воркер: только async-обёртка.
+    match state
+        .claim_request_async(
+            &body.environment_id,
+            &body.installation_id,
+            &body.request_id,
+        )
+        .await
+    {
+        Ok(true) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "accepted": true,
+                "requestId": body.request_id,
+                "environmentId": body.environment_id,
+                "installationId": body.installation_id,
+            })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "BUSY",
+                "message": "requestId уже принят в этой области",
+                "requestId": body.request_id,
+            })),
+        )
+            .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+    }
+}
+
+/// Читает забронированный requestId (persisted, переживает рестарт).
+async fn request_status(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    axum::extract::Path((environment_id, installation_id, request_id)): axum::extract::Path<(
+        String,
+        String,
+        String,
+    )>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let registry_handle = Arc::clone(&state.registry);
+    let lookup = (
+        environment_id.clone(),
+        installation_id.clone(),
+        request_id.clone(),
+    );
+    let found = tokio::task::spawn_blocking(move || {
+        let registry = registry_handle.lock().expect("registry");
+        registry.has_request(&lookup.0, &lookup.1, &lookup.2)
+    })
+    .await;
+    match found {
+        Ok(inner) => match inner {
+            Ok(true) => Json(json!({
+                "accepted": true,
+                "requestId": request_id,
+                "environmentId": environment_id,
+                "installationId": installation_id,
+            }))
+            .into_response(),
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "accepted": false, "requestId": request_id })),
+            )
+                .into_response(),
+            Err(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+            )
+                .into_response(),
+        },
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PortError::new(ErrorCode::EngineError, error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+async fn events(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Query(query): Query<CursorQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if let Some(stream) = &query.stream_id {
+        if stream != state.events.lock().expect("events").stream_id() {
+            return bad_request("неизвестный stream_id");
+        }
+    }
+    let log = state.events.lock().expect("events");
+    // При фильтре по окружению курсор относится к подмножеству событий, поэтому
+    // вытеснение в общем журнале не должно давать 409: отдаём доступное окно и
+    // явный маркер gap, чтобы подписчик решил сам. Без фильтра gap — ошибка.
+    let replay = match log.replay_after(query.cursor) {
+        Ok(events) => (events, false),
+        // Отдаём уцелевшее окно, а не пустой список: scoped-клиент терял
+        // доступные события, хотя они ещё в журнале.
+        Err(_) if query.environment_id.is_some() => (log.retained(), true),
+        Err(error) => {
+            // Дыра в истории: подписчик обязан пересинхронизироваться.
+            return (StatusCode::CONFLICT, Json(error)).into_response();
+        }
+    };
+    let (replay, gap) = replay;
+    // High-water курсор считаем по окну ДО фильтра: иначе при уцелевших чужих
+    // событиях клиент навсегда застревал на старом курсоре и вечном gap.
+    let window_cursor = replay
+        .last()
+        .map(|event| event.sequence)
+        .unwrap_or(query.cursor)
+        .max(query.cursor);
+    // Область: запрошенное окружение не должно получать события других сред.
+    let replay: Vec<_> = match query.environment_id.as_deref() {
+        Some(requested) => replay
+            .into_iter()
+            .filter(|event| event.environment_id.as_str() == requested)
+            .collect(),
+        None => replay,
+    };
+    let cursor = window_cursor;
+    drop(log);
+
+    let mut frames: Vec<Result<SseEvent, std::convert::Infallible>> = replay
+        .into_iter()
+        .map(|event| Ok(event_frame(event)))
+        .collect();
+    frames.push(Ok(SseEvent::default()
+        .event("cursor")
+        .data(json!({ "cursor": cursor, "gap": gap }).to_string())));
+    Sse::new(futures_util::stream::iter(frames))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+fn event_frame(event: EventEnvelope) -> SseEvent {
+    SseEvent::default()
+        .id(event.event_id.clone())
+        .event("core")
+        .data(serde_json::to_string(&event).unwrap_or_default())
+}

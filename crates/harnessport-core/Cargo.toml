@@ -1,0 +1,28 @@
+[package]
+name = "harnessport-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HarnessPort Core: scoped grants, event log, registry, plugin host and loopback API"
+
+[dependencies]
+harnessport-protocol = { path = "../harnessport-protocol" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+axum = "0.8.6"
+futures-util = "0.3.31"
+getrandom = "0.3.4"
+harnessport-registry = { path = "../harnessport-registry" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.177"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+rusqlite = { version = "0.37.0" }
+
+[features]
+# Только для интеграционных тестов: адаптер без durable-хранилища.
+testing = []

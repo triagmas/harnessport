@@ -1,0 +1,111 @@
+{
+  "$defs": {
+    "PluginKind": {
+      "description": "Тип плагина.",
+      "oneOf": [
+        {
+          "const": "engine-adapter",
+          "description": "Адаптер движка.",
+          "type": "string"
+        },
+        {
+          "const": "runtime-provider",
+          "description": "Провайдер контейнерного рантайма.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "engine-adapter"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "engine": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": "string"
+          }
+        },
+        "required": [
+          "engine"
+        ]
+      }
+    }
+  ],
+  "description": "Манифест плагина.",
+  "properties": {
+    "engine": {
+      "default": null,
+      "description": "Движок, который обслуживает адаптер.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "entry": {
+      "description": "Команда запуска (отдельные argv, без shell).",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "id": {
+      "description": "Идентификатор плагина (`harnessport-pi`).",
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/PluginKind",
+      "description": "Тип плагина."
+    },
+    "permissions": {
+      "default": [],
+      "description": "Запрошенные разрешения.",
+      "items": {
+        "enum": [
+          "session.read",
+          "session.send",
+          "session.watch",
+          "history.read",
+          "tool.observe",
+          "tool.provide",
+          "task.control",
+          "events.subscribe"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "sdk_api": {
+      "const": "1",
+      "description": "Версия SDK-контракта.",
+      "type": "string"
+    },
+    "version": {
+      "description": "Версия плагина.",
+      "pattern": "\\S",
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "kind",
+    "version",
+    "sdk_api",
+    "entry"
+  ],
+  "title": "PluginManifest",
+  "type": "object"
+}

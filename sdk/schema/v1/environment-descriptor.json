@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "EnvironmentKind": {
+      "description": "Тип окружения.",
+      "oneOf": [
+        {
+          "const": "host",
+          "description": "Обычный хост.",
+          "type": "string"
+        },
+        {
+          "const": "wsl_distro",
+          "description": "Дистрибутив WSL: Linux-окружение внутри Windows.",
+          "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "Локальный контейнер.",
+          "type": "string"
+        }
+      ]
+    },
+    "EnvironmentState": {
+      "description": "Состояние окружения.",
+      "oneOf": [
+        {
+          "const": "online",
+          "description": "Доступно.",
+          "type": "string"
+        },
+        {
+          "const": "offline",
+          "description": "Недоступно.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Ещё не проверялось.",
+          "type": "string"
+        }
+      ]
+    },
+    "HostOs": {
+      "description": "Хостовая ОС окружения.",
+      "oneOf": [
+        {
+          "const": "windows",
+          "description": "Windows.",
+          "type": "string"
+        },
+        {
+          "const": "linux",
+          "description": "Linux (включая WSL-дистрибутивы).",
+          "type": "string"
+        },
+        {
+          "const": "macos",
+          "description": "macOS.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Описание окружения, найденного Environment Layer.",
+  "properties": {
+    "host_os": {
+      "$ref": "#/$defs/HostOs",
+      "description": "Хостовая ОС."
+    },
+    "id": {
+      "$ref": "#/$defs/EnvironmentId",
+      "description": "Стабильный идентификатор окружения."
+    },
+    "kind": {
+      "$ref": "#/$defs/EnvironmentKind",
+      "description": "Тип окружения."
+    },
+    "locator": {
+      "description": "Адрес/способ подключения (например, `wsl://Ubuntu`).",
+      "type": "string"
+    },
+    "state": {
+      "$ref": "#/$defs/EnvironmentState",
+      "description": "Текущее состояние."
+    }
+  },
+  "required": [
+    "id",
+    "host_os",
+    "kind",
+    "locator",
+    "state"
+  ],
+  "title": "EnvironmentDescriptor",
+  "type": "object"
+}

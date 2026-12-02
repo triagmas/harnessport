@@ -1,0 +1,15 @@
+[package]
+name = "harnessport-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HarnessPort Core wire and domain contracts (identity, capabilities, events, plugin IPC)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+schemars = { version = "1.0", features = ["derive"] }
+
+[dev-dependencies]
+jsonschema = "0.26"

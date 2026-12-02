@@ -1,0 +1,16 @@
+[package]
+name = "harnessportd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "HarnessPort Core daemon (R1, loopback-only headless API)"
+
+[[bin]]
+name = "harnessportd"
+path = "src/main.rs"
+
+[dependencies]
+harnessport-core = { path = "../harnessport-core" }
+harnessport-protocol = { path = "../harnessport-protocol" }
+axum = "0.8.6"
+tokio = { workspace = true }

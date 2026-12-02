@@ -1,0 +1,141 @@
+{
+  "$defs": {
+    "EngineInstallationRef": {
+      "description": "Ссылка на конкретную установку движка в окружении.",
+      "properties": {
+        "engine_id": {
+          "description": "Идентификатор движка (`dsh`, `pi`, `opencode`, `codex`).",
+          "type": "string"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором находится установка."
+        },
+        "installation_id": {
+          "description": "Идентификатор установки внутри окружения.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "engine_id",
+        "installation_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "RequestScope": {
+      "description": "Область запроса: без неё плагин не понимает, к чему относится вызов.",
+      "properties": {
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором выполняется вызов."
+        },
+        "installation_id": {
+          "description": "Установка движка, если применимо.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "Идентификатор запроса для идемпотентности.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Нативная сессия, если применимо."
+        },
+        "task_id": {
+          "description": "Задача, если применимо.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "environment_id"
+      ],
+      "type": "object"
+    },
+    "SessionRef": {
+      "description": "Ссылка на нативную сессию движка. Это не копия истории, а адрес источника.",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/EngineInstallationRef",
+          "description": "Установка движка, которой принадлежит сессия."
+        },
+        "native_session_id": {
+          "description": "Нативный идентификатор сессии в движке.",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "Проект движка, если он известен.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "installation",
+        "native_session_id"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Запрос к плагину.",
+  "properties": {
+    "id": {
+      "description": "Идентификатор запроса (корреляция ответа).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "jsonrpc": {
+      "description": "Всегда `2.0`.",
+      "type": "string"
+    },
+    "method": {
+      "description": "Метод, например `initialize` или `listSessions`.",
+      "type": "string"
+    },
+    "params": {
+      "default": null,
+      "description": "Параметры метода."
+    },
+    "scope": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RequestScope"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Область вызова."
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "method"
+  ],
+  "title": "Request",
+  "type": "object"
+}

@@ -1,0 +1,960 @@
+//! Реестр метаданных на SQLite (R1.6).
+//!
+//! Здесь только адреса и состояния: окружения, установки, ссылки на нативные
+//! сессии, задачи и курсоры событий. Нативные диалоги, сообщения, credentials
+//! и содержимое истории в реестр не попадают и не дублируются.
+
+use harnessport_protocol::capability::Capability;
+use harnessport_protocol::identity::{
+    EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
+    HostOs, SessionRef,
+};
+use harnessport_protocol::task::TaskRef;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+/// Версия схемы, которую понимает эта сборка.
+pub const SCHEMA_VERSION: i64 = 7;
+
+/// Сбой реестра.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    /// Версия схемы БД новее, чем понимает Core: миграция запрещена.
+    #[error("incompatible schema version: db={found}, supported={SCHEMA_VERSION}")]
+    Incompatible {
+        /// Версия в файле БД.
+        found: i64,
+    },
+    /// Схема повреждена или не соответствует объявленной версии.
+    #[error("invalid schema: {0}")]
+    SchemaInvalid(String),
+    /// Ошибка SQLite.
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Некорректные данные в реестре.
+    #[error("реестр: {0}")]
+    Invalid(String),
+}
+
+/// Запись о нативной сессии (адрес + состояние, без истории).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionRecord {
+    /// Адрес сессии.
+    pub session: SessionRef,
+    /// Состояние, например `discovered`.
+    pub state: String,
+}
+
+impl SessionRecord {
+    /// Ключ идентичности для БД.
+    pub fn identity_key(&self) -> String {
+        self.session.identity_key()
+    }
+}
+
+/// Реестр метаданных.
+#[derive(Debug)]
+pub struct Registry {
+    connection: Connection,
+}
+
+/// Прагмы соединения, которые нельзя менять внутри транзакции.
+fn registry_prepare(connection: &Connection) -> Result<(), RegistryError> {
+    // Core не меняет journal_mode базы: WAL — свойство файла, и его смена
+    // изменила бы чужую (в том числе более новую) БД до проверки версии.
+    // Режим остаётся таким, каким его создал владелец.
+    connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
+impl Registry {
+    /// Открывает (или создаёт) реестр в файле и применяет схему.
+    ///
+    /// Версия читается под `BEGIN IMMEDIATE`: параллельный opener не увидит
+    /// устаревшую версию и не повторит шаг миграции. Проверка схемы идёт до
+    /// штампа `user_version` и до COMMIT, поэтому неудачная проверка не
+    /// оставляет базу помеченной новой версией.
+    pub fn open(path: &Path) -> Result<Self, RegistryError> {
+        let connection = Connection::open(path)?;
+        // Только чтение версии: не меняем journal_mode у чужой новой БД.
+        let precheck: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if precheck > SCHEMA_VERSION {
+            return Err(RegistryError::Incompatible { found: precheck });
+        }
+        // Ждём чужую write-транзакцию вместо мгновенного SQLITE_BUSY.
+        connection.busy_timeout(std::time::Duration::from_secs(10))?;
+        registry_prepare(&connection)?;
+        let registry = Self { connection };
+        registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let opened = (|| -> Result<(), RegistryError> {
+            let found: i64 = registry
+                .connection
+                .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if found > SCHEMA_VERSION {
+                // Fail-closed: не трогаем БД, которую писал более новый Core.
+                return Err(RegistryError::Incompatible { found });
+            }
+            registry.migrate()?;
+            if found > 0 && found < SCHEMA_VERSION {
+                if found < 4 {
+                    registry.migrate_request_ledger_engine()?;
+                }
+                if found < 5 {
+                    registry.rewrite_tasks_with_engine()?;
+                }
+                if found < 6 {
+                    registry.migrate_ledger_status()?;
+                }
+                if found < 7 {
+                    registry.migrate_ledger_lease()?;
+                }
+            }
+            // Сначала проверяем, только потом штампуем версию.
+            registry.verify_schema()?;
+            registry
+                .connection
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            Ok(())
+        })();
+        match opened {
+            Ok(()) => registry.connection.execute_batch("COMMIT;")?,
+            Err(error) => {
+                let _ = registry.connection.execute_batch("ROLLBACK;");
+                return Err(error);
+            }
+        }
+        Ok(registry)
+    }
+
+    /// Версия схемы в файле.
+    pub fn schema_version(&self) -> Result<i64, RegistryError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Открывает реестр в памяти (для тестов).
+    pub fn in_memory() -> Result<Self, RegistryError> {
+        let connection = Connection::open_in_memory()?;
+        let registry = Self { connection };
+        registry.migrate()?;
+        registry
+            .connection
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        Ok(registry)
+    }
+
+    fn migrate(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch(
+            r#"
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS environments (
+                id          TEXT PRIMARY KEY,
+                host_os     TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                locator     TEXT NOT NULL,
+                state       TEXT NOT NULL,
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS installations (
+                identity      TEXT PRIMARY KEY,
+                environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+                engine_id     TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                version       TEXT,
+                state         TEXT NOT NULL,
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                identity          TEXT PRIMARY KEY,
+                environment_id    TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+                engine_id         TEXT NOT NULL,
+                installation_id   TEXT NOT NULL,
+                native_session_id TEXT NOT NULL,
+                project_id        TEXT,
+                state             TEXT NOT NULL,
+                updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id         TEXT PRIMARY KEY,
+                request_id      TEXT NOT NULL,
+                environment_id  TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                engine_id       TEXT NOT NULL,
+                session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                state           TEXT NOT NULL,
+                updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (environment_id, installation_id, engine_id, request_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS event_cursors (
+                stream_id TEXT PRIMARY KEY,
+                cursor    INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS request_ledger (
+                environment_id  TEXT NOT NULL,
+                installation_id TEXT NOT NULL,
+                engine_id       TEXT NOT NULL DEFAULT '',
+                request_id      TEXT NOT NULL,
+                -- pending: бронь есть, отправка ещё не началась (ретрай
+                -- разрешён); dispatched: отправка началась (at-most-once).
+                status          TEXT NOT NULL DEFAULT 'dispatched',
+                owner_token     TEXT NOT NULL DEFAULT '',
+                lease_until     INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn migrate_ledger_lease(&self) -> Result<(), RegistryError> {
+        self.connection.execute_batch(
+            "ALTER TABLE request_ledger ADD COLUMN owner_token TEXT NOT NULL DEFAULT '';
+             ALTER TABLE request_ledger ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_ledger_status(&self) -> Result<(), RegistryError> {
+        // Старые брони считаются начавшими отправку: at-most-once важнее.
+        self.connection.execute_batch(
+            "ALTER TABLE request_ledger
+                 ADD COLUMN status TEXT NOT NULL DEFAULT 'dispatched';",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_request_ledger_engine(&self) -> Result<(), RegistryError> {
+        // Без своей транзакции: вызывается внутри общей транзакции open().
+        self.connection.execute_batch(
+            "CREATE TABLE request_ledger_v4 (
+                 environment_id  TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 engine_id       TEXT NOT NULL DEFAULT '',
+                 request_id      TEXT NOT NULL,
+                 created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                 PRIMARY KEY (environment_id, installation_id, engine_id, request_id)
+             );
+             INSERT INTO request_ledger_v4
+                 (environment_id, installation_id, engine_id, request_id, created_at)
+                 SELECT environment_id, installation_id, '', request_id, created_at
+                 FROM request_ledger;
+             DROP TABLE request_ledger;
+             ALTER TABLE request_ledger_v4 RENAME TO request_ledger;",
+        )?;
+        Ok(())
+    }
+
+    /// Сколько таблиц создано (для проверки схемы в тестах).
+    pub fn table_names(&self) -> Result<Vec<String>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Все колонки таблицы (для проверки отсутствия полей с текстом диалогов).
+    pub fn columns(&self, table: &str) -> Result<Vec<String>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Сохраняет или обновляет окружение.
+    pub fn upsert_environment(
+        &self,
+        environment: &EnvironmentDescriptor,
+    ) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO environments (id, host_os, kind, locator, state)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                host_os=excluded.host_os, kind=excluded.kind,
+                locator=excluded.locator, state=excluded.state,
+                updated_at=datetime('now')",
+            params![
+                environment.id.as_str(),
+                host_os_text(environment.host_os),
+                kind_text(environment.kind),
+                environment.locator,
+                state_text(environment.state),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Список окружений.
+    pub fn list_environments(&self) -> Result<Vec<EnvironmentDescriptor>, RegistryError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, host_os, kind, locator, state FROM environments ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut environments = Vec::new();
+        for row in rows {
+            let (id, host_os, kind, locator, state) = row?;
+            environments.push(EnvironmentDescriptor {
+                id: EnvironmentId::new(id)
+                    .map_err(|error| RegistryError::Invalid(error.to_string()))?,
+                host_os: host_os_from(&host_os)?,
+                kind: kind_from(&kind)?,
+                locator,
+                state: state_from(&state)?,
+            });
+        }
+        Ok(environments)
+    }
+
+    /// Сохраняет установку движка.
+    pub fn upsert_installation(
+        &self,
+        installation: &EngineInstallationRef,
+        version: Option<&str>,
+        state: &str,
+    ) -> Result<(), RegistryError> {
+        installation
+            .validate()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO installations (identity, environment_id, engine_id, installation_id, version, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(identity) DO UPDATE SET
+                version=excluded.version, state=excluded.state,
+                updated_at=datetime('now')",
+            params![
+                installation_identity(installation),
+                installation.environment_id.as_str(),
+                installation.engine_id,
+                installation.installation_id,
+                version,
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Сохраняет или обновляет ссылку на нативную сессию.
+    pub fn upsert_session(&self, session: &SessionRef, state: &str) -> Result<(), RegistryError> {
+        session
+            .validate()
+            .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO sessions (identity, environment_id, engine_id, installation_id,
+                                   native_session_id, project_id, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(identity) DO UPDATE SET
+                state=excluded.state,
+                project_id=COALESCE(excluded.project_id, sessions.project_id),
+                updated_at=datetime('now')",
+            params![
+                session.identity_key(),
+                session.installation.environment_id.as_str(),
+                session.installation.engine_id,
+                session.installation.installation_id,
+                session.native_session_id,
+                session.project_id,
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Все сессии.
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, RegistryError> {
+        let mut statement = self.connection.prepare(
+            "SELECT environment_id, engine_id, installation_id, native_session_id, project_id, state
+             FROM sessions ORDER BY identity",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (environment_id, engine_id, installation_id, native_session_id, project_id, state) =
+                row?;
+            sessions.push(SessionRecord {
+                session: SessionRef {
+                    installation: EngineInstallationRef {
+                        environment_id: EnvironmentId::new(environment_id)
+                            .map_err(|error| RegistryError::Invalid(error.to_string()))?,
+                        engine_id,
+                        installation_id,
+                    },
+                    native_session_id,
+                    project_id,
+                },
+                state,
+            });
+        }
+        Ok(sessions)
+    }
+
+    /// Сохраняет или обновляет задачу.
+    pub fn upsert_task(&self, task: &TaskRef, state: &str) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO tasks (task_id, request_id, environment_id, installation_id,
+                                engine_id, session_key, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(task_id) DO UPDATE SET
+                state=excluded.state, updated_at=datetime('now')",
+            params![
+                task.task_id,
+                task.request_id,
+                task.session_ref.installation.environment_id.as_str(),
+                task.session_ref.installation.installation_id,
+                task.session_ref.installation.engine_id,
+                task.session_ref.identity_key(),
+                state,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Состояние задачи.
+    pub fn task_state(&self, task_id: &str) -> Result<Option<String>, RegistryError> {
+        let state = self
+            .connection
+            .query_row(
+                "SELECT state FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(state)
+    }
+
+    /// v1 → v2: `tasks.request_id` был глобально уникален; scope — установка
+    /// сессии. Таблица пересобирается, данные сохраняются.
+    fn rewrite_tasks_with_engine(&self) -> Result<(), RegistryError> {
+        // После v5 область задачи — environment+installation+engine+requestId.
+        // Совпавшие в этой области строки молча не выбираем: отказ.
+        let conflicts: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM (
+                 SELECT s.environment_id, s.installation_id, s.engine_id, t.request_id
+                 FROM tasks t JOIN sessions s ON s.identity = t.session_key
+                 GROUP BY s.environment_id, s.installation_id, s.engine_id, t.request_id
+                 HAVING COUNT(*) > 1
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if conflicts > 0 {
+            return Err(RegistryError::SchemaInvalid(format!(
+                "миграция v5: {conflicts} конфликтующих requestId в одной установке движка; база не изменена"
+            )));
+        }
+        let before: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
+        self.connection.execute_batch(
+            "CREATE TABLE tasks_v5 (
+                 task_id         TEXT PRIMARY KEY,
+                 request_id      TEXT NOT NULL,
+                 environment_id  TEXT NOT NULL,
+                 installation_id TEXT NOT NULL,
+                 engine_id       TEXT NOT NULL,
+                 session_key     TEXT NOT NULL REFERENCES sessions(identity) ON DELETE CASCADE,
+                 state           TEXT NOT NULL,
+                 updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                 UNIQUE (environment_id, installation_id, engine_id, request_id)
+             );
+             INSERT INTO tasks_v5
+                 (task_id, request_id, environment_id, installation_id, engine_id,
+                  session_key, state, updated_at)
+                 SELECT t.task_id, t.request_id, s.environment_id, s.installation_id,
+                        s.engine_id, t.session_key, t.state, t.updated_at
+                 FROM tasks t JOIN sessions s ON s.identity = t.session_key;",
+        )?;
+        let after: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM tasks_v5", [], |row| row.get(0))?;
+        if after != before {
+            // Orphan-задачи (session_key без строки в sessions) не копируются.
+            return Err(RegistryError::SchemaInvalid(format!(
+                "миграция v5: скопировано {after} из {before} задач (orphan session_key); база не изменена"
+            )));
+        }
+        self.connection.execute_batch(
+            "DROP TABLE tasks;
+             ALTER TABLE tasks_v5 RENAME TO tasks;",
+        )?;
+        Ok(())
+    }
+
+    /// Проверяет, что таблицы и колонки действительно есть.
+    ///
+    /// Ложный `user_version` (или чужая схема под тем же номером) отвергается
+    /// до любых записей, а не принимается молча.
+    fn verify_schema(&self) -> Result<(), RegistryError> {
+        const REQUIRED: [(&str, &[&str]); 4] = [
+            (
+                "sessions",
+                &[
+                    "identity",
+                    "environment_id",
+                    "engine_id",
+                    "installation_id",
+                    "native_session_id",
+                    "project_id",
+                    "state",
+                ],
+            ),
+            (
+                "request_ledger",
+                &[
+                    "environment_id",
+                    "installation_id",
+                    "engine_id",
+                    "request_id",
+                    "status",
+                    "owner_token",
+                    "lease_until",
+                ],
+            ),
+            (
+                "tasks",
+                &[
+                    "task_id",
+                    "request_id",
+                    "environment_id",
+                    "installation_id",
+                    "engine_id",
+                    "session_key",
+                    "state",
+                ],
+            ),
+            ("event_cursors", &["stream_id", "cursor"]),
+        ];
+        for (table, columns) in REQUIRED {
+            let mut statement = self
+                .connection
+                .prepare(&format!("PRAGMA table_info({table})"))?;
+            let present: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            if present.is_empty() {
+                return Err(RegistryError::SchemaInvalid(format!("нет таблицы {table}")));
+            }
+            for column in columns {
+                if !present.iter().any(|item| item == column) {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "в {table} нет колонки {column}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Пытается «забронировать» requestId в области environment+installation.
+    ///
+    /// `true` — первый раз, `false` — повтор. Область обязательна: одинаковый
+    /// requestId в другой установке — другой запрос.
+    pub fn claim_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        self.claim_request_scoped(environment_id, installation_id, "", request_id)
+    }
+
+    /// Бронь send-пути: pending разрешает ретрай, пока отправка не началась.
+    ///
+    /// Семантика: новая бронь — `pending`; повторный вызов при `pending`
+    /// переводит её в `dispatched` и разрешает отправку (до отправки ничего не
+    /// ушло, ретрай безопасен). `dispatched` (включая legacy ''-брони)
+    /// блокирует повтор навсегда — at-most-once.
+    pub fn claim_send_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+        lease_seconds: i64,
+    ) -> Result<bool, RegistryError> {
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = self.claim_send_locked(
+            environment_id,
+            installation_id,
+            engine_id,
+            request_id,
+            owner_token,
+            lease_seconds,
+        );
+        match outcome {
+            Ok(result) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    fn claim_send_locked(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+        lease_seconds: i64,
+    ) -> Result<bool, RegistryError> {
+        let legacy: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND request_id = ?3 AND engine_id = '' AND status = 'dispatched'
+             )",
+            params![environment_id, installation_id, request_id],
+            |row| row.get(0),
+        )?;
+        if legacy {
+            return Ok(false);
+        }
+        let existing: Option<(String, String, i64)> = self
+            .connection
+            .query_row(
+                "SELECT status, owner_token, lease_until FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND engine_id = ?3 AND request_id = ?4",
+                params![environment_id, installation_id, engine_id, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let now: i64 = self
+            .connection
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        match existing {
+            None => {
+                self.connection.execute(
+                    "INSERT INTO request_ledger
+                         (environment_id, installation_id, engine_id, request_id,
+                          status, owner_token, lease_until)
+                     VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+                    params![
+                        environment_id,
+                        installation_id,
+                        engine_id,
+                        request_id,
+                        owner_token,
+                        now + lease_seconds
+                    ],
+                )?;
+                Ok(true)
+            }
+            Some((ref status, ref token, lease)) => {
+                if status == "dispatched" {
+                    return Ok(false);
+                }
+                // Живой владелец не отдаёт бронь: иначе два Core отправят дважды.
+                if lease > now && token != owner_token {
+                    return Ok(false);
+                }
+                let changed = self.connection.execute(
+                    "UPDATE request_ledger
+                     SET owner_token = ?5, lease_until = ?6
+                     WHERE environment_id = ?1 AND installation_id = ?2
+                       AND engine_id = ?3 AND request_id = ?4
+                       AND status = 'pending'
+                       AND (lease_until <= ?7 OR owner_token = ?5)",
+                    params![
+                        environment_id,
+                        installation_id,
+                        engine_id,
+                        request_id,
+                        owner_token,
+                        now + lease_seconds,
+                        now
+                    ],
+                )?;
+                Ok(changed == 1)
+            }
+        }
+    }
+
+    /// Снимает pending-бронь своего владельца (отмена до отправки).
+    pub fn release_pending_claim(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+    ) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "DELETE FROM request_ledger
+             WHERE environment_id = ?1 AND installation_id = ?2
+               AND engine_id = ?3 AND request_id = ?4
+               AND status = 'pending' AND owner_token = ?5",
+            params![
+                environment_id,
+                installation_id,
+                engine_id,
+                request_id,
+                owner_token
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Фиксирует начало отправки: ретраи становятся неразрешёнными.
+    pub fn mark_dispatched_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+        owner_token: &str,
+    ) -> Result<bool, RegistryError> {
+        let changed = self.connection.execute(
+            "UPDATE request_ledger SET status = 'dispatched', lease_until = 0
+             WHERE environment_id = ?1 AND installation_id = ?2
+               AND engine_id = ?3 AND request_id = ?4
+               AND status = 'pending' AND owner_token = ?5",
+            params![
+                environment_id,
+                installation_id,
+                engine_id,
+                request_id,
+                owner_token
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Бронь с явным движком: dsh и pi с одним installation_id различаются.
+    pub fn claim_request_scoped(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        if environment_id.trim().is_empty() || installation_id.trim().is_empty() {
+            return Err(RegistryError::Invalid(
+                "request scope: пустые environment_id/installation_id".to_string(),
+            ));
+        }
+        // Проверка и вставка — в одной write-транзакции: иначе HTTP wildcard
+        // и engine-scoped бронь могли обе пройти проверку на двух соединениях.
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<bool, RegistryError> {
+            // Бронь без движка (engine='') блокирует любой движок; запрос без
+            // движка (HTTP) блокируется любой бронью того же requestId.
+            let already: bool = if engine_id.is_empty() {
+                self.connection.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM request_ledger
+                         WHERE environment_id = ?1 AND installation_id = ?2
+                           AND request_id = ?3
+                     )",
+                    params![environment_id, installation_id, request_id],
+                    |row| row.get(0),
+                )?
+            } else {
+                self.connection.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM request_ledger
+                         WHERE environment_id = ?1 AND installation_id = ?2
+                           AND request_id = ?3 AND engine_id IN ('', ?4)
+                     )",
+                    params![environment_id, installation_id, request_id, engine_id],
+                    |row| row.get(0),
+                )?
+            };
+            if already {
+                return Ok(false);
+            }
+            let changed = self.connection.execute(
+                "INSERT OR IGNORE INTO request_ledger
+                     (environment_id, installation_id, engine_id, request_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![environment_id, installation_id, engine_id, request_id],
+            )?;
+            Ok(changed == 1)
+        })();
+        match outcome {
+            Ok(result) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    /// Был ли такой requestId в этой области.
+    pub fn has_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        request_id: &str,
+    ) -> Result<bool, RegistryError> {
+        let exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM request_ledger
+                 WHERE environment_id = ?1 AND installation_id = ?2 AND request_id = ?3",
+                params![environment_id, installation_id, request_id],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    /// Задача по requestId (защита от повторной вставки).
+    pub fn task_by_request(
+        &self,
+        environment_id: &str,
+        installation_id: &str,
+        engine_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>, RegistryError> {
+        // requestId уникален в области environment+installation+engine;
+        // без engine lookup вернул бы задачу другого движка.
+        let task = self
+            .connection
+            .query_row(
+                "SELECT task_id FROM tasks
+                 WHERE environment_id = ?1 AND installation_id = ?2
+                   AND engine_id = ?3 AND request_id = ?4",
+                params![environment_id, installation_id, engine_id, request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(task)
+    }
+
+    /// Сохраняет позицию подписчика событий.
+    pub fn save_cursor(&self, stream_id: &str, cursor: u64) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO event_cursors (stream_id, cursor) VALUES (?1, ?2)
+             ON CONFLICT(stream_id) DO UPDATE SET cursor=excluded.cursor, updated_at=datetime('now')",
+            params![stream_id, cursor],
+        )?;
+        Ok(())
+    }
+
+    /// Позиция подписчика событий.
+    pub fn load_cursor(&self, stream_id: &str) -> Result<u64, RegistryError> {
+        let cursor = self
+            .connection
+            .query_row(
+                "SELECT cursor FROM event_cursors WHERE stream_id = ?1",
+                params![stream_id],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?;
+        Ok(cursor.unwrap_or(0))
+    }
+}
+
+/// Ключ установки: environment + engine + installation.
+pub fn installation_identity(installation: &EngineInstallationRef) -> String {
+    format!(
+        "{}:{}|{}:{}|{}:{}",
+        installation.environment_id.as_str().len(),
+        installation.environment_id.as_str(),
+        installation.engine_id.len(),
+        installation.engine_id,
+        installation.installation_id.len(),
+        installation.installation_id,
+    )
+}
+
+fn host_os_text(value: HostOs) -> &'static str {
+    match value {
+        HostOs::Windows => "windows",
+        HostOs::Linux => "linux",
+        HostOs::MacOs => "macos",
+    }
+}
+
+fn host_os_from(value: &str) -> Result<HostOs, RegistryError> {
+    match value {
+        "windows" => Ok(HostOs::Windows),
+        "linux" => Ok(HostOs::Linux),
+        "macos" => Ok(HostOs::MacOs),
+        other => Err(RegistryError::Invalid(format!("host_os {other}"))),
+    }
+}
+
+fn kind_text(value: EnvironmentKind) -> &'static str {
+    match value {
+        EnvironmentKind::Host => "host",
+        EnvironmentKind::WslDistro => "wsl_distro",
+        EnvironmentKind::Container => "container",
+    }
+}
+
+fn kind_from(value: &str) -> Result<EnvironmentKind, RegistryError> {
+    match value {
+        "host" => Ok(EnvironmentKind::Host),
+        "wsl_distro" => Ok(EnvironmentKind::WslDistro),
+        "container" => Ok(EnvironmentKind::Container),
+        other => Err(RegistryError::Invalid(format!("kind {other}"))),
+    }
+}
+
+fn state_text(value: EnvironmentState) -> &'static str {
+    match value {
+        EnvironmentState::Online => "online",
+        EnvironmentState::Offline => "offline",
+        EnvironmentState::Unknown => "unknown",
+    }
+}
+
+fn state_from(value: &str) -> Result<EnvironmentState, RegistryError> {
+    match value {
+        "online" => Ok(EnvironmentState::Online),
+        "offline" => Ok(EnvironmentState::Offline),
+        "unknown" => Ok(EnvironmentState::Unknown),
+        other => Err(RegistryError::Invalid(format!("state {other}"))),
+    }
+}
+
+/// Совместимость: capability сохраняется только как имя+поддержка (без секретов).
+pub fn capability_pair(capability: &Capability) -> (String, bool) {
+    (capability.name.clone(), capability.supported)
+}

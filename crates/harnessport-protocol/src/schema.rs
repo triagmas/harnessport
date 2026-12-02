@@ -1,0 +1,128 @@
+//! Машинно-проверяемые JSON-схемы публичного контракта (R1.7).
+//!
+//! Схемы экспортируются в `sdk/schema/v1/` и проверяются снапшот-тестом:
+//! несовместимое изменение контракта ломает тест, а не тихую интеграцию.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Имя набора схем.
+pub const SCHEMA_VERSION: &str = "v1";
+
+/// Все публичные схемы контракта.
+pub fn schemas() -> BTreeMap<&'static str, Value> {
+    let mut result = BTreeMap::new();
+    result.insert(
+        "environment-descriptor",
+        to_value(schemars::schema_for!(
+            crate::identity::EnvironmentDescriptor
+        )),
+    );
+    result.insert(
+        "session-ref",
+        to_value(schemars::schema_for!(crate::identity::SessionRef)),
+    );
+    result.insert(
+        "capability",
+        to_value(schemars::schema_for!(crate::capability::Capability)),
+    );
+    result.insert(
+        "tool-descriptor",
+        to_value(schemars::schema_for!(crate::capability::ToolDescriptor)),
+    );
+    result.insert(
+        "tool-grant",
+        to_value(schemars::schema_for!(
+            crate::capability::ToolGrantDescriptor
+        )),
+    );
+    result.insert(
+        "scope-ref",
+        to_value(schemars::schema_for!(crate::capability::ScopeRef)),
+    );
+    result.insert(
+        "task-ref",
+        to_value(schemars::schema_for!(crate::task::TaskRef)),
+    );
+    result.insert(
+        "port-error",
+        to_value(schemars::schema_for!(crate::errors::PortError)),
+    );
+    result.insert(
+        "jsonrpc-request",
+        to_value(schemars::schema_for!(crate::ipc::Request)),
+    );
+    result.insert(
+        "jsonrpc-response",
+        to_value(schemars::schema_for!(crate::ipc::Response)),
+    );
+    result.insert(
+        "event-envelope",
+        to_value(schemars::schema_for!(crate::events::EventEnvelope)),
+    );
+    result.insert(
+        "event-payload",
+        to_value(schemars::schema_for!(crate::events::EventPayload)),
+    );
+    let mut manifest = to_value(schemars::schema_for!(crate::ipc::PluginManifest));
+    // Runtime требует engine у EngineAdapter: схема выражает то же условие,
+    // чтобы контракт и validate() не расходились.
+    // Выразимые в схеме семантические правила validate(): непустые id/entry,
+    // фиксированный sdkApi и закрытый список permissions.
+    manifest["properties"]["id"]["pattern"] = serde_json::json!("\\S");
+    manifest["properties"]["version"]["pattern"] = serde_json::json!("\\S");
+    // entry обязателен: Serde default [] и validate() отвергает пустой entry,
+    // поэтому схема не должна принимать отсутствующее поле.
+    if let Some(required) = manifest["required"].as_array_mut() {
+        if !required.iter().any(|value| value == "entry") {
+            required.push(serde_json::json!("entry"));
+        }
+    }
+    manifest["properties"]["entry"]["minItems"] = serde_json::json!(1);
+    if let Some(entry) = manifest["properties"]["entry"].as_object_mut() {
+        entry.remove("default");
+    }
+    manifest["properties"]["sdk_api"]["const"] = serde_json::json!(crate::ipc::SDK_API_VERSION);
+    manifest["properties"]["permissions"]["items"]["enum"] = serde_json::json!(
+        crate::ipc::KNOWN_PERMISSIONS
+            .iter()
+            .map(|value| serde_json::Value::String((*value).to_string()))
+            .collect::<Vec<_>>()
+    );
+    manifest["allOf"] = serde_json::json!([{
+        "if": {
+            "properties": { "kind": { "const": "engine-adapter" } },
+            "required": ["kind"]
+        },
+        "then": {
+            "properties": {
+                "engine": { "type": "string", "minLength": 1, "pattern": "\\S" }
+            },
+            "required": ["engine"]
+        }
+    }]);
+    result.insert("plugin-manifest", manifest);
+    result
+}
+
+fn to_value(schema: schemars::Schema) -> Value {
+    serde_json::to_value(schema).expect("схема сериализуется")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemas_are_objects_with_titles() {
+        let all = schemas();
+        assert!(all.len() >= 13, "схем должно быть не меньше тринадцати");
+        for (name, schema) in all {
+            assert!(schema.is_object(), "схема {name} — объект");
+            assert!(
+                schema.get("title").is_some() || schema.get("$ref").is_some(),
+                "схема {name} без title"
+            );
+        }
+    }
+}

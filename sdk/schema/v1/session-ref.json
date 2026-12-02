@@ -1,0 +1,56 @@
+{
+  "$defs": {
+    "EngineInstallationRef": {
+      "description": "Ссылка на конкретную установку движка в окружении.",
+      "properties": {
+        "engine_id": {
+          "description": "Идентификатор движка (`dsh`, `pi`, `opencode`, `codex`).",
+          "type": "string"
+        },
+        "environment_id": {
+          "$ref": "#/$defs/EnvironmentId",
+          "description": "Окружение, в котором находится установка."
+        },
+        "installation_id": {
+          "description": "Идентификатор установки внутри окружения.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment_id",
+        "engine_id",
+        "installation_id"
+      ],
+      "type": "object"
+    },
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Ссылка на нативную сессию движка. Это не копия истории, а адрес источника.",
+  "properties": {
+    "installation": {
+      "$ref": "#/$defs/EngineInstallationRef",
+      "description": "Установка движка, которой принадлежит сессия."
+    },
+    "native_session_id": {
+      "description": "Нативный идентификатор сессии в движке.",
+      "type": "string"
+    },
+    "project_id": {
+      "description": "Проект движка, если он известен.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "installation",
+    "native_session_id"
+  ],
+  "title": "SessionRef",
+  "type": "object"
+}
