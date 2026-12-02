@@ -14,11 +14,16 @@ pub mod wsl;
 pub use command::{CommandOutput, CommandRunner, SystemCommandRunner};
 pub use local::{EngineCandidate, ExecutableProbe, FsProbe, LocalProvider};
 pub use paths::{ScopedPath, normalize_environment_path};
-pub use wsl::{ConnectorSession, ConnectorSpawner, WslDistro, WslProvider, decode_wsl_output, parse_wsl_verbose};
+pub use wsl::{
+    ConnectorSession, ConnectorSpawner, WslDistro, WslProvider, decode_wsl_output,
+    parse_wsl_verbose,
+};
 
 use async_trait::async_trait;
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs};
+use harnessport_protocol::identity::{
+    EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
+};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -43,7 +48,10 @@ impl DiscoveryScope {
                     "permitted_roots: путь должен быть абсолютным",
                 ));
             }
-            if root.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+            if root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
                 return Err(PortError::new(
                     ErrorCode::EngineError,
                     "permitted_roots: traversal запрещён",
@@ -63,8 +71,10 @@ impl DiscoveryScope {
 #[async_trait]
 pub trait EnvironmentProvider: Send + Sync {
     /// Перечисляет окружения в заданных границах.
-    async fn discover(&self, scope: &DiscoveryScope)
-    -> Result<Vec<EnvironmentDescriptor>, PortError>;
+    async fn discover(
+        &self,
+        scope: &DiscoveryScope,
+    ) -> Result<Vec<EnvironmentDescriptor>, PortError>;
 }
 
 fn host_tag(host: HostOs) -> &'static str {
@@ -103,9 +113,8 @@ pub fn stable_environment_id(
     for byte in &digest[..16] {
         hex.push_str(&format!("{byte:02x}"));
     }
-    EnvironmentId::new(format!("env-{hex}")).map_err(|error| {
-        PortError::new(ErrorCode::EngineError, format!("environment id: {error}"))
-    })
+    EnvironmentId::new(format!("env-{hex}"))
+        .map_err(|error| PortError::new(ErrorCode::EngineError, format!("environment id: {error}")))
 }
 
 /// Описание текущего хоста, если он разрешён scope.

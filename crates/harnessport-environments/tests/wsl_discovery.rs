@@ -1,10 +1,10 @@
 use async_trait::async_trait;
+use harnessport_environments::DiscoveryScope;
 use harnessport_environments::command::{CommandOutput, CommandRunner};
 use harnessport_environments::wsl::{
     ConnectorGrant, ConnectorSession, ConnectorSpawner, WslProvider, decode_wsl_output,
     parse_wsl_verbose,
 };
-use harnessport_environments::DiscoveryScope;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentState, HostOs};
 use std::collections::VecDeque;
@@ -37,7 +37,11 @@ fn parses_states_and_keeps_unknown_localized() {
     assert_eq!(distros[0].name, "Ubuntu-24.04");
     assert_eq!(distros[0].state, EnvironmentState::Online);
     assert_eq!(distros[1].state, EnvironmentState::Offline);
-    assert_eq!(distros[2].state, EnvironmentState::Unknown, "локализованный статус — unknown");
+    assert_eq!(
+        distros[2].state,
+        EnvironmentState::Unknown,
+        "локализованный статус — unknown"
+    );
     assert_eq!(distros[0].version, Some(2));
 }
 
@@ -55,10 +59,11 @@ impl CommandRunner for FakeRunner {
         _timeout: Duration,
         _max_bytes: usize,
     ) -> Result<CommandOutput, PortError> {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(argv.iter().map(|item| item.to_string_lossy().into_owned()).collect());
+        self.calls.lock().expect("calls").push(
+            argv.iter()
+                .map(|item| item.to_string_lossy().into_owned())
+                .collect(),
+        );
         self.outputs
             .lock()
             .expect("outputs")
@@ -79,19 +84,22 @@ impl ConnectorSpawner for FakeSpawner {
         argv: &[OsString],
         _environment_id: harnessport_protocol::identity::EnvironmentId,
     ) -> Result<ConnectorSession, PortError> {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(argv.iter().map(|item| item.to_string_lossy().into_owned()).collect());
-        Err(PortError::new(ErrorCode::NotInstalled, "fake: helper не установлен"))
+        self.calls.lock().expect("calls").push(
+            argv.iter()
+                .map(|item| item.to_string_lossy().into_owned())
+                .collect(),
+        );
+        Err(PortError::new(
+            ErrorCode::NotInstalled,
+            "fake: helper не установлен",
+        ))
     }
 }
 
-fn provider() -> (
-    WslProvider<FakeRunner, FakeSpawner>,
-    Arc<Mutex<Vec<Vec<String>>>>,
-    Arc<Mutex<Vec<Vec<String>>>>,
-) {
+type Provider = WslProvider<FakeRunner, FakeSpawner>;
+type Calls = Arc<Mutex<Vec<Vec<String>>>>;
+
+fn provider() -> (Provider, Calls, Calls) {
     let runner_calls = Arc::new(Mutex::new(Vec::new()));
     let spawner_calls = Arc::new(Mutex::new(Vec::new()));
     let runner = FakeRunner {
@@ -106,21 +114,20 @@ fn provider() -> (
         calls: spawner_calls.clone(),
     };
     (
-        WslProvider::new(
-            runner,
-            spawner,
-            PathBuf::from("wsl.exe"),
-            HostOs::Windows,
-        ),
+        WslProvider::new(runner, spawner, PathBuf::from("wsl.exe"), HostOs::Windows),
         runner_calls,
         spawner_calls,
     )
 }
 
+fn connector_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("harnessport-connector")
+}
+
 fn scope() -> DiscoveryScope {
     DiscoveryScope {
         permitted_hosts: vec![HostOs::Linux],
-        permitted_roots: vec![PathBuf::from("/home/test")],
+        permitted_roots: vec![std::env::temp_dir()],
         include_stopped: true,
     }
 }
@@ -153,18 +160,21 @@ async fn connect_requires_explicit_grant_and_does_not_spawn() {
         allow_connect: false,
     };
     let error = provider
-        .connect(&denied, Path::new("/opt/harnessport/connector"))
+        .connect(&denied, connector_path().as_path())
         .await
         .expect_err("без grant нельзя");
     assert_eq!(error.code, ErrorCode::PermissionRequired);
-    assert!(spawner_calls.lock().expect("calls").is_empty(), "отказ не должен спавнить");
+    assert!(
+        spawner_calls.lock().expect("calls").is_empty(),
+        "отказ не должен спавнить"
+    );
 
     let allowed = ConnectorGrant {
         environment_id: id,
         allow_connect: true,
     };
     let error = provider
-        .connect(&allowed, Path::new("/opt/harnessport/connector"))
+        .connect(&allowed, connector_path().as_path())
         .await
         .expect_err("fake spawner возвращает ошибку");
     assert_eq!(error.code, ErrorCode::NotInstalled);
@@ -179,11 +189,12 @@ async fn unknown_environment_is_rejected_before_spawn() {
     let (provider, _runner_calls, spawner_calls) = provider();
     provider.discover(&scope()).await.expect("discover");
     let grant = ConnectorGrant {
-        environment_id: harnessport_protocol::identity::EnvironmentId::new("env-unknown").expect("id"),
+        environment_id: harnessport_protocol::identity::EnvironmentId::new("env-unknown")
+            .expect("id"),
         allow_connect: true,
     };
     let error = provider
-        .connect(&grant, Path::new("/opt/harnessport/connector"))
+        .connect(&grant, connector_path().as_path())
         .await
         .expect_err("неизвестная среда");
     assert_eq!(error.code, ErrorCode::SessionNotFound);

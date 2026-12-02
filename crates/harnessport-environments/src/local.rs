@@ -44,7 +44,7 @@ impl ExecutableProbe for FsProbe {
 }
 
 /// Кандидат установки движка.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EngineCandidate {
     /// Среда.
     pub environment_id: EnvironmentId,
@@ -116,11 +116,14 @@ impl<P: ExecutableProbe> crate::EnvironmentProvider for LocalProvider<P> {
             id,
             host_os: self.host_os,
             kind: EnvironmentKind::Host,
-            locator: format!("host://{}", match self.host_os {
-                HostOs::Windows => "windows",
-                HostOs::Linux => "linux",
-                HostOs::MacOs => "macos",
-            }),
+            locator: format!(
+                "host://{}",
+                match self.host_os {
+                    HostOs::Windows => "windows",
+                    HostOs::Linux => "linux",
+                    HostOs::MacOs => "macos",
+                }
+            ),
             state: EnvironmentState::Online,
         }])
     }

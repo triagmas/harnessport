@@ -8,7 +8,7 @@ use harnessport_runtimes::{
 };
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,10 +26,11 @@ impl CommandRunner for FakeRunner {
         _timeout: Duration,
         _max_bytes: usize,
     ) -> Result<CommandOutput, PortError> {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(argv.iter().map(|item| item.to_string_lossy().into_owned()).collect());
+        self.calls.lock().expect("calls").push(
+            argv.iter()
+                .map(|item| item.to_string_lossy().into_owned())
+                .collect(),
+        );
         self.outputs
             .lock()
             .expect("outputs")
@@ -46,21 +47,19 @@ fn output(text: &str) -> CommandOutput {
     }
 }
 
+type Calls = Arc<Mutex<Vec<Vec<String>>>>;
+
 fn provider(
     kind: RuntimeKind,
     outputs: Vec<CommandOutput>,
-) -> (CliRuntimeProvider<FakeRunner>, Arc<Mutex<Vec<Vec<String>>>>) {
+) -> (CliRuntimeProvider<FakeRunner>, Calls) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let runner = FakeRunner {
         outputs: Mutex::new(outputs.into_iter().map(Ok).collect()),
         calls: calls.clone(),
     };
     (
-        CliRuntimeProvider::new(
-            runner,
-            kind,
-            EnvironmentId::new("env-host").expect("id"),
-        ),
+        CliRuntimeProvider::new(runner, kind, EnvironmentId::new("env-host").expect("id")),
         calls,
     )
 }
@@ -90,7 +89,11 @@ async fn docker_inventory_is_sanitized_and_read_only() {
     let calls = calls.lock().expect("calls");
     assert_eq!(calls[0], vec!["info", "--format", "{{.ID}}"]);
     for call in calls.iter() {
-        assert!(!call.iter().any(|arg| matches!(arg.as_str(), "start" | "stop" | "rm" | "exec" | "run")));
+        assert!(
+            !call
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "start" | "stop" | "rm" | "exec" | "run"))
+        );
     }
 }
 

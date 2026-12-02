@@ -69,7 +69,9 @@ mod tests {
 
     #[test]
     fn rejects_relative_and_traversal() {
-        assert!(normalize_environment_path(&env(), EnvironmentKind::Host, "relative/path").is_err());
+        assert!(
+            normalize_environment_path(&env(), EnvironmentKind::Host, "relative/path").is_err()
+        );
         assert!(normalize_environment_path(&env(), EnvironmentKind::Host, "/tmp/../etc").is_err());
         assert!(normalize_environment_path(&env(), EnvironmentKind::Host, "").is_err());
         assert!(normalize_environment_path(&env(), EnvironmentKind::Host, "/tmp/\0x").is_err());
@@ -77,8 +79,9 @@ mod tests {
 
     #[test]
     fn same_text_different_hosts_has_different_ids() {
-        let windows = crate::stable_environment_id(HostOs::Windows, EnvironmentKind::Host, "C:\\work")
-            .expect("win");
+        let windows =
+            crate::stable_environment_id(HostOs::Windows, EnvironmentKind::Host, "C:\\work")
+                .expect("win");
         let wsl = crate::stable_environment_id(HostOs::Linux, EnvironmentKind::WslDistro, "/work")
             .expect("wsl");
         assert_ne!(windows, wsl);
@@ -90,9 +93,10 @@ mod tests {
 
     #[test]
     fn normalizes_curdir_only() {
-        let scoped = normalize_environment_path(&env(), EnvironmentKind::Host, "/tmp/./x")
-            .expect("path");
-        assert_eq!(scoped.path, PathBuf::from("/tmp/x"));
+        let base = std::env::temp_dir();
+        let raw = base.join(".").join("x").to_string_lossy().into_owned();
+        let scoped = normalize_environment_path(&env(), EnvironmentKind::Host, &raw).expect("path");
+        assert_eq!(scoped.path, base.join("x"));
         assert_eq!(scoped.kind, EnvironmentKind::Host);
     }
 }

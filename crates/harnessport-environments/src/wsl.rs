@@ -181,7 +181,10 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
 
     /// Список известных дистрибутивов из последнего discovery.
     pub fn known(&self) -> Vec<WslDistro> {
-        self.known.lock().map(|guard| guard.clone()).unwrap_or_default()
+        self.known
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Перечисляет дистрибутивы без запуска.
@@ -276,6 +279,8 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         .into_iter()
         .map(OsString::from)
         .collect();
-        self.spawner.spawn(&argv, grant.environment_id.clone()).await
+        self.spawner
+            .spawn(&argv, grant.environment_id.clone())
+            .await
     }
 }

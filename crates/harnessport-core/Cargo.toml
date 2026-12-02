@@ -15,6 +15,8 @@ axum = "0.8.6"
 futures-util = "0.3.31"
 getrandom = "0.3.4"
 harnessport-registry = { path = "../harnessport-registry" }
+harnessport-environments = { path = "../harnessport-environments" }
+harnessport-runtimes = { path = "../harnessport-runtimes" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.177"

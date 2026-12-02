@@ -16,12 +16,22 @@ use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::events::EventEnvelope;
-use harnessport_protocol::identity::EnvironmentId;
+use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId};
+use harnessport_runtimes::RuntimeInventory;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Инвентарь, собранный Environment Layer (R2).
+#[derive(Clone, Debug, Default)]
+pub struct InventorySnapshot {
+    /// Найденные среды.
+    pub environments: Vec<EnvironmentDescriptor>,
+    /// Найденные runtime и контейнеры.
+    pub runtimes: RuntimeInventory,
+}
 
 /// Состояние Core для headless API.
 #[derive(Clone, Debug)]
@@ -40,6 +50,8 @@ pub struct CoreState {
     pub auth: Arc<CoreAuth>,
     /// Закреплённый дескриптор каталога состояния (anchored SQLite).
     _state_guard: Option<StateAnchor>,
+    /// Read-only инвентарь R2.
+    inventory: Arc<Mutex<InventorySnapshot>>,
 }
 
 /// Unix держит каталог открытым; Windows — без fd, путь обычный.
@@ -159,7 +171,23 @@ impl CoreState {
             adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
             auth: Arc::new(auth),
             _state_guard: Some(state_guard),
+            inventory: Arc::new(Mutex::new(InventorySnapshot::default())),
         })
+    }
+
+    /// Заменяет инвентарь сред и runtime.
+    pub fn set_inventory(&self, snapshot: InventorySnapshot) {
+        if let Ok(mut inventory) = self.inventory.lock() {
+            *inventory = snapshot;
+        }
+    }
+
+    /// Текущий инвентарь.
+    pub fn inventory_snapshot(&self) -> InventorySnapshot {
+        self.inventory
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Пытается «забронировать» requestId в области environment+installation.
@@ -286,6 +314,7 @@ pub fn build_router(state: CoreState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/environments", get(environments))
+        .route("/v1/runtimes", get(runtimes))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
         .route("/v1/sessions", get(sessions))
@@ -337,15 +366,41 @@ async fn environments(State(state): State<CoreState>, headers: HeaderMap) -> Res
     if !authorized(&state, &headers) {
         return unauthorized();
     }
+    let discovered = state.inventory_snapshot().environments;
     let registry = state.registry.lock().expect("registry");
     match registry.list_environments() {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Ok(mut items) => {
+            let mut seen: std::collections::BTreeSet<String> = items
+                .iter()
+                .map(|item| item.id.as_str().to_string())
+                .collect();
+            for environment in discovered {
+                if seen.insert(environment.id.as_str().to_string()) {
+                    items.push(environment);
+                }
+            }
+            Json(json!({ "items": items })).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(PortError::new(ErrorCode::EngineError, error.to_string())),
         )
             .into_response(),
     }
+}
+
+async fn runtimes(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let inventory = state.inventory_snapshot();
+    Json(json!({
+        "runtimes": inventory.runtimes.runtimes,
+        "containers": inventory.runtimes.containers,
+        "origin": "external",
+        "control": "observe",
+    }))
+    .into_response()
 }
 
 async fn capabilities(State(state): State<CoreState>, headers: HeaderMap) -> Response {

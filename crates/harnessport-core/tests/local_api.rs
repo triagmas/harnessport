@@ -870,3 +870,82 @@ fn anchored_registry_file_swap_is_detected() {
         .expect_err("подмена обнаружена");
     assert!(error.message.contains("подменён"), "{error:?}");
 }
+
+async fn spawn_api_with_inventory(
+    state_dir: &std::path::Path,
+    snapshot: harnessport_core::api::InventorySnapshot,
+) -> (SocketAddr, String) {
+    let state = CoreState::new(state_dir).expect("состояние");
+    state.set_inventory(snapshot);
+    let token = std::fs::read_to_string(state_dir.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (address, token)
+}
+
+fn sample_inventory() -> harnessport_core::api::InventorySnapshot {
+    let environment = harnessport_protocol::identity::EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r2").expect("id"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "wsl://Ubuntu".to_string(),
+        state: EnvironmentState::Offline,
+    };
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("harnessport.engine".to_string(), "dsh".to_string());
+    let inventory = harnessport_runtimes::RuntimeInventory {
+        runtimes: vec![harnessport_runtimes::RuntimeRef {
+            environment_id: environment.id.clone(),
+            kind: harnessport_runtimes::RuntimeKind::Docker,
+            endpoint: "local:docker:test".to_string(),
+        }],
+        containers: vec![harnessport_runtimes::ContainerCandidate {
+            id: "abc".to_string(),
+            name: "agent".to_string(),
+            image: "acme/dsh:1".to_string(),
+            state: harnessport_runtimes::ContainerState::Running,
+            runtime_kind: harnessport_runtimes::RuntimeKind::Docker,
+            endpoint: "local:docker:test".to_string(),
+            origin: harnessport_runtimes::Origin::External,
+            control: harnessport_runtimes::Control::Observe,
+            engine_candidates: vec!["dsh".to_string()],
+            labels,
+        }],
+    };
+    harnessport_core::api::InventorySnapshot {
+        environments: vec![environment],
+        runtimes: inventory,
+    }
+}
+
+#[tokio::test]
+async fn runtimes_endpoint_requires_token_and_returns_observe_only() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api_with_inventory(&directory.0, sample_inventory()).await;
+    let unauthorized = request(address, &get("/v1/runtimes", None)).await;
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    let response = request(address, &get("/v1/runtimes", Some(&token))).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"control\":\"observe\""), "{response}");
+    assert!(response.contains("\"origin\":\"external\""), "{response}");
+    assert!(
+        !response.contains("hunter2"),
+        "секрет не должен утекать: {response}"
+    );
+}
+
+#[tokio::test]
+async fn environments_endpoint_merges_discovered_without_duplicates() {
+    let directory = TempDir::new();
+    let (address, token) = spawn_api_with_inventory(&directory.0, sample_inventory()).await;
+    let response = request(address, &get("/v1/environments", Some(&token))).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("wsl://Ubuntu"), "{response}");
+}

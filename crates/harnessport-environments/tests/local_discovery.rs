@@ -1,6 +1,8 @@
-use harnessport_environments::local::{FsProbe, LocalProvider, KNOWN_ENGINES};
+use harnessport_environments::local::{FsProbe, KNOWN_ENGINES, LocalProvider};
 use harnessport_environments::{DiscoveryScope, current_host};
-use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentKind, EnvironmentState, HostOs};
+use harnessport_protocol::identity::{
+    EnvironmentDescriptor, EnvironmentKind, EnvironmentState, HostOs,
+};
 use std::path::PathBuf;
 
 #[tokio::test]
@@ -23,11 +25,22 @@ async fn discovers_only_allowed_roots_and_does_not_run_engines() {
         permitted_roots: vec![root.path().to_path_buf()],
         include_stopped: false,
     };
-    let candidates = provider.discover_candidates(&scope).await.expect("candidates");
+    let candidates = provider
+        .discover_candidates(&scope)
+        .await
+        .expect("candidates");
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|candidate| candidate.executable));
-    assert!(candidates.iter().all(|candidate| KNOWN_ENGINES.contains(&candidate.engine_id.as_str())));
-    assert!(candidates.iter().all(|candidate| candidate.path.starts_with(root.path())));
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| KNOWN_ENGINES.contains(&candidate.engine_id.as_str()))
+    );
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.path.starts_with(root.path()))
+    );
 }
 
 #[tokio::test]
@@ -40,10 +53,9 @@ async fn denied_host_returns_nothing() {
     };
     let scope = DiscoveryScope {
         permitted_hosts: vec![other],
-        permitted_roots: vec![PathBuf::from("/tmp")],
+        permitted_roots: vec![std::env::temp_dir()],
         include_stopped: false,
     };
-    let provider = provider;
     let found: Vec<EnvironmentDescriptor> = {
         use harnessport_environments::EnvironmentProvider;
         provider.discover(&scope).await.expect("discover")
@@ -56,7 +68,7 @@ async fn host_descriptor_is_stable_and_kind_is_host() {
     let provider = LocalProvider::new(FsProbe, current_host());
     let scope = DiscoveryScope {
         permitted_hosts: vec![current_host()],
-        permitted_roots: vec![PathBuf::from("/tmp")],
+        permitted_roots: vec![std::env::temp_dir()],
         include_stopped: false,
     };
     use harnessport_environments::EnvironmentProvider;

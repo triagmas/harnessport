@@ -111,10 +111,17 @@ mod tests {
 
     #[test]
     fn initialize_lists_methods() {
-        let (reply, stop) = handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        let (reply, stop) =
+            handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
         assert!(!stop);
         assert_eq!(reply["result"]["protocolVersion"], "1");
-        assert_eq!(reply["result"]["methods"].as_array().expect("methods").len(), 4);
+        assert_eq!(
+            reply["result"]["methods"]
+                .as_array()
+                .expect("methods")
+                .len(),
+            4
+        );
     }
 
     #[test]
@@ -126,13 +133,16 @@ mod tests {
 
     #[test]
     fn disconnect_stops_loop() {
-        let (_reply, stop) = handle(&json!({"jsonrpc":"2.0","id":3,"method":"environment.disconnect"}));
+        let (_reply, stop) =
+            handle(&json!({"jsonrpc":"2.0","id":3,"method":"environment.disconnect"}));
         assert!(stop);
     }
 
     #[test]
     fn unknown_engine_is_rejected() {
-        let (reply, _) = handle(&json!({"jsonrpc":"2.0","id":4,"method":"environment.probe","params":{"engineId":"bash"}}));
+        let (reply, _) = handle(
+            &json!({"jsonrpc":"2.0","id":4,"method":"environment.probe","params":{"engineId":"bash"}}),
+        );
         assert_eq!(reply["error"]["code"], -32602);
     }
 }

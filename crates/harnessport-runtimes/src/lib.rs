@@ -132,11 +132,7 @@ pub struct CliRuntimeProvider<R: CommandRunner> {
 
 impl<R: CommandRunner> CliRuntimeProvider<R> {
     /// Создаёт провайдер.
-    pub fn new(
-        runner: R,
-        kind: RuntimeKind,
-        environment_id: EnvironmentId,
-    ) -> Self {
+    pub fn new(runner: R, kind: RuntimeKind, environment_id: EnvironmentId) -> Self {
         Self {
             runner,
             executable: PathBuf::from(kind.executable()),
@@ -237,7 +233,10 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
     async fn discover(&self) -> Result<RuntimeInventory, PortError> {
         let endpoint = self.endpoint().await?;
         let output = match self.kind {
-            RuntimeKind::Docker => self.call(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"]).await?,
+            RuntimeKind::Docker => {
+                self.call(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+                    .await?
+            }
             RuntimeKind::Podman => self.call(&["ps", "-a", "--format", "json"]).await?,
         };
         if output.status != 0 {
@@ -254,12 +253,7 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
             .into_iter()
             .map(|row| {
                 self.candidate(
-                    &endpoint,
-                    &row.id,
-                    &row.name,
-                    &row.image,
-                    &row.state,
-                    row.labels,
+                    &endpoint, &row.id, &row.name, &row.image, &row.state, row.labels,
                 )
             })
             .collect();
@@ -334,7 +328,11 @@ fn parse_podman_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
         };
         let pick = |first: &str, second: &str| {
             let value = field(first);
-            if value.is_empty() { field(second) } else { value }
+            if value.is_empty() {
+                field(second)
+            } else {
+                value
+            }
         };
         rows.push(RawRow {
             id: pick("Id", "ID"),
