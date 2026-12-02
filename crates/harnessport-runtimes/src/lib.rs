@@ -183,7 +183,10 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 "endpoint не локальный; запрос отклонён без подключения",
             ));
         }
-        let output = self.call(&["info", "--format", "{{.ID}}"]).await?;
+        let endpoint_flag = endpoint_host.clone();
+        let output = self
+            .call(&["-H", &endpoint_flag, "info", "--format", "{{.ID}}"])
+            .await?;
         if output.status != 0 {
             return Err(PortError::new(
                 ErrorCode::NotInstalled,
@@ -268,10 +271,21 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
         let endpoint = self.endpoint().await?;
         let output = match self.kind {
             RuntimeKind::Docker => {
-                self.call(&["ps", "-a", "--no-trunc", "--format", "{{json .}}"])
+                self.call(&[
+                    "-H",
+                    &endpoint,
+                    "ps",
+                    "-a",
+                    "--no-trunc",
+                    "--format",
+                    "{{json .}}",
+                ])
+                .await?
+            }
+            RuntimeKind::Podman => {
+                self.call(&["-H", &endpoint, "ps", "-a", "--format", "json"])
                     .await?
             }
-            RuntimeKind::Podman => self.call(&["ps", "-a", "--format", "json"]).await?,
         };
         if output.status != 0 {
             return Err(PortError::new(

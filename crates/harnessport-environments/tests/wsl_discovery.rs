@@ -103,11 +103,18 @@ fn provider() -> (Provider, Calls, Calls) {
     let runner_calls = Arc::new(Mutex::new(Vec::new()));
     let spawner_calls = Arc::new(Mutex::new(Vec::new()));
     let runner = FakeRunner {
-        outputs: Mutex::new(VecDeque::from([Ok(CommandOutput {
-            status: 0,
-            stdout: utf16le_with_bom(TABLE),
-            truncated: false,
-        })])),
+        outputs: Mutex::new(VecDeque::from([
+            Ok(CommandOutput {
+                status: 0,
+                stdout: utf16le_with_bom(TABLE),
+                truncated: false,
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: utf16le_with_bom(TABLE),
+                truncated: false,
+            }),
+        ])),
         calls: runner_calls.clone(),
     };
     let spawner = FakeSpawner {

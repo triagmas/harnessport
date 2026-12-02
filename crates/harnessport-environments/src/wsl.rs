@@ -169,6 +169,7 @@ pub struct WslProvider<C: CommandRunner, S: ConnectorSpawner> {
     wsl_executable: PathBuf,
     host_os: HostOs,
     known: Mutex<Vec<WslDistro>>,
+    scope: Mutex<Option<DiscoveryScope>>,
 }
 
 impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
@@ -180,6 +181,7 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             wsl_executable,
             host_os,
             known: Mutex::new(Vec::new()),
+            scope: Mutex::new(None),
         }
     }
 
@@ -247,6 +249,9 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         if let Ok(mut known) = self.known.lock() {
             *known = distros;
         }
+        if let Ok(mut saved) = self.scope.lock() {
+            *saved = Some(scope.clone());
+        }
         Ok(descriptors)
     }
 
@@ -277,6 +282,31 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             return Err(PortError::new(
                 ErrorCode::PermissionRequired,
                 "helper вне trusted_helper_roots",
+            ));
+        }
+        let scope = self
+            .scope
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(None)
+            .ok_or_else(|| {
+                PortError::new(
+                    ErrorCode::PermissionRequired,
+                    "connect требует успешного discovery в этой сессии",
+                )
+            })?;
+        // Свежая проверка вместо кэша: остановленный distro не должен проскочить.
+        let fresh = self.discover(&scope).await?;
+        let wanted = fresh
+            .iter()
+            .find(|descriptor| descriptor.id == grant.environment_id)
+            .ok_or_else(|| {
+                PortError::new(ErrorCode::SessionNotFound, "среда не найдена (fresh)")
+            })?;
+        if wanted.state != EnvironmentState::Online && !grant.allow_boot {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "среда offline/unknown; нужен явный allow_boot",
             ));
         }
         let distro = self

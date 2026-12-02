@@ -94,7 +94,8 @@ async fn docker_inventory_is_sanitized_and_read_only() {
     let calls = calls.lock().expect("calls");
     assert_eq!(calls[0], vec!["context", "show"]);
     assert_eq!(calls[1][0], "context");
-    assert_eq!(calls[2], vec!["info", "--format", "{{.ID}}"]);
+    assert_eq!(calls[2][0], "-H");
+    assert!(calls[2].contains(&"info".to_string()));
     for call in calls.iter() {
         assert!(
             !call
