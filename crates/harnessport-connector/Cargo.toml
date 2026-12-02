@@ -1,0 +1,11 @@
+[package]
+name = "harnessport-connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harnessport-protocol = { path = "../harnessport-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
