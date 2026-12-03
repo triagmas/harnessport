@@ -185,7 +185,10 @@ async fn ps_is_pinned_to_verified_transport_uri() {
     );
     provider.discover().await.expect("discover");
     let calls = calls.lock().expect("calls");
-    let ps = calls.iter().find(|call| call.contains(&"ps".to_string())).expect("ps");
+    let ps = calls
+        .iter()
+        .find(|call| call.contains(&"ps".to_string()))
+        .expect("ps");
     let position = ps.iter().position(|item| item == "-H").expect("-H");
     assert_eq!(ps[position + 1], "unix:///var/run/docker.sock");
     assert!(!ps.iter().any(|item| item.starts_with("local:")));
