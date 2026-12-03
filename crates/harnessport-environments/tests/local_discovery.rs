@@ -210,3 +210,22 @@ async fn junction_parent_is_not_scanned() {
         .expect("junction");
     assert!(via_link.is_empty(), "junction-родитель не сканируется");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shim_candidates_are_discovered() {
+    let root = std::env::temp_dir().join(format!("harnessport-shim-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::write(root.join("dsh.cmd"), b"@echo off\n").expect("cmd");
+    let candidates = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![root.clone()],
+            include_stopped: true,
+        })
+        .await
+        .expect("candidates");
+    assert_eq!(candidates.len(), 1, "dsh.cmd найден");
+    assert!(candidates[0].path.ends_with("dsh.cmd"));
+    let _ = std::fs::remove_dir_all(&root);
+}

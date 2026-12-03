@@ -388,3 +388,12 @@ async fn failed_refresh_clears_previously_known_distros() {
     assert_eq!(error.code, ErrorCode::EngineError);
     assert!(provider.known().is_empty(), "stale snapshot очищен");
 }
+
+#[test]
+fn localized_header_is_not_a_distro() {
+    let text =
+        "  ИМЯ             СОСТОЯНИЕ       ВЕРСИЯ\r\n* Ubuntu-24.04    Running         2\r\n";
+    let distros = parse_wsl_verbose(text).expect("parse");
+    assert_eq!(distros.len(), 1);
+    assert_eq!(distros[0].name, "Ubuntu-24.04");
+}

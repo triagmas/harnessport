@@ -266,3 +266,19 @@ async fn podman_first_call_uses_local_store_and_rejects_remote() {
     let error = remote.discover().await.expect_err("remote-client");
     assert_eq!(error.code, ErrorCode::Unsupported);
 }
+
+#[tokio::test]
+async fn podman_names_array_and_malformed_id_are_handled() {
+    let text = r#"[{"Id":"aaaaaaaaaaaaaaaa","Names":["alpha","beta"],"Image":"img","State":"running","Labels":{}},{"Id":"bad id","Names":"bad","Image":"img","State":"running","Labels":{}}]"#;
+    let (podman, _calls) = provider(
+        RuntimeKind::Podman,
+        vec![
+            output("false|/run/podman/podman.sock\n"),
+            output("id\n"),
+            output(text),
+        ],
+    );
+    let inventory = podman.discover().await.expect("discover");
+    assert_eq!(inventory.containers.len(), 1, "malformed ID отброшен");
+    assert_eq!(inventory.containers[0].name, "alpha");
+}

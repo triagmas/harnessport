@@ -379,6 +379,26 @@ struct RawRow {
     labels: BTreeMap<String, String>,
 }
 
+/// Names может быть строкой или массивом (Podman JSON).
+fn names_value(value: &serde_json::Value) -> String {
+    match value.get("Names").or_else(|| value.get("Name")) {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(items)) => items
+            .first()
+            .and_then(|item| item.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn valid_container_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || symbol == '-' || symbol == '_')
+}
+
 fn parse_docker_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
     let mut rows = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -392,10 +412,14 @@ fn parse_docker_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
                 .unwrap_or_default()
                 .to_string()
         };
+        let id = field("ID");
+        if !valid_container_id(&id) {
+            continue;
+        }
         let labels_raw = field("Labels");
         rows.push(RawRow {
-            id: field("ID"),
-            name: field("Names"),
+            id,
+            name: names_value(&value),
             image: field("Image"),
             state: field("State"),
             labels: sanitized_labels(&labels_raw),
@@ -436,9 +460,13 @@ fn parse_podman_ps(text: &str) -> Result<Vec<RawRow>, PortError> {
                 value
             }
         };
+        let id = pick("Id", "ID");
+        if !valid_container_id(&id) {
+            continue;
+        }
         rows.push(RawRow {
-            id: pick("Id", "ID"),
-            name: pick("Names", "Name"),
+            id,
+            name: names_value(&value),
             image: field("Image"),
             state: pick("State", "Status"),
             labels: sanitized_labels(&labels_raw),

@@ -78,6 +78,10 @@ pub fn parse_wsl_verbose(text: &str) -> Result<Vec<WslDistro>, PortError> {
         if first.is_empty() {
             continue;
         }
+        // Локализованный заголовок не содержит числовой версии — пропуск.
+        if !tokens.iter().any(|token| token.parse::<u32>().is_ok()) {
+            continue;
+        }
         let version = match tokens.last() {
             Some(token) if token.chars().all(|symbol| symbol.is_ascii_digit()) => {
                 let parsed = token.parse::<u32>().unwrap_or_default();

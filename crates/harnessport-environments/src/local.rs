@@ -101,8 +101,15 @@ impl<P: ExecutableProbe> LocalProvider<P> {
                 continue;
             }
             for engine in KNOWN_ENGINES {
-                let path = root.join(engine);
-                if self.probe.is_executable(&path).await {
+                let mut found = None;
+                for file in engine_candidates(engine) {
+                    let path = root.join(&file);
+                    if self.probe.is_executable(&path).await {
+                        found = Some(path);
+                        break;
+                    }
+                }
+                if let Some(path) = found {
                     candidates.push(EngineCandidate {
                         environment_id: id.clone(),
                         engine_id: engine.to_string(),
@@ -154,6 +161,23 @@ pub fn host_environment_id(host_os: HostOs) -> Result<EnvironmentId, PortError> 
 }
 
 /// Отказ, если кандидат вне разрешённых корней.
+/// Windows: CLI-шим может быть .cmd/.exe/.bat; порядок предпочтения явный.
+fn engine_candidates(engine: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![
+            format!("{engine}.cmd"),
+            format!("{engine}.exe"),
+            format!("{engine}.bat"),
+            engine.to_string(),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![engine.to_string()]
+    }
+}
+
 fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {

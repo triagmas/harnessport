@@ -74,7 +74,7 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok((buffer, truncated))
 }
 
-async fn collect(mut child: Child, max_bytes: usize) -> std::io::Result<(CommandOutput, bool)> {
+async fn collect(child: &mut Child, max_bytes: usize) -> std::io::Result<(CommandOutput, bool)> {
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     // stdout и stderr читаются параллельно: полный stderr не блокирует child.
@@ -105,7 +105,7 @@ impl CommandRunner for SystemCommandRunner {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<CommandOutput, PortError> {
-        let child = Self::prepare(executable, argv).spawn().map_err(|error| {
+        let mut child = Self::prepare(executable, argv).spawn().map_err(|error| {
             let code = match error.kind() {
                 ErrorKind::NotFound => ErrorCode::NotInstalled,
                 ErrorKind::PermissionDenied => ErrorCode::PermissionRequired,
@@ -113,7 +113,7 @@ impl CommandRunner for SystemCommandRunner {
             };
             PortError::new(code, format!("не удалось запустить helper: {error}"))
         })?;
-        match tokio::time::timeout(timeout, collect(child, max_bytes)).await {
+        match tokio::time::timeout(timeout, collect(&mut child, max_bytes)).await {
             Ok(Ok((_, true))) => Err(PortError::new(
                 ErrorCode::EngineError,
                 format!("helper превысил лимит вывода {max_bytes} байт"),
@@ -123,10 +123,15 @@ impl CommandRunner for SystemCommandRunner {
                 ErrorCode::EngineError,
                 format!("ошибка чтения вывода helper: {error}"),
             )),
-            Err(_) => Err(PortError::new(
-                ErrorCode::EngineError,
-                format!("helper превысил таймаут {} мс", timeout.as_millis()),
-            )),
+            Err(_) => {
+                // Reaping: kill и wait, чтобы не оставлять zombie.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!("helper превысил таймаут {} мс", timeout.as_millis()),
+                ))
+            }
         }
     }
 }
