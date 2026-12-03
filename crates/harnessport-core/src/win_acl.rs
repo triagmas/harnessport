@@ -111,8 +111,23 @@ fn security_attributes(
     }
 }
 
+/// Отклоняет reparse point (symlink/junction) до открытия.
+pub fn reject_reparse(path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| format!("symlink_metadata: {error}"))?;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("reparse point запрещён".to_string());
+    }
+    Ok(())
+}
+
 /// Создаёт каталог с protected owner-only DACL или проверяет существующий.
 pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        reject_reparse(path)?;
+    }
     let sid = current_user_sid_string()?;
     let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))?);
     let mut attributes = security_attributes(&descriptor);
@@ -131,6 +146,9 @@ pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
 
 /// Создаёт новый файл с owner-only DACL. Существующий файл — ошибка.
 pub fn write_secure_new(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if path.exists() {
+        reject_reparse(path)?;
+    }
     let sid = current_user_sid_string()?;
     let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"))?);
     let mut attributes = security_attributes(&descriptor);

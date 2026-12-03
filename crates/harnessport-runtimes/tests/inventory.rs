@@ -111,8 +111,7 @@ async fn podman_array_and_labels_object_are_parsed() {
     let (provider, _calls) = provider(
         RuntimeKind::Podman,
         vec![
-            output("default\n"),
-            output("unix:///run/podman/podman.sock\n"),
+            output("/run/podman/podman.sock\n"),
             output("podman-id\n"),
             output(text),
         ],
@@ -228,4 +227,12 @@ async fn invalid_label_values_and_unknown_engine_are_dropped() {
         container.engine_candidates.is_empty(),
         "неизвестный engine отброшен"
     );
+}
+
+#[tokio::test]
+async fn podman_without_local_socket_is_rejected_before_ps() {
+    let (provider, calls) = provider(RuntimeKind::Podman, vec![output("\n")]);
+    let error = provider.discover().await.expect_err("нет local socket");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert_eq!(calls.lock().expect("calls").len(), 1);
 }

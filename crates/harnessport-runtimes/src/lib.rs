@@ -149,43 +149,67 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
     }
 
     async fn endpoint(&self) -> Result<(String, String), PortError> {
-        // Явно default context: пользовательский remote context не выбирается.
-        let context = self.call(&["context", "show"]).await?;
-        if context.status != 0 {
-            return Err(PortError::new(
-                ErrorCode::NotInstalled,
-                "context show недоступен",
-            ));
-        }
-        let selected = String::from_utf8_lossy(&context.stdout).trim().to_string();
-        if selected != "default" {
-            return Err(PortError::new(
-                ErrorCode::Unsupported,
-                format!("remote/неизвестный context отклонён: {selected}"),
-            ));
-        }
-        let host = self
-            .call(&[
-                "context",
-                "inspect",
-                "default",
-                "--format",
-                "{{.Endpoints.docker.Host}}",
-            ])
-            .await?;
-        let endpoint_host = String::from_utf8_lossy(&host.stdout).trim().to_string();
-        let local = endpoint_host.starts_with("unix://")
-            || endpoint_host.starts_with("npipe://")
-            || (endpoint_host.is_empty() && cfg!(windows));
-        if host.status != 0 || !local {
-            return Err(PortError::new(
-                ErrorCode::Unsupported,
-                "endpoint не локальный; запрос отклонён без подключения",
-            ));
-        }
-        let transport = endpoint_host.clone();
+        // Docker: только default context и unix/npipe. Podman: свой local-only путь.
+        let transport = match self.kind {
+            RuntimeKind::Docker => {
+                let context = self.call(&["context", "show"]).await?;
+                if context.status != 0 {
+                    return Err(PortError::new(
+                        ErrorCode::NotInstalled,
+                        "context show недоступен",
+                    ));
+                }
+                let selected = String::from_utf8_lossy(&context.stdout).trim().to_string();
+                if selected != "default" {
+                    return Err(PortError::new(
+                        ErrorCode::Unsupported,
+                        format!("remote/неизвестный context отклонён: {selected}"),
+                    ));
+                }
+                let host = self
+                    .call(&[
+                        "context",
+                        "inspect",
+                        "default",
+                        "--format",
+                        "{{.Endpoints.docker.Host}}",
+                    ])
+                    .await?;
+                let endpoint = String::from_utf8_lossy(&host.stdout).trim().to_string();
+                if host.status != 0
+                    || !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://"))
+                {
+                    return Err(PortError::new(
+                        ErrorCode::Unsupported,
+                        "endpoint не локальный; запрос отклонён",
+                    ));
+                }
+                endpoint
+            }
+            RuntimeKind::Podman => {
+                let socket = self
+                    .call(&["info", "--format", "{{.Host.RemoteSocket.Path}}"])
+                    .await?;
+                let path = String::from_utf8_lossy(&socket.stdout).trim().to_string();
+                if socket.status != 0 || path.is_empty() {
+                    return Err(PortError::new(
+                        ErrorCode::Unsupported,
+                        "Podman local socket не подтверждён",
+                    ));
+                }
+                if path.starts_with("unix://") || path.starts_with("npipe://") {
+                    path
+                } else {
+                    format!("unix://{path}")
+                }
+            }
+        };
+        let host_flag = match self.kind {
+            RuntimeKind::Docker => "-H",
+            RuntimeKind::Podman => "--url",
+        };
         let output = self
-            .call(&["-H", &transport, "info", "--format", "{{.ID}}"])
+            .call(&[host_flag, &transport, "info", "--format", "{{.ID}}"])
             .await?;
         if output.status != 0 {
             return Err(PortError::new(
@@ -281,10 +305,14 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
 impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
     async fn discover(&self) -> Result<RuntimeInventory, PortError> {
         let (transport, endpoint) = self.endpoint().await?;
+        let flag = match self.kind {
+            RuntimeKind::Docker => "-H",
+            RuntimeKind::Podman => "--url",
+        };
         let output = match self.kind {
             RuntimeKind::Docker => {
                 self.call(&[
-                    "-H",
+                    flag,
                     &transport,
                     "ps",
                     "-a",
@@ -295,7 +323,7 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
                 .await?
             }
             RuntimeKind::Podman => {
-                self.call(&["-H", &transport, "ps", "-a", "--format", "json"])
+                self.call(&[flag, &transport, "ps", "-a", "--format", "json"])
                     .await?
             }
         };

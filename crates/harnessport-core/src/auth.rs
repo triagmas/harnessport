@@ -402,6 +402,9 @@ fn load_or_create_windows(state_dir: &Path) -> Result<CoreAuth, PortError> {
     })?;
     let path = state_dir.join("api-token");
     if path.exists() {
+        crate::win_acl::reject_reparse(&path).map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("token reparse: {error}"))
+        })?;
         crate::win_acl::verify_secure(&path).map_err(|error| {
             PortError::new(ErrorCode::EngineError, format!("token ACL: {error}"))
         })?;
