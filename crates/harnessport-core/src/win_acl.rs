@@ -123,8 +123,20 @@ pub fn reject_reparse(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Отклоняет reparse point у любого существующего предка (ancestor swap).
+pub fn reject_reparse_ancestors(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || !ancestor.exists() {
+            continue;
+        }
+        reject_reparse(ancestor)?;
+    }
+    Ok(())
+}
+
 /// Создаёт каталог с protected owner-only DACL или проверяет существующий.
 pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
+    reject_reparse_ancestors(path)?;
     if path.exists() {
         reject_reparse(path)?;
     }
@@ -281,6 +293,15 @@ fn validate_allowed_ace(ace: &[u8], owner: &[u8]) -> Result<(), String> {
 /// Проверяет: DACL protected, owner — текущий пользователь, ровно один
 /// разрешающий ACE для owner и нет прочих ACE.
 pub fn verify_secure(path: &Path) -> Result<(), String> {
+    verify_secure_impl(path, true)
+}
+
+/// Как verify_secure, но допускает наследование DACL (файлы внутри защищённого каталога).
+pub fn verify_secure_inherited(path: &Path) -> Result<(), String> {
+    verify_secure_impl(path, false)
+}
+
+fn verify_secure_impl(path: &Path, require_protected: bool) -> Result<(), String> {
     let owner_expected = current_user_sid()?;
     let wide_path = wide(path.as_os_str());
     let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -310,7 +331,7 @@ pub fn verify_secure(path: &Path) -> Result<(), String> {
             return Err("DACL отсутствует".to_string());
         }
         let control = unsafe { (*(descriptor as *const SECURITY_DESCRIPTOR)).Control };
-        if control & SE_DACL_PROTECTED as u16 == 0 {
+        if require_protected && control & SE_DACL_PROTECTED as u16 == 0 {
             return Err("DACL наследуется (не protected)".to_string());
         }
         let ace_count = unsafe { (*dacl).AceCount } as usize;

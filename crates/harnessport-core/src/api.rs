@@ -152,6 +152,12 @@ impl CoreState {
             state_guard.verify_same_inode()?;
             state_guard.open_file_anchored("registry.sqlite")?
         };
+        #[cfg(windows)]
+        {
+            crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
+            })?;
+        }
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
@@ -163,6 +169,19 @@ impl CoreState {
         })?;
         #[cfg(all(unix, not(target_os = "linux")))]
         state_guard.verify_file_same_inode(&anchored_file, "registry.sqlite")?;
+        #[cfg(windows)]
+        for name in [
+            "registry.sqlite",
+            "registry.sqlite-wal",
+            "registry.sqlite-shm",
+        ] {
+            let path = state_dir.join(name);
+            if path.exists() {
+                crate::win_acl::verify_secure_inherited(&path).map_err(|error| {
+                    PortError::new(ErrorCode::EngineError, format!("{name} ACL: {error}"))
+                })?;
+            }
+        }
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),

@@ -197,6 +197,17 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                         "Podman local socket не подтверждён",
                     ));
                 }
+                let local_path = path.starts_with("unix://")
+                    || path.starts_with("npipe://")
+                    || path.starts_with("/run/")
+                    || path.starts_with("/var/run/")
+                    || path.starts_with("/tmp/");
+                if !local_path || path.contains("tcp://") || path.contains("ssh://") {
+                    return Err(PortError::new(
+                        ErrorCode::Unsupported,
+                        "Podman socket не локальный; запрос отклонён",
+                    ));
+                }
                 if path.starts_with("unix://") || path.starts_with("npipe://") {
                     path
                 } else {
