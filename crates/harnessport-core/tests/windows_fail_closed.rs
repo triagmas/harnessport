@@ -40,3 +40,24 @@ fn existing_insecure_token_is_rejected() {
     assert!(!error.message.is_empty());
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn state_dir_rename_blocked_while_core_runs() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-win-swap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    let state = harnessport_core::api::CoreState::new(&directory).expect("state");
+    let target = directory.with_extension("renamed");
+    assert!(
+        std::fs::rename(&directory, &target).is_err(),
+        "открытый dir-handle должен блокировать rename"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(&directory);
+    let _ = std::fs::remove_dir_all(&target);
+}

@@ -314,7 +314,7 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
     let handle = open_handle(
         path,
         0x0002_0000, // READ_CONTROL
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
     match verify_handle(handle, true) {
@@ -325,6 +325,32 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
             Err(error)
         }
     }
+}
+
+/// Удерживает state dir и всех существующих предков без FILE_SHARE_DELETE.
+/// Пока живы handles, rename/delete любого элемента цепочки заблокирован.
+pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
+    let mut guards = Vec::new();
+    for (index, ancestor) in state_dir.ancestors().enumerate() {
+        if ancestor.as_os_str().is_empty() || !ancestor.exists() {
+            continue;
+        }
+        reject_reparse(ancestor)?;
+        let handle = open_handle(
+            ancestor,
+            0x0002_0000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        if index == 0 {
+            if let Err(error) = verify_handle(handle, true) {
+                unsafe { CloseHandle(handle) };
+                return Err(error);
+            }
+        }
+        guards.push(FileGuard(handle));
+    }
+    Ok(guards)
 }
 
 fn verify_handle(

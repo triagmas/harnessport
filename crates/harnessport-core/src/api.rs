@@ -54,7 +54,7 @@ pub struct CoreState {
     inventory: Arc<Mutex<InventorySnapshot>>,
     /// Windows: открытый handle каталога состояния (ancestor swap).
     #[cfg(windows)]
-    _win_dir_guard: Option<std::sync::Arc<crate::win_acl::FileGuard>>,
+    _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
 }
 
 /// Unix держит каталог открытым; Windows — без fd, путь обычный.
@@ -175,11 +175,9 @@ impl CoreState {
                     })?;
                 }
             }
-            std::sync::Arc::new(
-                crate::win_acl::open_verified_dir(state_dir).map_err(|error| {
-                    PortError::new(ErrorCode::EngineError, format!("state dir handle: {error}"))
-                })?,
-            )
+            std::sync::Arc::new(crate::win_acl::hold_ancestor_chain(state_dir).map_err(
+                |error| PortError::new(ErrorCode::EngineError, format!("state chain: {error}")),
+            )?)
         };
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
