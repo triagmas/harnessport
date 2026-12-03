@@ -10,13 +10,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, WriteFile,
@@ -25,6 +25,51 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn current_user_sid_string() -> Result<String, String> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: псевдо-handle процесса.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err("OpenProcessToken для SDDL".to_string());
+    }
+    let mut size = 0u32;
+    // SAFETY: получение размера.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) };
+    let mut buffer = vec![0u8; size as usize];
+    // SAFETY: буфер достаточен.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    // SAFETY: закрываем handle.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err("TokenUser для SDDL".to_string());
+    }
+    let user: &TOKEN_USER = unsafe { &*buffer.as_ptr().cast() };
+    let mut string_ptr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: SID из TOKEN_USER; строка освобождается LocalFree.
+    let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string_ptr) };
+    if ok == 0 || string_ptr.is_null() {
+        return Err("ConvertSidToStringSidW".to_string());
+    }
+    let mut length = 0usize;
+    // SAFETY: строка с NUL.
+    while unsafe { *string_ptr.add(length) } != 0 {
+        length += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(string_ptr, length) };
+    let value = String::from_utf16_lossy(slice);
+    // SAFETY: строка выделена ConvertSidToStringSidW.
+    unsafe { LocalFree(string_ptr as *mut std::ffi::c_void) };
+    Ok(value)
 }
 
 fn sddl(value: &str) -> Result<PSECURITY_DESCRIPTOR, String> {
@@ -68,7 +113,8 @@ fn security_attributes(
 
 /// Создаёт каталог с protected owner-only DACL или проверяет существующий.
 pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
-    let descriptor = Descriptor(sddl("D:P(A;OICI;FA;;;OW)")?);
+    let sid = current_user_sid_string()?;
+    let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))?);
     let mut attributes = security_attributes(&descriptor);
     let wide_path = wide(path.as_os_str());
     // SAFETY: путь и SECURITY_ATTRIBUTES валидны на время вызова.
@@ -85,7 +131,8 @@ pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
 
 /// Создаёт новый файл с owner-only DACL. Существующий файл — ошибка.
 pub fn write_secure_new(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let descriptor = Descriptor(sddl("D:P(A;;FA;;;OW)")?);
+    let sid = current_user_sid_string()?;
+    let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"))?);
     let mut attributes = security_attributes(&descriptor);
     let wide_path = wide(path.as_os_str());
     // SAFETY: валидные путь/атрибуты; handle закрывается ниже.
@@ -209,6 +256,29 @@ pub fn verify_secure(path: &Path) -> Result<(), String> {
         let ace_count = unsafe { (*dacl).AceCount } as usize;
         if ace_count != 1 {
             return Err(format!("ожидался один ACE, найдено {ace_count}"));
+        }
+        let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+        let got = unsafe { GetAce(dacl, 0, &mut ace) };
+        if got == 0 || ace.is_null() {
+            return Err("GetAce(0) не удался".to_string());
+        }
+        let header = unsafe { &*(ace as *const ACE_HEADER) };
+        if header.AceType != 0 {
+            return Err("ACE не ACCESS_ALLOWED".to_string());
+        }
+        let allowed = unsafe { &*(ace as *const windows_sys::Win32::Security::ACCESS_ALLOWED_ACE) };
+        if allowed.Mask & 0x001F_01FF != 0x001F_01FF {
+            return Err("ACE без FILE_ALL_ACCESS".to_string());
+        }
+        let ace_size = header.AceSize as usize;
+        let sid_ptr = unsafe { (ace as *const u8).add(std::mem::size_of::<ACE_HEADER>() + 4) };
+        let sid_len = 8 + unsafe { *sid_ptr.add(1) } as usize * 4;
+        if std::mem::size_of::<ACE_HEADER>() + 4 + sid_len > ace_size {
+            return Err("SID выходит за границы ACE".to_string());
+        }
+        let ace_sid = unsafe { std::slice::from_raw_parts(sid_ptr, sid_len) };
+        if ace_sid != owner_expected.as_slice() {
+            return Err("ACE выдан не owner".to_string());
         }
         Ok(())
     })();
