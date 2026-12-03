@@ -78,3 +78,22 @@ async fn host_descriptor_is_stable_and_kind_is_host() {
     assert_eq!(first[0].state, EnvironmentState::Online);
     assert!(first[0].locator.starts_with("host://"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_is_not_an_executable_candidate() {
+    use harnessport_environments::local::ExecutableProbe;
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().expect("root");
+    let real = root.path().join("real-dsh");
+    std::fs::write(&real, b"#!/bin/sh\n").expect("write");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = root.path().join("dsh");
+    symlink(&real, &link).expect("symlink");
+    assert!(!FsProbe.is_executable(&link).await, "симлинк отклоняется");
+    assert!(
+        FsProbe.is_executable(&real).await,
+        "обычный файл принимается"
+    );
+}

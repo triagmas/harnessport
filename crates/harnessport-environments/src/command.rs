@@ -82,8 +82,9 @@ async fn collect(mut child: Child, max_bytes: usize) -> std::io::Result<(Command
         read_bounded(stdout, max_bytes),
         read_bounded(stderr, max_bytes)
     );
-    let (stdout, truncated) = out?;
-    let _ = err;
+    let (stdout, stdout_truncated) = out?;
+    let (_stderr, stderr_truncated) = err?;
+    let truncated = stdout_truncated || stderr_truncated;
     let status = child.wait().await?;
     Ok((
         CommandOutput {
@@ -113,7 +114,11 @@ impl CommandRunner for SystemCommandRunner {
             PortError::new(code, format!("не удалось запустить helper: {error}"))
         })?;
         match tokio::time::timeout(timeout, collect(child, max_bytes)).await {
-            Ok(Ok((output, _))) => Ok(output),
+            Ok(Ok((_, true))) => Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("helper превысил лимит вывода {max_bytes} байт"),
+            )),
+            Ok(Ok((output, false))) => Ok(output),
             Ok(Err(error)) => Err(PortError::new(
                 ErrorCode::EngineError,
                 format!("ошибка чтения вывода helper: {error}"),

@@ -23,3 +23,18 @@ async fn stderr_over_pipe_before_stdout_does_not_deadlock() {
     assert_eq!(output.status, 0);
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
 }
+
+#[tokio::test]
+async fn output_over_limit_is_typed_error_not_silent_status() {
+    let script = "printf '%010000d' 0";
+    let argv: Vec<OsString> = vec!["-c".into(), script.into()];
+    let error = SystemCommandRunner
+        .run(Path::new("/bin/sh"), &argv, Duration::from_secs(10), 64)
+        .await
+        .expect_err("лимит вывода должен быть ошибкой");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::EngineError,
+        "{error:?}"
+    );
+}

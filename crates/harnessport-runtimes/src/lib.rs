@@ -212,6 +212,14 @@ fn parse_state(raw: &str) -> ContainerState {
     }
 }
 
+fn valid_label_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.:/@ ".contains(symbol))
+}
+
 fn sanitized_labels(raw: &str) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
     for pair in raw.split(',') {
@@ -219,8 +227,12 @@ fn sanitized_labels(raw: &str) -> BTreeMap<String, String> {
             continue;
         };
         let key = key.trim();
-        if ALLOWED_LABELS.contains(&key) {
-            labels.insert(key.to_string(), value.trim().to_string());
+        let value = value.trim();
+        if ALLOWED_LABELS.contains(&key) && valid_label_value(value) {
+            if key == "harnessport.engine" && !ENGINE_HINTS.contains(&value) {
+                continue;
+            }
+            labels.insert(key.to_string(), value.to_string());
         }
     }
     labels

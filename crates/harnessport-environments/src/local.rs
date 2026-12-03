@@ -25,10 +25,11 @@ pub struct FsProbe;
 #[async_trait]
 impl ExecutableProbe for FsProbe {
     async fn is_executable(&self, path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
+        // symlink_metadata: симлинк — не исполняемый кандидат, даже если цель файл.
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
             return false;
         };
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return false;
         }
         #[cfg(unix)]

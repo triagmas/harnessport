@@ -193,3 +193,39 @@ async fn ps_is_pinned_to_verified_transport_uri() {
     assert_eq!(ps[position + 1], "unix:///var/run/docker.sock");
     assert!(!ps.iter().any(|item| item.starts_with("local:")));
 }
+
+#[tokio::test]
+async fn invalid_label_values_and_unknown_engine_are_dropped() {
+    let long = "a".repeat(200);
+    let text = format!(
+        r#"{{"ID":"x1","Names":"n","Image":"plain","State":"running","Labels":"com.docker.compose.project={long},com.docker.compose.service=ok,harnessport.engine=evil"}}"#
+    );
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([
+            Ok(output("default\n")),
+            Ok(output("unix:///var/run/docker.sock\n")),
+            Ok(output("id\n")),
+            Ok(output(&text)),
+        ])),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let provider = CliRuntimeProvider::new(
+        runner,
+        RuntimeKind::Docker,
+        EnvironmentId::new("env").expect("id"),
+    );
+    let inventory = provider.discover().await.expect("discover");
+    let container = &inventory.containers[0];
+    assert!(!container.labels.contains_key("com.docker.compose.project"));
+    assert_eq!(
+        container
+            .labels
+            .get("com.docker.compose.service")
+            .map(String::as_str),
+        Some("ok")
+    );
+    assert!(
+        container.engine_candidates.is_empty(),
+        "неизвестный engine отброшен"
+    );
+}
