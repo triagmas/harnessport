@@ -81,6 +81,7 @@ struct FakeSpawner {
 impl ConnectorSpawner for FakeSpawner {
     async fn spawn(
         &self,
+        _executable: &Path,
         argv: &[OsString],
         _environment_id: harnessport_protocol::identity::EnvironmentId,
     ) -> Result<ConnectorSession, PortError> {

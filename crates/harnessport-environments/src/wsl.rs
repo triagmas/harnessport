@@ -145,7 +145,7 @@ impl ConnectorSession {
             .stdout
             .take()
             .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdout недоступен"))?;
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut frame = serde_json::to_vec(&request)
                 .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
             frame.push(b'\n');
@@ -157,23 +157,60 @@ impl ConnectorSession {
                 .flush()
                 .await
                 .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
-            let mut line = String::new();
-            stdout
-                .read_line(&mut line)
-                .await
-                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
-            if line.is_empty() || line.len() > 64 * 1024 {
+            // Ограничение кадра проверяется до накопления: не более 64 KiB.
+            const MAX_FRAME: usize = 64 * 1024;
+            let mut line: Vec<u8> = Vec::new();
+            loop {
+                let chunk = stdout
+                    .fill_buf()
+                    .await
+                    .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+                if chunk.is_empty() {
+                    return Err(PortError::new(
+                        ErrorCode::Disconnected,
+                        "helper закрыл канал",
+                    ));
+                }
+                let newline = chunk.iter().position(|byte| *byte == b'\n');
+                let take = newline.map(|position| position + 1).unwrap_or(chunk.len());
+                if line.len() + take > MAX_FRAME + 1 {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "helper превысил лимит кадра",
+                    ));
+                }
+                line.extend_from_slice(&chunk[..take]);
+                stdout.consume(take);
+                if newline.is_some() {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&line);
+            let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("handshake JSON: {error}"))
+            })?;
+            if value.get("jsonrpc").and_then(|item| item.as_str()) != Some("2.0")
+                || value.get("id").and_then(|item| item.as_i64()) != Some(1)
+            {
                 return Err(PortError::new(
-                    ErrorCode::Disconnected,
-                    "helper закрыл канал или превысил кадр",
+                    ErrorCode::EngineError,
+                    "handshake: неверный jsonrpc/id",
                 ));
             }
-            serde_json::from_str::<serde_json::Value>(&line).map_err(|error| {
-                PortError::new(ErrorCode::EngineError, format!("handshake JSON: {error}"))
-            })
+            Ok(value)
         })
-        .await
-        .map_err(|_| PortError::new(ErrorCode::Disconnected, "таймаут handshake"))??;
+        .await;
+        let result = match outcome {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                let _ = self.child.kill().await;
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = self.child.kill().await;
+                return Err(PortError::new(ErrorCode::Disconnected, "таймаут handshake"));
+            }
+        };
         self.stdin = Some(stdin);
         self.stdout = Some(stdout);
         let version = result
@@ -212,6 +249,7 @@ pub trait ConnectorSpawner: Send + Sync {
     /// Запускает argv без shell.
     async fn spawn(
         &self,
+        executable: &std::path::Path,
         argv: &[OsString],
         environment_id: EnvironmentId,
     ) -> Result<ConnectorSession, PortError>;
@@ -412,7 +450,7 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         .map(OsString::from)
         .collect();
         self.spawner
-            .spawn(&argv, grant.environment_id.clone())
+            .spawn(&self.wsl_executable, &argv, grant.environment_id.clone())
             .await
     }
 }

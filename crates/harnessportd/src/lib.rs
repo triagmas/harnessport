@@ -42,13 +42,7 @@ pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Resu
         }
     }
     let runner = SystemCommandRunner;
-    let environment_id =
-        harnessport_protocol::identity::EnvironmentId::new("env-host").map_err(|error| {
-            PortError::new(
-                harnessport_protocol::errors::ErrorCode::EngineError,
-                error.to_string(),
-            )
-        })?;
+    let environment_id = harnessport_environments::local::host_environment_id(host)?;
     let mut runtimes = harnessport_runtimes::RuntimeInventory::default();
     for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
         let provider = CliRuntimeProvider::new(runner, kind, environment_id.clone());
@@ -95,12 +89,7 @@ pub async fn doctor_report(
         let provider = CliRuntimeProvider::new(
             runner,
             kind,
-            harnessport_protocol::identity::EnvironmentId::new("env-doctor").map_err(|error| {
-                PortError::new(
-                    harnessport_protocol::errors::ErrorCode::EngineError,
-                    error.to_string(),
-                )
-            })?,
+            harnessport_environments::local::host_environment_id(host)?,
         );
         match provider.discover().await {
             Ok(inventory) => runtimes.push(serde_json::json!({
@@ -153,18 +142,13 @@ pub struct SystemConnectorSpawner;
 impl harnessport_environments::wsl::ConnectorSpawner for SystemConnectorSpawner {
     async fn spawn(
         &self,
+        executable: &std::path::Path,
         argv: &[std::ffi::OsString],
         environment_id: harnessport_protocol::identity::EnvironmentId,
     ) -> Result<harnessport_environments::wsl::ConnectorSession, PortError> {
-        let executable = argv.first().ok_or_else(|| {
-            PortError::new(
-                harnessport_protocol::errors::ErrorCode::EngineError,
-                "argv пуст",
-            )
-        })?;
         let mut command = tokio::process::Command::new(executable);
         command
-            .args(&argv[1..])
+            .args(argv)
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -188,11 +172,27 @@ pub async fn connect_environment(
     grant: &harnessport_environments::wsl::ConnectorGrant,
     helper: &std::path::Path,
 ) -> Result<serde_json::Value, PortError> {
-    let executable = helper.to_string_lossy();
-    let argv = vec![executable.into_owned().into(), "--stdio".into()];
+    if !grant.allow_connect {
+        return Err(PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            "connect запрещён grant",
+        ));
+    }
+    if !helper.is_absolute()
+        || !grant
+            .trusted_helper_roots
+            .iter()
+            .any(|root| helper.starts_with(root))
+    {
+        return Err(PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            "helper вне trusted_helper_roots",
+        ));
+    }
+    let argv = vec!["--stdio".into()];
     use harnessport_environments::wsl::ConnectorSpawner as _;
     let mut session = SystemConnectorSpawner
-        .spawn(&argv, grant.environment_id.clone())
+        .spawn(helper, &argv, grant.environment_id.clone())
         .await?;
     let info = session.initialize().await?;
     session.disconnect().await?;
@@ -205,6 +205,7 @@ struct NoSpawner;
 impl harnessport_environments::wsl::ConnectorSpawner for NoSpawner {
     async fn spawn(
         &self,
+        _executable: &std::path::Path,
         _argv: &[std::ffi::OsString],
         _environment_id: harnessport_protocol::identity::EnvironmentId,
     ) -> Result<harnessport_environments::wsl::ConnectorSession, PortError> {

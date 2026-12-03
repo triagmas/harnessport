@@ -304,13 +304,18 @@ pub fn verify_secure(path: &Path) -> Result<(), String> {
         if got == 0 || ace.is_null() {
             return Err("GetAce(0) не удался".to_string());
         }
-        // Границы: ACE должен целиком лежать внутри DACL до создания среза.
+        // Границы: ACE должен целиком лежать внутри DACL до чтения заголовка.
         let dacl_len = unsafe { (*dacl).AclSize } as usize;
         let dacl_start = dacl as usize;
         let ace_addr = ace as usize;
         let offset = ace_addr
             .checked_sub(dacl_start)
             .ok_or_else(|| "ACE вне DACL".to_string())?;
+        if offset < std::mem::size_of::<ACL>()
+            || offset + std::mem::size_of::<ACE_HEADER>() > dacl_len
+        {
+            return Err("заголовок ACE вне DACL".to_string());
+        }
         let header = unsafe { &*(ace as *const ACE_HEADER) };
         let ace_size = header.AceSize as usize;
         check_ace_bounds(offset, ace_size, dacl_len)?;
