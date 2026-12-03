@@ -187,8 +187,17 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 endpoint
             }
             RuntimeKind::Podman => {
+                // Первый вызов сразу привязан к локальному сокету: никакой
+                // настроенный remote-connection не участвует.
+                let local_url = local_podman_url();
                 let socket = self
-                    .call(&["info", "--format", "{{.Host.RemoteSocket.Path}}"])
+                    .call(&[
+                        "--url",
+                        &local_url,
+                        "info",
+                        "--format",
+                        "{{.Host.RemoteSocket.Path}}",
+                    ])
                     .await?;
                 let path = String::from_utf8_lossy(&socket.stdout).trim().to_string();
                 if socket.status != 0 || path.is_empty() {
@@ -245,6 +254,24 @@ fn parse_state(raw: &str) -> ContainerState {
         "exited" | "stopped" | "created" | "paused" => ContainerState::Stopped,
         _ => ContainerState::Unknown,
     }
+}
+
+/// Локальный Podman endpoint; rootless — /run/user/<uid>, иначе /run/podman.
+fn local_podman_url() -> String {
+    #[cfg(unix)]
+    {
+        let uid = std::fs::metadata("/proc/self").ok().map(|metadata| {
+            use std::os::unix::fs::MetadataExt;
+            metadata.uid()
+        });
+        if let Some(uid) = uid {
+            let rootless = format!("/run/user/{uid}/podman/podman.sock");
+            if std::path::Path::new(&rootless).exists() {
+                return format!("unix://{rootless}");
+            }
+        }
+    }
+    "unix:///run/podman/podman.sock".to_string()
 }
 
 fn valid_label_value(value: &str) -> bool {

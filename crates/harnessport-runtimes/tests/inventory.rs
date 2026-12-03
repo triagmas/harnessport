@@ -236,3 +236,23 @@ async fn podman_without_local_socket_is_rejected_before_ps() {
     assert_eq!(error.code, ErrorCode::Unsupported);
     assert_eq!(calls.lock().expect("calls").len(), 1);
 }
+
+#[tokio::test]
+async fn podman_first_call_is_pinned_to_local_url() {
+    let (provider, calls) = provider(
+        RuntimeKind::Podman,
+        vec![
+            output("/run/podman/podman.sock\n"),
+            output("id\n"),
+            output("[]"),
+        ],
+    );
+    provider.discover().await.expect("discover");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls[0][0], "--url", "первый вызов должен быть привязан");
+    assert!(
+        calls[0][1].starts_with("unix://"),
+        "локальный unix socket: {}",
+        calls[0][1]
+    );
+}
