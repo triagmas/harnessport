@@ -218,6 +218,36 @@ fn sid_bytes(sid: *const std::ffi::c_void) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(sid, length) }.to_vec()
 }
 
+/// Проверяет ровно один ACCESS_ALLOWED ACE: тип, маску, длину SID и owner.
+/// Все чтения начинаются только после проверки минимального размера.
+fn validate_allowed_ace(ace: &[u8], owner: &[u8]) -> Result<(), String> {
+    const HEADER: usize = std::mem::size_of::<ACE_HEADER>() + 4;
+    if ace.len() < HEADER + 8 {
+        return Err("ACE короче минимального".to_string());
+    }
+    let declared = u16::from_le_bytes([ace[2], ace[3]]) as usize;
+    if declared != ace.len() || declared < HEADER + 8 {
+        return Err("AceSize не совпадает с длиной".to_string());
+    }
+    if ace[0] != 0 {
+        return Err("ACE не ACCESS_ALLOWED".to_string());
+    }
+    let mask = u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]);
+    if mask & 0x001F_01FF != 0x001F_01FF {
+        return Err("ACE без FILE_ALL_ACCESS".to_string());
+    }
+    let sid_count = ace[HEADER + 1] as usize;
+    let sid_len = 8 + sid_count * 4;
+    if HEADER + sid_len > declared {
+        return Err("SID выходит за границы ACE".to_string());
+    }
+    let sid = &ace[HEADER..HEADER + sid_len];
+    if sid != owner {
+        return Err("ACE выдан не owner".to_string());
+    }
+    Ok(())
+}
+
 /// Проверяет: DACL protected, owner — текущий пользователь, ровно один
 /// разрешающий ACE для owner и нет прочих ACE.
 pub fn verify_secure(path: &Path) -> Result<(), String> {
@@ -262,27 +292,33 @@ pub fn verify_secure(path: &Path) -> Result<(), String> {
         if got == 0 || ace.is_null() {
             return Err("GetAce(0) не удался".to_string());
         }
+        // Минимальный размер читаем как header (4 байта) до любых обращений к ACE.
         let header = unsafe { &*(ace as *const ACE_HEADER) };
-        if header.AceType != 0 {
-            return Err("ACE не ACCESS_ALLOWED".to_string());
-        }
-        let allowed = unsafe { &*(ace as *const windows_sys::Win32::Security::ACCESS_ALLOWED_ACE) };
-        if allowed.Mask & 0x001F_01FF != 0x001F_01FF {
-            return Err("ACE без FILE_ALL_ACCESS".to_string());
-        }
         let ace_size = header.AceSize as usize;
-        let sid_ptr = unsafe { (ace as *const u8).add(std::mem::size_of::<ACE_HEADER>() + 4) };
-        let sid_len = 8 + unsafe { *sid_ptr.add(1) } as usize * 4;
-        if std::mem::size_of::<ACE_HEADER>() + 4 + sid_len > ace_size {
-            return Err("SID выходит за границы ACE".to_string());
+        if ace_size > 0xFFFF || ace_size < std::mem::size_of::<ACE_HEADER>() {
+            return Err("ACE имеет некорректный размер".to_string());
         }
-        let ace_sid = unsafe { std::slice::from_raw_parts(sid_ptr, sid_len) };
-        if ace_sid != owner_expected.as_slice() {
-            return Err("ACE выдан не owner".to_string());
-        }
+        let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, ace_size) };
+        validate_allowed_ace(bytes, &owner_expected)?;
         Ok(())
     })();
     // SAFETY: дескриптор выделен GetNamedSecurityInfoW.
     unsafe { LocalFree(descriptor) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_ace_is_rejected_before_parsing() {
+        let owner = [1u8, 2, 0, 0, 0, 0, 0, 5, 1, 2, 0, 0, 0, 0, 0, 9];
+        assert!(validate_allowed_ace(&[], &owner).is_err());
+        assert!(validate_allowed_ace(&[0u8; 8], &owner).is_err());
+        let mut short = vec![0u8; 12];
+        short[2] = 12;
+        short[3] = 0;
+        assert!(validate_allowed_ace(&short, &owner).is_err());
+    }
 }
