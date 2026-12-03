@@ -327,7 +327,11 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         {
             Ok(output) if output.status == 0 && !output.truncated => {
                 let text = decode_wsl_output(&output.stdout);
-                parse_wsl_verbose(&text)?
+                parse_wsl_verbose(&text).inspect_err(|_| {
+                    if let Ok(mut known) = self.known.lock() {
+                        known.clear();
+                    }
+                })?
             }
             Ok(output) => {
                 // Неуспешный/неполный verbose: имена без состояния, state = unknown.

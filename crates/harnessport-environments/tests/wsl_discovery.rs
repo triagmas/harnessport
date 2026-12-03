@@ -347,3 +347,44 @@ async fn duplicate_distros_are_deduped() {
     let items = provider.discover(&scope()).await.expect("discover");
     assert_eq!(items.len(), 3, "дубликат Ubuntu отброшен");
 }
+
+#[tokio::test]
+async fn failed_refresh_clears_previously_known_distros() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([
+            Ok(CommandOutput {
+                status: 0,
+                stdout: utf16le_with_bom(TABLE),
+                truncated: false,
+            }),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: utf16le_with_bom(TABLE),
+                truncated: true,
+            }),
+            Ok(CommandOutput {
+                status: 1,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        ])),
+        calls: calls.clone(),
+    };
+    let provider = WslProvider::new(
+        runner,
+        FakeSpawner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        },
+        PathBuf::from("wsl.exe"),
+        HostOs::Windows,
+    );
+    provider.discover(&scope()).await.expect("первый");
+    assert!(!provider.known().is_empty());
+    let error = provider
+        .discover(&scope())
+        .await
+        .expect_err("неполный verbose + сбой quiet");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    assert!(provider.known().is_empty(), "stale snapshot очищен");
+}
