@@ -86,6 +86,20 @@ impl<P: ExecutableProbe> LocalProvider<P> {
         let id = host_environment_id(self.host_os)?;
         let mut candidates = Vec::new();
         for root in &scope.permitted_roots {
+            // symlink/junction-корень: кандидаты вне доверенного каталога.
+            let Ok(canonical_root) = std::fs::canonicalize(root) else {
+                continue;
+            };
+            let absolute_root = if root.is_absolute() {
+                root.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|directory| directory.join(root))
+                    .unwrap_or_else(|_| root.clone())
+            };
+            if !same_path(&canonical_root, &absolute_root) {
+                continue;
+            }
             for engine in KNOWN_ENGINES {
                 let path = root.join(engine);
                 if self.probe.is_executable(&path).await {
@@ -140,6 +154,22 @@ pub fn host_environment_id(host_os: HostOs) -> Result<EnvironmentId, PortError> 
 }
 
 /// Отказ, если кандидат вне разрешённых корней.
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let clean = |path: &Path| {
+            path.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase()
+        };
+        clean(left) == clean(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 pub fn ensure_under_roots(path: &Path, roots: &[PathBuf]) -> Result<(), PortError> {
     if roots.is_empty() {
         return Err(PortError::new(

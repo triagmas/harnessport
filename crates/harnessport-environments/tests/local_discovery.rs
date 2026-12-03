@@ -97,3 +97,28 @@ async fn symlink_is_not_an_executable_candidate() {
         "обычный файл принимается"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_root_is_not_scanned() {
+    use std::os::unix::fs::symlink;
+    let base = tempfile::tempdir().expect("base");
+    let real = base.path().join("real");
+    std::fs::create_dir_all(&real).expect("real");
+    let engine = real.join("dsh");
+    std::fs::write(&engine, b"#!/bin/sh\n").expect("write");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let alias = base.path().join("alias");
+    symlink(&real, &alias).expect("symlink");
+    let scope = DiscoveryScope {
+        include_stopped: true,
+        permitted_roots: vec![alias],
+        ..DiscoveryScope::default()
+    };
+    let candidates = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&scope)
+        .await
+        .expect("candidates");
+    assert!(candidates.is_empty(), "symlink-корень не сканируется");
+}

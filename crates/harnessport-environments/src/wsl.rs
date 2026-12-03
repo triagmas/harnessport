@@ -309,6 +309,19 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         &self,
         scope: &DiscoveryScope,
     ) -> Result<Vec<EnvironmentDescriptor>, PortError> {
+        let result = self.refresh(scope).await;
+        if result.is_err() {
+            if let Ok(mut known) = self.known.lock() {
+                known.clear();
+            }
+        }
+        result
+    }
+
+    async fn refresh(
+        &self,
+        scope: &DiscoveryScope,
+    ) -> Result<Vec<EnvironmentDescriptor>, PortError> {
         scope.validate()?;
         if self.host_os != HostOs::Windows {
             return Err(PortError::new(
