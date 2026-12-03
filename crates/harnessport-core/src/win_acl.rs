@@ -218,6 +218,18 @@ fn sid_bytes(sid: *const std::ffi::c_void) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(sid, length) }.to_vec()
 }
 
+/// Проверяет, что ACE с заголовком и полной длиной помещается в DACL.
+fn check_ace_bounds(offset: usize, ace_size: usize, dacl_len: usize) -> Result<(), String> {
+    let header = std::mem::size_of::<ACE_HEADER>();
+    if offset < std::mem::size_of::<ACL>() || offset + header > dacl_len {
+        return Err("заголовок ACE вне DACL".to_string());
+    }
+    if ace_size < header || offset + ace_size > dacl_len {
+        return Err("ACE выходит за границы DACL".to_string());
+    }
+    Ok(())
+}
+
 /// Проверяет ровно один ACCESS_ALLOWED ACE: тип, маску, длину SID и owner.
 /// Все чтения начинаются только после проверки минимального размера.
 fn validate_allowed_ace(ace: &[u8], owner: &[u8]) -> Result<(), String> {
@@ -292,12 +304,16 @@ pub fn verify_secure(path: &Path) -> Result<(), String> {
         if got == 0 || ace.is_null() {
             return Err("GetAce(0) не удался".to_string());
         }
-        // Минимальный размер читаем как header (4 байта) до любых обращений к ACE.
+        // Границы: ACE должен целиком лежать внутри DACL до создания среза.
+        let dacl_len = unsafe { (*dacl).AclSize } as usize;
+        let dacl_start = dacl as usize;
+        let ace_addr = ace as usize;
+        let offset = ace_addr
+            .checked_sub(dacl_start)
+            .ok_or_else(|| "ACE вне DACL".to_string())?;
         let header = unsafe { &*(ace as *const ACE_HEADER) };
         let ace_size = header.AceSize as usize;
-        if ace_size > 0xFFFF || ace_size < std::mem::size_of::<ACE_HEADER>() {
-            return Err("ACE имеет некорректный размер".to_string());
-        }
+        check_ace_bounds(offset, ace_size, dacl_len)?;
         let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, ace_size) };
         validate_allowed_ace(bytes, &owner_expected)?;
         Ok(())
@@ -320,5 +336,16 @@ mod tests {
         short[2] = 12;
         short[3] = 0;
         assert!(validate_allowed_ace(&short, &owner).is_err());
+    }
+
+    #[test]
+    fn ace_must_fit_inside_dacl_extent() {
+        let dacl = std::mem::size_of::<ACL>();
+        assert!(
+            check_ace_bounds(dacl, 12, dacl + 11).is_err(),
+            "ACE за DACL"
+        );
+        assert!(check_ace_bounds(0, 12, dacl + 64).is_err(), "ACE до DACL");
+        assert!(check_ace_bounds(dacl, 12, dacl + 12).is_ok());
     }
 }

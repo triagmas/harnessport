@@ -146,6 +146,59 @@ pub async fn doctor_report(
     }))
 }
 
+/// Production spawner: только собственный helper, argv без shell.
+pub struct SystemConnectorSpawner;
+
+#[async_trait::async_trait]
+impl harnessport_environments::wsl::ConnectorSpawner for SystemConnectorSpawner {
+    async fn spawn(
+        &self,
+        argv: &[std::ffi::OsString],
+        environment_id: harnessport_protocol::identity::EnvironmentId,
+    ) -> Result<harnessport_environments::wsl::ConnectorSession, PortError> {
+        let executable = argv.first().ok_or_else(|| {
+            PortError::new(
+                harnessport_protocol::errors::ErrorCode::EngineError,
+                "argv пуст",
+            )
+        })?;
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .args(&argv[1..])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let child = command.spawn().map_err(|error| {
+            PortError::new(
+                harnessport_protocol::errors::ErrorCode::NotInstalled,
+                format!("connector spawn: {error}"),
+            )
+        })?;
+        Ok(harnessport_environments::wsl::ConnectorSession::new(
+            child,
+            environment_id,
+        ))
+    }
+}
+
+/// Production connect: spawn helper, bounded handshake, затем disconnect.
+pub async fn connect_environment(
+    grant: &harnessport_environments::wsl::ConnectorGrant,
+    helper: &std::path::Path,
+) -> Result<serde_json::Value, PortError> {
+    let executable = helper.to_string_lossy();
+    let argv = vec![executable.into_owned().into(), "--stdio".into()];
+    use harnessport_environments::wsl::ConnectorSpawner as _;
+    let mut session = SystemConnectorSpawner
+        .spawn(&argv, grant.environment_id.clone())
+        .await?;
+    let info = session.initialize().await?;
+    session.disconnect().await?;
+    Ok(info)
+}
+
 struct NoSpawner;
 
 #[async_trait::async_trait]

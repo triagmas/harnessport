@@ -100,6 +100,8 @@ pub fn parse_wsl_verbose(text: &str) -> Result<Vec<WslDistro>, PortError> {
 /// Живая сессия connector: только собственный child.
 pub struct ConnectorSession {
     child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
     /// Среда сессии.
     pub environment_id: EnvironmentId,
 }
@@ -115,11 +117,77 @@ impl std::fmt::Debug for ConnectorSession {
 
 impl ConnectorSession {
     /// Создаёт сессию из child.
-    pub fn new(child: tokio::process::Child, environment_id: EnvironmentId) -> Self {
+    pub fn new(mut child: tokio::process::Child, environment_id: EnvironmentId) -> Self {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(tokio::io::BufReader::new);
         Self {
             child,
+            stdin,
+            stdout,
             environment_id,
         }
+    }
+
+    /// Bounded handshake: initialize с лимитом кадра и таймаутом.
+    pub async fn initialize(&mut self) -> Result<serde_json::Value, PortError> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "1"}
+        });
+        let mut stdin = self
+            .stdin
+            .take()
+            .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdin недоступен"))?;
+        let mut stdout = self
+            .stdout
+            .take()
+            .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdout недоступен"))?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut frame = serde_json::to_vec(&request)
+                .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+            frame.push(b'\n');
+            stdin
+                .write_all(&frame)
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            let mut line = String::new();
+            stdout
+                .read_line(&mut line)
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            if line.is_empty() || line.len() > 64 * 1024 {
+                return Err(PortError::new(
+                    ErrorCode::Disconnected,
+                    "helper закрыл канал или превысил кадр",
+                ));
+            }
+            serde_json::from_str::<serde_json::Value>(&line).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("handshake JSON: {error}"))
+            })
+        })
+        .await
+        .map_err(|_| PortError::new(ErrorCode::Disconnected, "таймаут handshake"))??;
+        self.stdin = Some(stdin);
+        self.stdout = Some(stdout);
+        let version = result
+            .get("result")
+            .and_then(|value| value.get("protocolVersion"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        if version != "1" {
+            return Err(PortError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("connector protocolVersion={version}"),
+            ));
+        }
+        Ok(result)
     }
 
     /// Завершает только этот child.

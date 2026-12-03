@@ -418,7 +418,10 @@ dependencies = [
 name = "harnessport-connector"
 version = "0.1.0"
 dependencies = [
+ "harnessport-environments",
+ "harnessport-protocol",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
