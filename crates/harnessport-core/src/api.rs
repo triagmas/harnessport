@@ -160,11 +160,15 @@ impl CoreState {
             crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
                 PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
             })?;
-            for name in [
-                "registry.sqlite",
-                "registry.sqlite-wal",
-                "registry.sqlite-shm",
-            ] {
+            crate::win_acl::create_secure_empty_file(&state_dir.join("registry.sqlite")).map_err(
+                |error| {
+                    PortError::new(
+                        ErrorCode::EngineError,
+                        format!("registry.sqlite до open: {error}"),
+                    )
+                },
+            )?;
+            for name in ["registry.sqlite-wal", "registry.sqlite-shm"] {
                 let candidate = state_dir.join(name);
                 if candidate.exists() {
                     crate::win_acl::verify_path_handle(&candidate).map_err(|error| {

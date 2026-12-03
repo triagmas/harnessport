@@ -61,3 +61,47 @@ fn state_dir_rename_blocked_while_core_runs() {
     let _ = std::fs::remove_dir_all(&directory);
     let _ = std::fs::remove_dir_all(&target);
 }
+
+#[test]
+fn intermediate_ancestor_rename_blocked_while_core_runs() {
+    let base = std::env::temp_dir().join(format!(
+        "harnessport-win-chain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    let state_dir = base.join("state");
+    let state = harnessport_core::api::CoreState::new(&state_dir).expect("state");
+    let renamed = base.with_extension("moved");
+    assert!(
+        std::fs::rename(&base, &renamed).is_err(),
+        "handle предка должен блокировать rename"
+    );
+    drop(state);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&renamed);
+}
+
+#[test]
+fn insecure_state_dacl_is_rejected_before_registry_exists() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-win-dacl-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    // Обычный каталог: DACL не protected owner-only.
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let error = harnessport_core::api::CoreState::new(&directory)
+        .expect_err("небезопасный DACL должен быть отвергнут");
+    assert!(!error.message.is_empty());
+    assert!(
+        !directory.join("registry.sqlite").exists(),
+        "SQLite не должен создаваться до проверки DACL"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}

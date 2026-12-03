@@ -19,9 +19,10 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -141,6 +142,12 @@ pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
     reject_reparse_ancestors(path)?;
     if path.exists() {
         reject_reparse(path)?;
+    }
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("родитель state dir: {error}"))?;
+        }
     }
     let sid = current_user_sid_string()?;
     let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))?);
@@ -330,19 +337,26 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
 /// Удерживает state dir и всех существующих предков без FILE_SHARE_DELETE.
 /// Пока живы handles, rename/delete любого элемента цепочки заблокирован.
 pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
+    // От корня к листу: каждый handle проверяется до проверок файлов.
+    let mut chain: Vec<&Path> = state_dir
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        .collect();
+    chain.reverse();
     let mut guards = Vec::new();
-    for (index, ancestor) in state_dir.ancestors().enumerate() {
-        if ancestor.as_os_str().is_empty() || !ancestor.exists() {
-            continue;
-        }
-        reject_reparse(ancestor)?;
+    let last = chain.len().saturating_sub(1);
+    for (index, ancestor) in chain.iter().enumerate() {
         let handle = open_handle(
             ancestor,
             0x0002_0000,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
-        if index == 0 {
+        if let Err(error) = verify_handle_not_reparse(handle) {
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        if index == last {
             if let Err(error) = verify_handle(handle, true) {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
@@ -351,6 +365,56 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
         guards.push(FileGuard(handle));
     }
     Ok(guards)
+}
+
+/// Reparse проверяется по атрибутам открытого handle, не по пути.
+fn verify_handle_not_reparse(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err("GetFileInformationByHandle не удался".to_string());
+    }
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("reparse point на handle запрещён".to_string());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err("ожидался каталог".to_string());
+    }
+    Ok(())
+}
+
+/// Создаёт пустой файл с owner-only DACL до открытия SQLite.
+pub fn create_secure_empty_file(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return verify_path_handle(path);
+    }
+    let sid = current_user_sid_string()?;
+    let descriptor = Descriptor(sddl(&format!("O:{sid}D:P(A;;FA;;;{sid})"))?);
+    let mut attributes = security_attributes(&descriptor);
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: валидные путь и атрибуты.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &mut attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as *mut std::ffi::c_void {
+        return Err(format!(
+            "создание registry: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: закрываем собственный handle.
+    unsafe { CloseHandle(handle) };
+    Ok(())
 }
 
 fn verify_handle(

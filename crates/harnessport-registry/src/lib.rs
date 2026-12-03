@@ -83,6 +83,12 @@ impl Registry {
         }
         // Ждём чужую write-транзакцию вместо мгновенного SQLITE_BUSY.
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
+        // Windows: на новой БД убираем WAL/SHM; при конкурентном открытии
+        // режим уже зафиксирован в файле и pragma не требуется.
+        #[cfg(windows)]
+        if precheck == 0 {
+            let _ = connection.pragma_update(None, "journal_mode", "DELETE");
+        }
         registry_prepare(&connection)?;
         let registry = Self { connection };
         registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
