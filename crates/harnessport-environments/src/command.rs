@@ -77,8 +77,13 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
 async fn collect(mut child: Child, max_bytes: usize) -> std::io::Result<(CommandOutput, bool)> {
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
-    let (stdout, truncated) = read_bounded(stdout, max_bytes).await?;
-    let _ = read_bounded(stderr, max_bytes).await;
+    // stdout и stderr читаются параллельно: полный stderr не блокирует child.
+    let (out, err) = tokio::join!(
+        read_bounded(stdout, max_bytes),
+        read_bounded(stderr, max_bytes)
+    );
+    let (stdout, truncated) = out?;
+    let _ = err;
     let status = child.wait().await?;
     Ok((
         CommandOutput {

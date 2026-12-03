@@ -33,7 +33,7 @@ pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Resu
         };
         let provider = WslProvider::new(
             SystemCommandRunner,
-            NoSpawner,
+            SystemConnectorSpawner,
             PathBuf::from("wsl.exe"),
             host,
         );

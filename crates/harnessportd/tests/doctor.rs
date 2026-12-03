@@ -45,3 +45,30 @@ async fn daemon_startup_populates_inventory() {
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn production_connect_runs_real_helper_handshake() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-connect-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let helper = directory.join("fake-connector");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\",\"methods\":[\"initialize\"]}}'\n",
+    )
+    .expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let grant = harnessport_environments::wsl::ConnectorGrant {
+        environment_id: harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
+        allow_connect: true,
+        allow_boot: false,
+        trusted_helper_roots: vec![directory.clone()],
+    };
+    let info = harnessportd::connect_environment(&grant, &helper)
+        .await
+        .expect("production connect");
+    assert_eq!(info["result"]["protocolVersion"], "1");
+    let _ = std::fs::remove_dir_all(&directory);
+}
