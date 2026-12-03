@@ -231,11 +231,11 @@ fn connector_route_follows_selected_environment() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn http_connect_route_is_scoped_to_environment() {
-    use axum::Json;
-    use axum::extract::{Path as AxumPath, State};
-    use axum::http::{HeaderMap, StatusCode};
+async fn http_router_enforces_scope_and_environment() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
     use std::os::unix::fs::PermissionsExt;
+    use tower::ServiceExt;
 
     let directory =
         std::env::temp_dir().join(format!("harnessport-r2-http-{}", std::process::id()));
@@ -248,55 +248,57 @@ async fn http_connect_route_is_scoped_to_environment() {
     .expect("write");
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let state = core_state_with_environment(&directory.join("state"));
-    // SAFETY: тест один использует переменную; другие её не читают.
-    unsafe { std::env::set_var("HARNESSPORT_TRUSTED_HELPER_ROOTS", &directory) };
     let token = std::fs::read_to_string(directory.join("state").join("api-token"))
         .expect("token")
         .trim()
         .to_string();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "authorization",
-        format!("Bearer {token}").parse().expect("header"),
-    );
+    let router = harnessportd::http::connector_router(state.clone(), vec![directory.clone()]);
+    let body = serde_json::json!({"helper": helper.to_string_lossy()}).to_string();
+    let post = |path: &str, auth: bool| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if auth {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder.body(Body::from(body.clone())).expect("request")
+    };
 
-    let unauthorized = harnessportd::http::connect_request(
-        State(state.clone()),
-        AxumPath("env-test".to_string()),
-        HeaderMap::new(),
-        Json(harnessportd::http::ConnectBody {
-            helper: helper.clone(),
-            allow_boot: false,
-        }),
-    )
-    .await
-    .expect_err("без токена");
-    assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
+    let unauthorized = router
+        .clone()
+        .oneshot(post("/v1/environments/env-test/connect", false))
+        .await
+        .expect("unauthorized");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
-    let info = harnessportd::http::connect_request(
-        State(state.clone()),
-        AxumPath("env-test".to_string()),
-        headers.clone(),
-        Json(harnessportd::http::ConnectBody {
-            helper: helper.clone(),
-            allow_boot: false,
-        }),
-    )
-    .await
-    .expect("connect");
-    assert_eq!(info.0["result"]["protocolVersion"], "1");
+    let foreign = router
+        .clone()
+        .oneshot(post("/v1/environments/env-other/connect", true))
+        .await
+        .expect("foreign");
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND, "чужая среда");
+    assert!(state.connectors.is_empty());
+
+    let connected = router
+        .clone()
+        .oneshot(post("/v1/environments/env-test/connect", true))
+        .await
+        .expect("connect");
+    assert_eq!(connected.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(connected.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let info: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(info["result"]["protocolVersion"], "1");
     assert_eq!(state.connectors.len(), 1);
 
-    let status = harnessportd::http::disconnect_request(
-        State(state.clone()),
-        AxumPath("env-test".to_string()),
-        headers,
-    )
-    .await
-    .expect("disconnect");
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let disconnected = router
+        .clone()
+        .oneshot(post("/v1/environments/env-test/disconnect", true))
+        .await
+        .expect("disconnect");
+    assert_eq!(disconnected.status(), StatusCode::NO_CONTENT);
     assert!(state.connectors.is_empty());
-    // SAFETY: см. set_var выше.
-    unsafe { std::env::remove_var("HARNESSPORT_TRUSTED_HELPER_ROOTS") };
     let _ = std::fs::remove_dir_all(&directory);
 }

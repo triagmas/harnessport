@@ -130,7 +130,10 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         "harnessportd listening http://{address}/v1 (state={})",
         state_dir.display()
     );
-    let router = build_router(state.clone()).merge(harnessportd::http::connector_router(state));
+    let router = build_router(state.clone()).merge(harnessportd::http::connector_router(
+        state,
+        harnessportd::http::trusted_helper_roots_from_env(),
+    ));
     axum::serve(listener, router).await.map_err(|error| {
         PortError::new(
             harnessport_protocol::errors::ErrorCode::EngineError,

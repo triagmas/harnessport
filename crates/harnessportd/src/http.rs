@@ -10,12 +10,25 @@ use harnessport_protocol::identity::EnvironmentId;
 
 use crate::{connect_environment, disconnect_environment};
 
+/// Состояние HTTP-слоя: Core + доверенные корни, заданные оператором.
+#[derive(Clone)]
+struct ConnectorState {
+    core: harnessport_core::api::CoreState,
+    trusted_roots: Vec<std::path::PathBuf>,
+}
+
 /// Маршруты, которые daemon добавляет к Core API.
-pub fn connector_router(state: harnessport_core::api::CoreState) -> Router {
+pub fn connector_router(
+    state: harnessport_core::api::CoreState,
+    trusted_roots: Vec<std::path::PathBuf>,
+) -> Router {
     Router::new()
         .route("/v1/environments/{id}/connect", post(connect_request))
         .route("/v1/environments/{id}/disconnect", post(disconnect_request))
-        .with_state(state)
+        .with_state(ConnectorState {
+            core: state,
+            trusted_roots,
+        })
 }
 
 fn bearer(headers: &HeaderMap) -> &str {
@@ -27,7 +40,7 @@ fn bearer(headers: &HeaderMap) -> &str {
 }
 
 /// Доверенные корни helper-путей задаёт оператор daemon, не клиент.
-fn trusted_helper_roots() -> Vec<std::path::PathBuf> {
+pub fn trusted_helper_roots_from_env() -> Vec<std::path::PathBuf> {
     std::env::var_os("HARNESSPORT_TRUSTED_HELPER_ROOTS")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default()
@@ -41,16 +54,21 @@ pub struct ConnectBody {
 }
 
 fn internal(error: harnessport_protocol::errors::PortError) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    let status = match error.code {
+        harnessport_protocol::errors::ErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired => StatusCode::FORBIDDEN,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, error.to_string())
 }
 
-pub async fn connect_request(
-    State(state): State<harnessport_core::api::CoreState>,
+async fn connect_request(
+    State(state): State<ConnectorState>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ConnectBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    if !state.auth.accepts(bearer(&headers)) {
+    if !state.core.auth.accepts(bearer(&headers)) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let environment_id =
@@ -59,25 +77,25 @@ pub async fn connect_request(
         environment_id,
         allow_connect: true,
         allow_boot: body.allow_boot,
-        trusted_helper_roots: trusted_helper_roots(),
+        trusted_helper_roots: state.trusted_roots.clone(),
     };
-    let info = connect_environment(&state, &grant, &body.helper)
+    let info = connect_environment(&state.core, &grant, &body.helper)
         .await
         .map_err(internal)?;
     Ok(Json(info))
 }
 
-pub async fn disconnect_request(
-    State(state): State<harnessport_core::api::CoreState>,
+async fn disconnect_request(
+    State(state): State<ConnectorState>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if !state.auth.accepts(bearer(&headers)) {
+    if !state.core.auth.accepts(bearer(&headers)) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let environment_id =
         EnvironmentId::new(id).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    disconnect_environment(&state, &environment_id)
+    disconnect_environment(&state.core, &environment_id)
         .await
         .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
