@@ -32,7 +32,12 @@ pub struct WslDistro {
 
 /// Декодирует UTF-16LE/BOM/CRLF и обычный UTF-8.
 pub fn decode_wsl_output(bytes: &[u8]) -> String {
-    let text = if bytes.starts_with(&[0xFF, 0xFE]) || (bytes.len() > 1 && bytes[0] == 0) {
+    let utf16_without_bom =
+        bytes.len() % 2 == 0 && !bytes.is_empty() && bytes.chunks_exact(2).any(|pair| pair[1] == 0);
+    let text = if bytes.starts_with(&[0xFF, 0xFE])
+        || (bytes.len() > 1 && bytes[0] == 0)
+        || utf16_without_bom
+    {
         let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
         let mut units = Vec::with_capacity(body.len() / 2);
         for pair in body.chunks_exact(2) {

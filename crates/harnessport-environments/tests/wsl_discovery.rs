@@ -128,6 +128,27 @@ fn provider() -> (Provider, Calls, Calls) {
     )
 }
 
+fn provider_with_output(stdout: Vec<u8>) -> (Provider, Calls, Calls) {
+    let runner_calls = Arc::new(Mutex::new(Vec::new()));
+    let spawner_calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([Ok(CommandOutput {
+            status: 0,
+            stdout,
+            truncated: false,
+        })])),
+        calls: runner_calls.clone(),
+    };
+    let spawner = FakeSpawner {
+        calls: spawner_calls.clone(),
+    };
+    (
+        WslProvider::new(runner, spawner, PathBuf::from("wsl.exe"), HostOs::Windows),
+        runner_calls,
+        spawner_calls,
+    )
+}
+
 fn connector_path() -> std::path::PathBuf {
     std::path::PathBuf::from("/opt/harnessport/connector")
 }
@@ -244,4 +265,15 @@ async fn disconnect_kills_only_own_child() {
         harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
     );
     session.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn utf16_without_bom_is_decoded() {
+    let bytes: Vec<u8> = TABLE
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let (provider, _calls, _spawner) = provider_with_output(bytes);
+    let items = provider.discover(&scope()).await.expect("discover");
+    assert_eq!(items.len(), 3);
 }
