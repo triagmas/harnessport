@@ -11,7 +11,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
@@ -19,7 +19,9 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, WriteFile,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -200,6 +202,193 @@ pub fn write_secure_new(path: &Path, contents: &[u8]) -> Result<(), String> {
         return Err("запись токена неполна".to_string());
     }
     Ok(())
+}
+
+/// Handle, живущий до drop: блокирует rename/delete объекта на время работы.
+pub struct FileGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// HANDLE можно использовать из любого потока; доступ регулируется ядром.
+unsafe impl Send for FileGuard {}
+unsafe impl Sync for FileGuard {}
+
+impl std::fmt::Debug for FileGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FileGuard")
+    }
+}
+
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        // SAFETY: handle открыт этим модулем.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn open_handle(
+    path: &Path,
+    access: u32,
+    share: u32,
+    flags: u32,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, String> {
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: валидный путь и параметры.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            access,
+            share,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == -1isize as *mut std::ffi::c_void {
+        return Err(format!("CreateFileW: {}", std::io::Error::last_os_error()));
+    }
+    Ok(handle)
+}
+
+/// verify+read token по одному handle: DACL проверяется на том же handle.
+pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
+    let handle = open_handle(
+        path,
+        FILE_GENERIC_READ,
+        FILE_SHARE_READ,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    verify_handle(handle, false)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: handle валиден, буфер принадлежит нам.
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: закрываем локальный handle при ошибке.
+            unsafe { CloseHandle(handle) };
+            return Err(format!("ReadFile: {}", std::io::Error::last_os_error()));
+        }
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read as usize]);
+        if bytes.len() > 64 * 1024 {
+            unsafe { CloseHandle(handle) };
+            return Err("token слишком велик".to_string());
+        }
+    }
+    Ok((FileGuard(handle), bytes))
+}
+
+/// Проверяет DACL по handle (verify-only, share all не мешает SQLite).
+pub fn verify_path_handle(path: &Path) -> Result<(), String> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if path.is_dir() {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = open_handle(
+        path,
+        0x0002_0000, // READ_CONTROL
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        flags,
+    )?;
+    let result = verify_handle(handle, !path.is_dir());
+    // SAFETY: handle открыт выше.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+/// Открывает и проверяет каталог; handle держится до drop (rename/delete блокируются).
+pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
+    let handle = open_handle(
+        path,
+        0x0002_0000, // READ_CONTROL
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    match verify_handle(handle, true) {
+        Ok(()) => Ok(FileGuard(handle)),
+        Err(error) => {
+            // SAFETY: закрываем handle при отказе.
+            unsafe { CloseHandle(handle) };
+            Err(error)
+        }
+    }
+}
+
+fn verify_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    require_protected: bool,
+) -> Result<(), String> {
+    let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: handle валиден; память освобождается LocalFree.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GetSecurityInfo: {status}"));
+    }
+    let result = validate_descriptor(owner, dacl, descriptor, require_protected);
+    // SAFETY: дескриптор выделен GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+fn validate_descriptor(
+    owner: *mut std::ffi::c_void,
+    dacl: *mut ACL,
+    descriptor: PSECURITY_DESCRIPTOR,
+    require_protected: bool,
+) -> Result<(), String> {
+    let owner_expected = current_user_sid()?;
+    if sid_bytes(owner) != owner_expected {
+        return Err("владелец не текущий пользователь".to_string());
+    }
+    if dacl.is_null() {
+        return Err("DACL отсутствует".to_string());
+    }
+    let control = unsafe { (*(descriptor as *const SECURITY_DESCRIPTOR)).Control };
+    if require_protected && control & SE_DACL_PROTECTED as u16 == 0 {
+        return Err("DACL наследуется (не protected)".to_string());
+    }
+    let ace_count = unsafe { (*dacl).AceCount } as usize;
+    if ace_count != 1 {
+        return Err(format!("ожидался один ACE, найдено {ace_count}"));
+    }
+    let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+    let got = unsafe { GetAce(dacl, 0, &mut ace) };
+    if got == 0 || ace.is_null() {
+        return Err("GetAce(0) не удался".to_string());
+    }
+    let dacl_len = unsafe { (*dacl).AclSize } as usize;
+    let dacl_start = dacl as usize;
+    let offset = (ace as usize).saturating_sub(dacl_start);
+    let header = unsafe { &*(ace as *const ACE_HEADER) };
+    check_ace_bounds(offset, header.AceSize as usize, dacl_len)?;
+    let bytes = unsafe { std::slice::from_raw_parts(ace as *const u8, header.AceSize as usize) };
+    validate_allowed_ace(bytes, &owner_expected)
 }
 
 fn current_user_sid() -> Result<Vec<u8>, String> {

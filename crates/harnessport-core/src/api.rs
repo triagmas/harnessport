@@ -52,6 +52,9 @@ pub struct CoreState {
     _state_guard: Option<StateAnchor>,
     /// Read-only инвентарь R2.
     inventory: Arc<Mutex<InventorySnapshot>>,
+    /// Windows: открытый handle каталога состояния (ancestor swap).
+    #[cfg(windows)]
+    _win_dir_guard: Option<std::sync::Arc<crate::win_acl::FileGuard>>,
 }
 
 /// Unix держит каталог открытым; Windows — без fd, путь обычный.
@@ -153,11 +156,31 @@ impl CoreState {
             state_guard.open_file_anchored("registry.sqlite")?
         };
         #[cfg(windows)]
-        {
+        let win_dir_guard = {
             crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
                 PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
             })?;
-        }
+            for name in [
+                "registry.sqlite",
+                "registry.sqlite-wal",
+                "registry.sqlite-shm",
+            ] {
+                let candidate = state_dir.join(name);
+                if candidate.exists() {
+                    crate::win_acl::verify_path_handle(&candidate).map_err(|error| {
+                        PortError::new(
+                            ErrorCode::EngineError,
+                            format!("{name} ACL до open: {error}"),
+                        )
+                    })?;
+                }
+            }
+            std::sync::Arc::new(
+                crate::win_acl::open_verified_dir(state_dir).map_err(|error| {
+                    PortError::new(ErrorCode::EngineError, format!("state dir handle: {error}"))
+                })?,
+            )
+        };
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
@@ -191,6 +214,8 @@ impl CoreState {
             auth: Arc::new(auth),
             _state_guard: Some(state_guard),
             inventory: Arc::new(Mutex::new(InventorySnapshot::default())),
+            #[cfg(windows)]
+            _win_dir_guard: Some(win_dir_guard),
         })
     }
 
