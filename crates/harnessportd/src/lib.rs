@@ -167,8 +167,9 @@ impl harnessport_environments::wsl::ConnectorSpawner for SystemConnectorSpawner 
     }
 }
 
-/// Production connect: spawn helper, bounded handshake, затем disconnect.
+/// Единый scoped connect: проверяет актуальный Core inventory, затем spawn.
 pub async fn connect_environment(
+    state: &harnessport_core::api::CoreState,
     grant: &harnessport_environments::wsl::ConnectorGrant,
     helper: &std::path::Path,
 ) -> Result<serde_json::Value, PortError> {
@@ -178,21 +179,46 @@ pub async fn connect_environment(
             "connect запрещён grant",
         ));
     }
-    if !helper.is_absolute()
-        || !grant
-            .trusted_helper_roots
-            .iter()
-            .any(|root| helper.starts_with(root))
+    let canonical = std::fs::canonicalize(helper).map_err(|error| {
+        PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            format!("helper недоступен: {error}"),
+        )
+    })?;
+    let trusted = grant.trusted_helper_roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .map(|root| canonical.starts_with(root))
+            .unwrap_or(false)
+    });
+    if !trusted {
+        return Err(PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            "helper вне trusted_helper_roots (canonical)",
+        ));
+    }
+    let snapshot = state.inventory_snapshot();
+    let environment = snapshot
+        .environments
+        .iter()
+        .find(|environment| environment.id == grant.environment_id)
+        .ok_or_else(|| {
+            PortError::new(
+                harnessport_protocol::errors::ErrorCode::SessionNotFound,
+                "среда отсутствует в актуальном inventory",
+            )
+        })?;
+    if environment.state != harnessport_protocol::identity::EnvironmentState::Online
+        && !grant.allow_boot
     {
         return Err(PortError::new(
             harnessport_protocol::errors::ErrorCode::PermissionRequired,
-            "helper вне trusted_helper_roots",
+            "среда offline/unknown; нужен allow_boot",
         ));
     }
     let argv = vec!["--stdio".into()];
     use harnessport_environments::wsl::ConnectorSpawner as _;
     let mut session = SystemConnectorSpawner
-        .spawn(helper, &argv, grant.environment_id.clone())
+        .spawn(&canonical, &argv, grant.environment_id.clone())
         .await?;
     let info = session.initialize().await?;
     session.disconnect().await?;

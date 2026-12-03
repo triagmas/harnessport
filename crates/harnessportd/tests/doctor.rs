@@ -47,6 +47,25 @@ async fn daemon_startup_populates_inventory() {
 }
 
 #[cfg(unix)]
+fn core_state_with_environment(directory: &std::path::Path) -> harnessport_core::api::CoreState {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(directory).expect("state dir");
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let state = harnessport_core::api::CoreState::new(directory).expect("state");
+    state.set_inventory(harnessport_core::api::InventorySnapshot {
+        environments: vec![harnessport_protocol::identity::EnvironmentDescriptor {
+            id: harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
+            host_os: harnessport_protocol::identity::HostOs::Linux,
+            kind: harnessport_protocol::identity::EnvironmentKind::Host,
+            locator: "host://linux-test".to_string(),
+            state: harnessport_protocol::identity::EnvironmentState::Online,
+        }],
+        runtimes: harnessport_runtimes::RuntimeInventory::default(),
+    });
+    state
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn production_connect_runs_real_helper_handshake() {
     use std::os::unix::fs::PermissionsExt;
@@ -66,7 +85,8 @@ async fn production_connect_runs_real_helper_handshake() {
         allow_boot: false,
         trusted_helper_roots: vec![directory.clone()],
     };
-    let info = harnessportd::connect_environment(&grant, &helper)
+    let state = core_state_with_environment(&directory.join("state"));
+    let info = harnessportd::connect_environment(&state, &grant, &helper)
         .await
         .expect("production connect");
     assert_eq!(info["result"]["protocolVersion"], "1");
@@ -90,7 +110,8 @@ async fn connect_denied_grant_or_untrusted_helper_never_spawns() {
         allow_boot: false,
         trusted_helper_roots: vec![directory.clone()],
     };
-    let error = harnessportd::connect_environment(&denied, &helper)
+    let state = core_state_with_environment(&directory.join("state"));
+    let error = harnessportd::connect_environment(&state, &denied, &helper)
         .await
         .expect_err("deny должен отказать");
     assert_eq!(
@@ -103,12 +124,49 @@ async fn connect_denied_grant_or_untrusted_helper_never_spawns() {
         allow_boot: false,
         trusted_helper_roots: vec![std::path::PathBuf::from("/nonexistent-root")],
     };
-    let error = harnessportd::connect_environment(&untrusted, &helper)
+    let error = harnessportd::connect_environment(&state, &untrusted, &helper)
         .await
         .expect_err("чужой helper должен отказать");
     assert_eq!(
         error.code,
         harnessport_protocol::errors::ErrorCode::PermissionRequired
     );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn environment_mismatch_never_spawns_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-mismatch-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let marker = directory.join("spawned-marker");
+    let helper = directory.join("fake-connector");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nprintf x > '{}'\nread line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"1\"}}}}'\n",
+            marker.display()
+        ),
+    )
+    .expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let state = core_state_with_environment(&directory.join("state"));
+    let grant = harnessport_environments::wsl::ConnectorGrant {
+        environment_id: harnessport_protocol::identity::EnvironmentId::new("env-other")
+            .expect("id"),
+        allow_connect: true,
+        allow_boot: true,
+        trusted_helper_roots: vec![directory.clone()],
+    };
+    let error = harnessportd::connect_environment(&state, &grant, &helper)
+        .await
+        .expect_err("чужая среда");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::SessionNotFound
+    );
+    assert!(!marker.exists(), "spawner не должен вызываться");
     let _ = std::fs::remove_dir_all(&directory);
 }
