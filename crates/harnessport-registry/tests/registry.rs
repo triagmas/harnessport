@@ -170,16 +170,24 @@ fn task_request_id_is_unique() {
 }
 
 fn tempdir() -> std::path::PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "harnessport-registry-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("время")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&base).expect("tmp");
-    base
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let base = std::env::temp_dir().join(format!(
+            "harnessport-registry-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&base) {
+            Ok(()) => return base,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("tmp: {error}"),
+        }
+    }
 }
 
 #[test]
@@ -340,9 +348,6 @@ fn upsert_session_updates_project_id() {
 fn bogus_schema_with_current_version_is_rejected() {
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
     {
         // Таблица tasks с чужими колонками и user_version текущей схемы.
         let connection = rusqlite::Connection::open(&path).expect("conn");
