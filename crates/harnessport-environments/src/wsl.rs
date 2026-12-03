@@ -340,11 +340,7 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         {
             Ok(output) if output.status == 0 && !output.truncated => {
                 let text = decode_wsl_output(&output.stdout);
-                parse_wsl_verbose(&text).inspect_err(|_| {
-                    if let Ok(mut known) = self.known.lock() {
-                        known.clear();
-                    }
-                })?
+                parse_wsl_verbose(&text)?
             }
             Ok(output) => {
                 // Неуспешный/неполный verbose: имена без состояния, state = unknown.
@@ -389,16 +385,8 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
         let output = self
             .runner
             .run(&self.wsl_executable, &argv, LIST_TIMEOUT, LIST_LIMIT)
-            .await
-            .inspect_err(|_| {
-                if let Ok(mut known) = self.known.lock() {
-                    known.clear();
-                }
-            })?;
+            .await?;
         if output.status != 0 || output.truncated {
-            if let Ok(mut known) = self.known.lock() {
-                known.clear();
-            }
             return Err(PortError::new(
                 ErrorCode::EngineError,
                 format!("wsl --list --quiet неполон (код {})", output.status),
@@ -417,9 +405,6 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             })
             .collect();
         if distros.is_empty() {
-            if let Ok(mut known) = self.known.lock() {
-                known.clear();
-            }
             return Err(PortError::new(
                 ErrorCode::EngineError,
                 "wsl --list --quiet пуст",

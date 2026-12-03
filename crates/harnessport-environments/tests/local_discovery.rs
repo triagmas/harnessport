@@ -122,3 +122,88 @@ async fn symlinked_root_is_not_scanned() {
         .expect("candidates");
     assert!(candidates.is_empty(), "symlink-корень не сканируется");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_parent_component_is_not_scanned() {
+    use std::os::unix::fs::symlink;
+    let base = std::fs::canonicalize(tempfile::tempdir().expect("base").path()).expect("base");
+    let real = base.join("real");
+    let root = real.join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let engine = root.join("dsh");
+    std::fs::write(&engine, b"#!/bin/sh\n").expect("write");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let alias = base.join("alias");
+    symlink(&real, &alias).expect("symlink");
+    let aliased_root = alias.join("root");
+    assert_eq!(
+        std::fs::canonicalize(&aliased_root).expect("target"),
+        std::fs::canonicalize(&root).expect("real"),
+        "ссылка должна вести в тот же каталог"
+    );
+    let direct = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            include_stopped: true,
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![root],
+        })
+        .await
+        .expect("direct");
+    assert_eq!(direct.len(), 1, "обычный root сканируется");
+    let via_link = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            include_stopped: true,
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![aliased_root],
+        })
+        .await
+        .expect("link");
+    assert!(via_link.is_empty(), "symlink-родитель не сканируется");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn junction_parent_is_not_scanned() {
+    let base = std::fs::canonicalize(tempfile::tempdir().expect("base").path()).expect("base");
+    let real = base.join("real");
+    let root = real.join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let engine = root.join("dsh");
+    std::fs::write(&engine, b"fake").expect("write");
+    let junction = base.join("junction");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&real)
+        .status()
+        .expect("mklink");
+    if !status.success() {
+        return; // junction недоступен в среде — тест пропущен
+    }
+    let via_junction = junction.join("root");
+    assert_eq!(
+        std::fs::canonicalize(&via_junction).expect("target"),
+        std::fs::canonicalize(&root).expect("real"),
+        "junction должен вести в тот же каталог"
+    );
+    let direct = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            include_stopped: true,
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![root],
+        })
+        .await
+        .expect("direct");
+    assert_eq!(direct.len(), 1, "обычный root сканируется");
+    let via_link = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            include_stopped: true,
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![via_junction],
+        })
+        .await
+        .expect("junction");
+    assert!(via_link.is_empty(), "junction-родитель не сканируется");
+}
