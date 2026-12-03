@@ -173,15 +173,18 @@ async fn junction_parent_is_not_scanned() {
     let engine = root.join("dsh");
     std::fs::write(&engine, b"fake").expect("write");
     let junction = base.join("junction");
-    let status = std::process::Command::new("cmd")
+    let output = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(&junction)
         .arg(&real)
-        .status()
+        .output()
         .expect("mklink");
-    if !status.success() {
-        return; // junction недоступен в среде — тест пропущен
-    }
+    assert!(
+        output.status.success(),
+        "mklink /J не удался: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let via_junction = junction.join("root");
     assert_eq!(
         std::fs::canonicalize(&via_junction).expect("target"),
