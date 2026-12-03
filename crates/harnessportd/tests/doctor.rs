@@ -89,6 +89,16 @@ async fn production_connect_runs_real_helper_handshake() {
     let info = harnessportd::connect_environment(&state, &grant, &helper)
         .await
         .expect("production connect");
+    assert_eq!(state.connectors.len(), 1, "сессия привязана к среде");
+    let duplicate = harnessportd::connect_environment(&state, &grant, &helper)
+        .await
+        .expect_err("повторный connect той же среды");
+    assert!(duplicate.message.contains("уже активна"), "{duplicate}");
+    assert_eq!(state.connectors.len(), 1, "второй child не остался");
+    harnessportd::disconnect_environment(&state, &grant.environment_id)
+        .await
+        .expect("disconnect");
+    assert!(state.connectors.is_empty(), "слот освобождён");
     assert_eq!(info["result"]["protocolVersion"], "1");
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -168,5 +178,125 @@ async fn environment_mismatch_never_spawns_helper() {
         harnessport_protocol::errors::ErrorCode::SessionNotFound
     );
     assert!(!marker.exists(), "spawner не должен вызываться");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn connector_route_follows_selected_environment() {
+    use harnessport_protocol::identity::{
+        EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
+    };
+    let helper = std::path::Path::new("/opt/harnessport/connector");
+    let wsl = EnvironmentDescriptor {
+        id: EnvironmentId::new("env-wsl").expect("id"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "wsl://Ubuntu-24.04".to_string(),
+        state: EnvironmentState::Online,
+    };
+    let (executable, argv) = harnessportd::connector_route(&wsl, helper);
+    assert!(
+        executable
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("wsl.exe"),
+        "WSL запускается через wsl.exe: {executable:?}"
+    );
+    let argv: Vec<String> = argv
+        .iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "-d",
+            "Ubuntu-24.04",
+            "--exec",
+            "/opt/harnessport/connector",
+            "--stdio"
+        ]
+    );
+
+    let host = EnvironmentDescriptor {
+        id: EnvironmentId::new("env-host").expect("id"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::Host,
+        locator: "host://linux".to_string(),
+        state: EnvironmentState::Online,
+    };
+    let (executable, argv) = harnessportd::connector_route(&host, helper);
+    assert_eq!(executable, helper);
+    assert_eq!(argv, vec![std::ffi::OsString::from("--stdio")]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http_connect_route_is_scoped_to_environment() {
+    use axum::Json;
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-http-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let helper = directory.join("fake-connector");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\"}}\\n'\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let state = core_state_with_environment(&directory.join("state"));
+    // SAFETY: тест один использует переменную; другие её не читают.
+    unsafe { std::env::set_var("HARNESSPORT_TRUSTED_HELPER_ROOTS", &directory) };
+    let token = std::fs::read_to_string(directory.join("state").join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {token}").parse().expect("header"),
+    );
+
+    let unauthorized = harnessportd::http::connect_request(
+        State(state.clone()),
+        AxumPath("env-test".to_string()),
+        HeaderMap::new(),
+        Json(harnessportd::http::ConnectBody {
+            helper: helper.clone(),
+            allow_boot: false,
+        }),
+    )
+    .await
+    .expect_err("без токена");
+    assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
+
+    let info = harnessportd::http::connect_request(
+        State(state.clone()),
+        AxumPath("env-test".to_string()),
+        headers.clone(),
+        Json(harnessportd::http::ConnectBody {
+            helper: helper.clone(),
+            allow_boot: false,
+        }),
+    )
+    .await
+    .expect("connect");
+    assert_eq!(info.0["result"]["protocolVersion"], "1");
+    assert_eq!(state.connectors.len(), 1);
+
+    let status = harnessportd::http::disconnect_request(
+        State(state.clone()),
+        AxumPath("env-test".to_string()),
+        headers,
+    )
+    .await
+    .expect("disconnect");
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(state.connectors.is_empty());
+    // SAFETY: см. set_var выше.
+    unsafe { std::env::remove_var("HARNESSPORT_TRUSTED_HELPER_ROOTS") };
     let _ = std::fs::remove_dir_all(&directory);
 }

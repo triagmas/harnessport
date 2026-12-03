@@ -514,6 +514,7 @@ dependencies = [
  "harnessport-environments",
  "harnessport-protocol",
  "harnessport-runtimes",
+ "serde",
  "serde_json",
  "tokio",
 ]

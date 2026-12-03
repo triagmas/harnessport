@@ -223,13 +223,14 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 }
             }
         };
-        let host_flag = match self.kind {
-            RuntimeKind::Docker => "-H",
-            RuntimeKind::Podman => "--url",
+        let output = match self.kind {
+            RuntimeKind::Docker => {
+                self.call(&["-H", &transport, "info", "--format", "{{.ID}}"])
+                    .await?
+            }
+            // Podman: локальный store, без remote-client режима.
+            RuntimeKind::Podman => self.call(&["info", "--format", "{{.ID}}"]).await?,
         };
-        let output = self
-            .call(&[host_flag, &transport, "info", "--format", "{{.ID}}"])
-            .await?;
         if output.status != 0 {
             return Err(PortError::new(
                 ErrorCode::NotInstalled,
@@ -324,14 +325,10 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
 impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
     async fn discover(&self) -> Result<RuntimeInventory, PortError> {
         let (transport, endpoint) = self.endpoint().await?;
-        let flag = match self.kind {
-            RuntimeKind::Docker => "-H",
-            RuntimeKind::Podman => "--url",
-        };
         let output = match self.kind {
             RuntimeKind::Docker => {
                 self.call(&[
-                    flag,
+                    "-H",
                     &transport,
                     "ps",
                     "-a",
@@ -341,10 +338,8 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
                 ])
                 .await?
             }
-            RuntimeKind::Podman => {
-                self.call(&[flag, &transport, "ps", "-a", "--format", "json"])
-                    .await?
-            }
+            // Podman: локальный store, без --url.
+            RuntimeKind::Podman => self.call(&["ps", "-a", "--format", "json"]).await?,
         };
         if output.status != 0 {
             return Err(PortError::new(

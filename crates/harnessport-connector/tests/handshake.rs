@@ -41,6 +41,16 @@ async fn helper_scope_rejects_unknown_engine_over_stdio() {
     let stdout = child.stdout.take().expect("stdout");
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n")
+        .await
+        .expect("write init");
+    let init = lines
+        .next_line()
+        .await
+        .expect("read init")
+        .expect("init line");
+    assert!(init.contains("protocolVersion"), "{init}");
+    stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"environment.probe\",\"params\":{\"engineId\":\"bash\"}}\n")
         .await
         .expect("write");

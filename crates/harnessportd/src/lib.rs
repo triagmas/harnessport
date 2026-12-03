@@ -167,33 +167,62 @@ impl harnessport_environments::wsl::ConnectorSpawner for SystemConnectorSpawner 
     }
 }
 
+/// Маршрут запуска определяется выбранной средой, а не только helper-путём.
+pub fn connector_route(
+    environment: &harnessport_protocol::identity::EnvironmentDescriptor,
+    helper: &std::path::Path,
+) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
+    use harnessport_protocol::identity::EnvironmentKind;
+    match environment.kind {
+        EnvironmentKind::WslDistro => {
+            let distro = environment
+                .locator
+                .strip_prefix("wsl://")
+                .unwrap_or(&environment.locator)
+                .to_string();
+            let wsl = std::env::var_os("SystemRoot")
+                .map(|root| {
+                    std::path::PathBuf::from(root)
+                        .join("System32")
+                        .join("wsl.exe")
+                })
+                .filter(|path| path.exists())
+                .unwrap_or_else(|| std::path::PathBuf::from("wsl.exe"));
+            (
+                wsl,
+                vec![
+                    "-d".into(),
+                    distro.into(),
+                    "--exec".into(),
+                    helper.as_os_str().to_owned(),
+                    "--stdio".into(),
+                ],
+            )
+        }
+        _ => (helper.to_path_buf(), vec!["--stdio".into()]),
+    }
+}
+
 /// Единый scoped connect: проверяет актуальный Core inventory, затем spawn.
 pub async fn connect_environment(
     state: &harnessport_core::api::CoreState,
     grant: &harnessport_environments::wsl::ConnectorGrant,
     helper: &std::path::Path,
 ) -> Result<serde_json::Value, PortError> {
+    connect_with_spawner(state, grant, helper, &SystemConnectorSpawner).await
+}
+
+/// Lifecycle: connect занимает слот среды; повторный connect отклоняется.
+pub async fn connect_with_spawner<S: harnessport_environments::wsl::ConnectorSpawner>(
+    state: &harnessport_core::api::CoreState,
+    grant: &harnessport_environments::wsl::ConnectorGrant,
+    helper: &std::path::Path,
+    spawner: &S,
+) -> Result<serde_json::Value, PortError> {
     if !grant.allow_connect {
         return Err(PortError::new(
             harnessport_protocol::errors::ErrorCode::PermissionRequired,
             "connect запрещён grant",
-        ));
-    }
-    let canonical = std::fs::canonicalize(helper).map_err(|error| {
-        PortError::new(
-            harnessport_protocol::errors::ErrorCode::PermissionRequired,
-            format!("helper недоступен: {error}"),
-        )
-    })?;
-    let trusted = grant.trusted_helper_roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .map(|root| canonical.starts_with(root))
-            .unwrap_or(false)
-    });
-    if !trusted {
-        return Err(PortError::new(
-            harnessport_protocol::errors::ErrorCode::PermissionRequired,
-            "helper вне trusted_helper_roots (canonical)",
         ));
     }
     let snapshot = state.inventory_snapshot();
@@ -215,15 +244,79 @@ pub async fn connect_environment(
             "среда offline/unknown; нужен allow_boot",
         ));
     }
-    let argv = vec!["--stdio".into()];
-    use harnessport_environments::wsl::ConnectorSpawner as _;
-    let mut session = SystemConnectorSpawner
-        .spawn(&canonical, &argv, grant.environment_id.clone())
+    use harnessport_protocol::identity::EnvironmentKind;
+    let (executable, argv) = match environment.kind {
+        EnvironmentKind::WslDistro => {
+            let text = helper.to_string_lossy();
+            if !text.starts_with('/') || text.contains('\\') {
+                return Err(PortError::new(
+                    harnessport_protocol::errors::ErrorCode::EngineError,
+                    "helper: нужен absolute Linux-путь (/...)",
+                ));
+            }
+            if !grant
+                .trusted_helper_roots
+                .iter()
+                .any(|root| helper.starts_with(root))
+            {
+                return Err(PortError::new(
+                    harnessport_protocol::errors::ErrorCode::PermissionRequired,
+                    "helper вне trusted_helper_roots",
+                ));
+            }
+            connector_route(environment, helper)
+        }
+        _ => {
+            let canonical = std::fs::canonicalize(helper).map_err(|error| {
+                PortError::new(
+                    harnessport_protocol::errors::ErrorCode::PermissionRequired,
+                    format!("helper недоступен: {error}"),
+                )
+            })?;
+            let trusted = grant.trusted_helper_roots.iter().any(|root| {
+                std::fs::canonicalize(root)
+                    .map(|root| canonical.starts_with(root))
+                    .unwrap_or(false)
+            });
+            if !trusted {
+                return Err(PortError::new(
+                    harnessport_protocol::errors::ErrorCode::PermissionRequired,
+                    "helper вне trusted_helper_roots (canonical)",
+                ));
+            }
+            connector_route(environment, &canonical)
+        }
+    };
+    let mut session = spawner
+        .spawn(&executable, &argv, grant.environment_id.clone())
         .await?;
-    let info = session.initialize().await?;
-    session.disconnect().await?;
+    let info = match session.initialize().await {
+        Ok(info) => info,
+        Err(error) => {
+            let _ = session.disconnect().await;
+            return Err(error);
+        }
+    };
+    // Слот занят: insert вернёт ошибку, child закрывается по kill_on_drop.
+    state.connectors.insert(session)?;
     Ok(info)
 }
+
+/// Закрывает сессию среды; без активной сессии — SessionNotFound.
+pub async fn disconnect_environment(
+    state: &harnessport_core::api::CoreState,
+    environment_id: &harnessport_protocol::identity::EnvironmentId,
+) -> Result<(), PortError> {
+    let session = state.connectors.take(environment_id).ok_or_else(|| {
+        PortError::new(
+            harnessport_protocol::errors::ErrorCode::SessionNotFound,
+            "активной Connector-сессии нет",
+        )
+    })?;
+    session.disconnect().await
+}
+
+pub mod http;
 
 struct NoSpawner;
 

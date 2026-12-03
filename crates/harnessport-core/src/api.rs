@@ -55,6 +55,63 @@ pub struct CoreState {
     /// Windows: открытый handle каталога состояния (ancestor swap).
     #[cfg(windows)]
     _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
+    /// Активные Connector-сессии: ровно одна на EnvironmentId.
+    pub connectors: ConnectorSessions,
+}
+
+/// Реестр активных Connector-сессий, привязанных к среде.
+#[derive(Clone, Default)]
+pub struct ConnectorSessions(
+    std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, harnessport_environments::wsl::ConnectorSession>,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for ConnectorSessions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConnectorSessions")
+    }
+}
+
+impl ConnectorSessions {
+    /// Занимает слот среды; повторный connect — ошибка.
+    pub fn insert(
+        &self,
+        session: harnessport_environments::wsl::ConnectorSession,
+    ) -> Result<(), PortError> {
+        let mut sessions = self.0.lock().map_err(|_| {
+            PortError::new(ErrorCode::EngineError, "реестр Connector-сессий отравлен")
+        })?;
+        let key = session.environment_id.as_str().to_string();
+        if sessions.contains_key(&key) {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("Connector-сессия для {key} уже активна"),
+            ));
+        }
+        sessions.insert(key, session);
+        Ok(())
+    }
+
+    pub fn take(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+    ) -> Option<harnessport_environments::wsl::ConnectorSession> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut sessions| sessions.remove(environment_id.as_str()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|sessions| sessions.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Unix держит каталог открытым; Windows — без fd, путь обычный.
@@ -218,6 +275,7 @@ impl CoreState {
             inventory: Arc::new(Mutex::new(InventorySnapshot::default())),
             #[cfg(windows)]
             _win_dir_guard: Some(win_dir_guard),
+            connectors: ConnectorSessions::default(),
         })
     }
 

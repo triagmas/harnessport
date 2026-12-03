@@ -16,5 +16,6 @@ harnessport-runtimes = { path = "../harnessport-runtimes" }
 harnessport-protocol = { path = "../harnessport-protocol" }
 axum = "0.8.6"
 tokio = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }

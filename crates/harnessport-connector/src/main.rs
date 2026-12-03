@@ -25,8 +25,22 @@ fn response(id: &Value, result: Result<Value, (i64, String)>) -> Value {
     }
 }
 
+#[cfg(test)]
 fn handle(request: &Value) -> (Value, bool) {
+    let (reply, stop, _) = handle_with_state(request, true);
+    (reply, stop)
+}
+
+/// Scoped IPC: initialize обязателен до любых environment.* методов.
+fn handle_with_state(request: &Value, initialized: bool) -> (Value, bool, bool) {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if request.get("jsonrpc").and_then(|value| value.as_str()) != Some("2.0") {
+        return (
+            response(&id, Err((-32600, "jsonrpc должен быть 2.0".to_string()))),
+            false,
+            initialized,
+        );
+    }
     let method = request
         .get("method")
         .and_then(|value| value.as_str())
@@ -48,6 +62,13 @@ fn handle(request: &Value) -> (Value, bool) {
                 "engineIds": ["dsh", "pi", "opencode", "codex"],
             })),
         ),
+        _ if !initialized => {
+            return (
+                response(&id, Err((-32002, "initialize не выполнен".to_string()))),
+                false,
+                initialized,
+            );
+        }
         "environment.probe" => {
             let engine = params
                 .get("engineId")
@@ -62,10 +83,11 @@ fn handle(request: &Value) -> (Value, bool) {
         "environment.disconnect" => response(&id, Ok(json!({"ok": true}))),
         _ => response(&id, Err((-32601, format!("unknown method {method}")))),
     };
-    (reply, method == "environment.disconnect")
+    let next_initialized = initialized || method == "initialize";
+    (reply, method == "environment.disconnect", next_initialized)
 }
 
-fn respond(line: &str) -> std::io::Result<(Value, bool)> {
+fn respond(line: &str, initialized: bool) -> std::io::Result<(Value, bool, bool)> {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Ok((
             json!({
@@ -74,9 +96,10 @@ fn respond(line: &str) -> std::io::Result<(Value, bool)> {
                 "error": {"code": -32700, "message": "parse error"}
             }),
             false,
+            initialized,
         ));
     };
-    Ok(handle(&request))
+    Ok(handle_with_state(&request, initialized))
 }
 
 fn main() -> std::io::Result<()> {
@@ -88,6 +111,7 @@ fn main() -> std::io::Result<()> {
     use std::io::Read;
     let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut initialized = false;
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut oversized = false;
@@ -104,7 +128,8 @@ fn main() -> std::io::Result<()> {
                 continue;
             }
             let line = String::from_utf8_lossy(&frame[..frame.len() - 1]);
-            let (reply, stop) = respond(&line)?;
+            let (reply, stop, next_initialized) = respond(&line, initialized)?;
+            initialized = next_initialized;
             writeln!(stdout, "{reply}")?;
             stdout.flush()?;
             if stop {
@@ -166,5 +191,46 @@ mod tests {
             &json!({"jsonrpc":"2.0","id":4,"method":"environment.probe","params":{"engineId":"bash"}}),
         );
         assert_eq!(reply["error"]["code"], -32602);
+    }
+}
+
+#[cfg(test)]
+mod scoped_ipc_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn environment_methods_require_initialize() {
+        let (reply, stop, initialized) = handle_with_state(
+            &json!({"jsonrpc":"2.0","id":1,"method":"environment.probe","params":{"engineId":"dsh"}}),
+            false,
+        );
+        assert!(!stop);
+        assert!(!initialized);
+        assert_eq!(reply["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn wrong_jsonrpc_version_is_rejected() {
+        let (reply, _, _) = handle_with_state(
+            &json!({"jsonrpc":"1.0","id":2,"method":"initialize","params":{}}),
+            false,
+        );
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn initialize_then_probe_is_allowed() {
+        let (_, _, initialized) = handle_with_state(
+            &json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}),
+            false,
+        );
+        assert!(initialized);
+        let (reply, stop, _) = handle_with_state(
+            &json!({"jsonrpc":"2.0","id":4,"method":"environment.probe","params":{"engineId":"dsh"}}),
+            initialized,
+        );
+        assert!(!stop);
+        assert_eq!(reply["result"]["engineId"], "dsh");
     }
 }
