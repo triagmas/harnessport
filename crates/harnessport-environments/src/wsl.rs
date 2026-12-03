@@ -320,42 +320,42 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             return Ok(Vec::new());
         }
         let argv = vec![OsString::from("--list"), OsString::from("--verbose")];
-        let output = match self
+        let mut distros = match self
             .runner
             .run(&self.wsl_executable, &argv, LIST_TIMEOUT, LIST_LIMIT)
             .await
         {
-            Ok(output) => output,
-            Err(error) => {
-                // Stale/failed refresh не оставляет доверенный snapshot.
-                if let Ok(mut known) = self.known.lock() {
-                    known.clear();
-                }
-                return Err(error);
+            Ok(output) if output.status == 0 && !output.truncated => {
+                let text = decode_wsl_output(&output.stdout);
+                parse_wsl_verbose(&text)?
             }
+            Ok(output) => {
+                // Неуспешный/неполный verbose: имена без состояния, state = unknown.
+                let _ = output;
+                self.quiet_distros().await?
+            }
+            Err(_) => self.quiet_distros().await?,
         };
-        if output.status != 0 || output.truncated {
-            if let Ok(mut known) = self.known.lock() {
-                known.clear();
-            }
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                format!("wsl --list неполон (код {})", output.status),
-            ));
+        {
+            let mut seen = std::collections::HashSet::new();
+            distros.retain(|distro| seen.insert(distro.name.clone()));
         }
-        let text = decode_wsl_output(&output.stdout);
-        let distros = parse_wsl_verbose(&text)?;
-        let mut descriptors = Vec::with_capacity(distros.len());
-        for distro in &distros {
-            let locator = format!("wsl://{}", distro.name);
-            let id = stable_environment_id(HostOs::Linux, EnvironmentKind::WslDistro, &locator)?;
-            descriptors.push(EnvironmentDescriptor {
-                id,
-                host_os: HostOs::Linux,
-                kind: EnvironmentKind::WslDistro,
-                locator,
-                state: distro.state,
-            });
+        let mut descriptors: Vec<EnvironmentDescriptor> = distros
+            .iter()
+            .map(|distro| {
+                let locator = format!("wsl://{}", distro.name);
+                Ok(EnvironmentDescriptor {
+                    id: stable_environment_id(HostOs::Linux, EnvironmentKind::WslDistro, &locator)?,
+                    host_os: HostOs::Linux,
+                    kind: EnvironmentKind::WslDistro,
+                    locator,
+                    state: distro.state,
+                })
+            })
+            .collect::<Result<Vec<_>, PortError>>()?;
+        {
+            let mut seen = std::collections::HashSet::new();
+            descriptors.retain(|descriptor| seen.insert(descriptor.id.clone()));
         }
         if let Ok(mut known) = self.known.lock() {
             *known = distros;
@@ -364,6 +364,51 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
             *saved = Some(scope.clone());
         }
         Ok(descriptors)
+    }
+
+    /// Fallback: `--list --quiet` (имена, состояние неизвестно).
+    async fn quiet_distros(&self) -> Result<Vec<WslDistro>, PortError> {
+        let argv = vec![OsString::from("--list"), OsString::from("--quiet")];
+        let output = self
+            .runner
+            .run(&self.wsl_executable, &argv, LIST_TIMEOUT, LIST_LIMIT)
+            .await
+            .inspect_err(|_| {
+                if let Ok(mut known) = self.known.lock() {
+                    known.clear();
+                }
+            })?;
+        if output.status != 0 || output.truncated {
+            if let Ok(mut known) = self.known.lock() {
+                known.clear();
+            }
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("wsl --list --quiet неполон (код {})", output.status),
+            ));
+        }
+        let text = decode_wsl_output(&output.stdout);
+        let distros: Vec<WslDistro> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("name"))
+            .map(|name| WslDistro {
+                name: name.to_string(),
+                state: EnvironmentState::Unknown,
+                raw_state: "quiet".to_string(),
+                version: None,
+            })
+            .collect();
+        if distros.is_empty() {
+            if let Ok(mut known) = self.known.lock() {
+                known.clear();
+            }
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "wsl --list --quiet пуст",
+            ));
+        }
+        Ok(distros)
     }
 
     /// Opt-in connect: проверяет grant, известность среды и путь helper.

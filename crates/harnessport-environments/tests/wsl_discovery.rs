@@ -277,3 +277,73 @@ async fn utf16_without_bom_is_decoded() {
     let items = provider.discover(&scope()).await.expect("discover");
     assert_eq!(items.len(), 3);
 }
+
+#[tokio::test]
+async fn failed_verbose_falls_back_to_quiet_names_only() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([
+            Err(PortError::new(ErrorCode::NotInstalled, "verbose нет")),
+            Ok(CommandOutput {
+                status: 0,
+                stdout: b"Ubuntu\nDebian\n".to_vec(),
+                truncated: false,
+            }),
+        ])),
+        calls: calls.clone(),
+    };
+    let provider = WslProvider::new(
+        runner,
+        FakeSpawner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        },
+        PathBuf::from("wsl.exe"),
+        HostOs::Windows,
+    );
+    let items = provider.discover(&scope()).await.expect("fallback");
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.state == EnvironmentState::Unknown)
+    );
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls[1], vec!["--list", "--quiet"]);
+}
+
+#[tokio::test]
+async fn failed_quiet_is_rejected() {
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([
+            Err(PortError::new(ErrorCode::NotInstalled, "verbose нет")),
+            Ok(CommandOutput {
+                status: 1,
+                stdout: Vec::new(),
+                truncated: false,
+            }),
+        ])),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let provider = WslProvider::new(
+        runner,
+        FakeSpawner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        },
+        PathBuf::from("wsl.exe"),
+        HostOs::Windows,
+    );
+    let error = provider.discover(&scope()).await.expect_err("quiet сбой");
+    assert_eq!(error.code, ErrorCode::EngineError);
+}
+
+#[tokio::test]
+async fn duplicate_distros_are_deduped() {
+    let table = format!("{TABLE}Ubuntu-24.04 Running 2\n");
+    let bytes: Vec<u8> = table
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let (provider, _calls, _spawner) = provider_with_output(bytes);
+    let items = provider.discover(&scope()).await.expect("discover");
+    assert_eq!(items.len(), 3, "дубликат Ubuntu отброшен");
+}
