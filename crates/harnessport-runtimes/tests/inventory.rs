@@ -111,7 +111,7 @@ async fn podman_array_and_labels_object_are_parsed() {
     let (provider, _calls) = provider(
         RuntimeKind::Podman,
         vec![
-            output("/run/podman/podman.sock\n"),
+            output("false|/run/podman/podman.sock\n"),
             output("podman-id\n"),
             output(text),
         ],
@@ -238,21 +238,31 @@ async fn podman_without_local_socket_is_rejected_before_ps() {
 }
 
 #[tokio::test]
-async fn podman_first_call_is_pinned_to_local_url() {
-    let (provider, calls) = provider(
+async fn podman_first_call_uses_local_store_and_rejects_remote() {
+    let (podman, calls) = provider(
         RuntimeKind::Podman,
         vec![
-            output("/run/podman/podman.sock\n"),
+            output("false|/run/podman/podman.sock\n"),
             output("id\n"),
             output("[]"),
         ],
     );
-    provider.discover().await.expect("discover");
-    let calls = calls.lock().expect("calls");
-    assert_eq!(calls[0][0], "--url", "первый вызов должен быть привязан");
+    podman.discover().await.expect("discover");
+    let first = {
+        let calls = calls.lock().expect("calls");
+        calls[0].clone()
+    };
+    assert_eq!(first[0], "info", "первый вызов — локальный store");
     assert!(
-        calls[0][1].starts_with("unix://"),
-        "локальный unix socket: {}",
-        calls[0][1]
+        !first.iter().any(|arg| arg == "--url"),
+        "remote-client режим не включается"
     );
+    assert!(first.iter().any(|arg| arg.contains("ServiceIsRemote")));
+
+    let (remote, _calls) = provider(
+        RuntimeKind::Podman,
+        vec![output("true|tcp://remote:2376\n")],
+    );
+    let error = remote.discover().await.expect_err("remote-client");
+    assert_eq!(error.code, ErrorCode::Unsupported);
 }
