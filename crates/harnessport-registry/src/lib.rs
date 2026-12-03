@@ -88,16 +88,23 @@ impl Registry {
         // PRAGMA journal_mode не работает внутри транзакции.
         #[cfg(windows)]
         {
-            let mut mode: String =
-                connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
             if mode != "delete" {
+                // Чужую БД не переводим: только свежая пустая может быть DELETE.
+                let fresh = precheck == 0 && path.metadata().map(|m| m.len()).unwrap_or(1) == 0;
+                if !fresh {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "journal_mode={mode}; существующая БД не изменяется"
+                    )));
+                }
                 let _ = connection.execute_batch("PRAGMA journal_mode=DELETE;");
-                mode = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-            }
-            if mode != "delete" {
-                return Err(RegistryError::SchemaInvalid(format!(
-                    "journal_mode={mode}, требуется delete"
-                )));
+                let mode: String =
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                if mode != "delete" {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "journal_mode={mode}, требуется delete"
+                    )));
+                }
             }
         }
         let registry = Self { connection };

@@ -264,6 +264,7 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
         FILE_SHARE_READ,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
+    verify_handle_not_reparse_attribute(handle)?;
     verify_handle(handle, false)?;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -365,6 +366,22 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
         guards.push(FileGuard(handle));
     }
     Ok(guards)
+}
+
+/// Reparse по атрибутам handle для файла (без требования DIRECTORY).
+fn verify_handle_not_reparse_attribute(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(), String> {
+    let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err("GetFileInformationByHandle не удался".to_string());
+    }
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("reparse point на handle запрещён".to_string());
+    }
+    Ok(())
 }
 
 /// Reparse проверяется по атрибутам открытого handle, не по пути.

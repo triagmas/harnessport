@@ -402,13 +402,11 @@ fn load_or_create_windows(state_dir: &Path) -> Result<CoreAuth, PortError> {
     })?;
     let path = state_dir.join("api-token");
     if path.exists() {
-        crate::win_acl::reject_reparse(&path).map_err(|error| {
-            PortError::new(ErrorCode::EngineError, format!("token reparse: {error}"))
+        // verify+read на одном handle: между проверкой DACL и чтением нет окна.
+        let (_guard, bytes) = crate::win_acl::read_verified(&path).map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("token handle: {error}"))
         })?;
-        crate::win_acl::verify_secure(&path).map_err(|error| {
-            PortError::new(ErrorCode::EngineError, format!("token ACL: {error}"))
-        })?;
-        let token = fs::read_to_string(&path)
+        let token = String::from_utf8(bytes)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         let token = token.trim().to_string();
         if token.len() != TOKEN_BYTES * 2 || !token.chars().all(|symbol| symbol.is_ascii_hexdigit())
