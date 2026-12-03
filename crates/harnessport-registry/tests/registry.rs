@@ -340,6 +340,9 @@ fn upsert_session_updates_project_id() {
 fn bogus_schema_with_current_version_is_rejected() {
     let directory = tempdir();
     let path = directory.join("registry.sqlite");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
     {
         // Таблица tasks с чужими колонками и user_version текущей схемы.
         let connection = rusqlite::Connection::open(&path).expect("conn");
@@ -913,6 +916,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
         connection
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
+                 PRAGMA journal_mode = DELETE;
                  CREATE TABLE environments (id TEXT PRIMARY KEY, host_os TEXT NOT NULL,
                      kind TEXT NOT NULL, locator TEXT NOT NULL, state TEXT NOT NULL,
                      updated_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -1148,4 +1152,34 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
         assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
     }
     std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_wal_database_is_rejected_fail_closed() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-wal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let path = directory.join("wal.sqlite");
+    let holder = rusqlite::Connection::open(&path).expect("open");
+    holder
+        .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+        .expect("schema");
+    holder
+        .pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+    holder
+        .execute_batch("BEGIN; SELECT * FROM t;")
+        .expect("read txn");
+    let error = harnessport_registry::Registry::open(&path)
+        .expect_err("WAL-база под читателем должна быть отклонена");
+    assert!(format!("{error}").contains("journal_mode"), "{error}");
+    drop(holder);
+    let _ = std::fs::remove_dir_all(&directory);
 }
