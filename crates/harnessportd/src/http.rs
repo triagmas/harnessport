@@ -15,12 +15,14 @@ use crate::{connect_environment, disconnect_environment};
 struct ConnectorState {
     core: harnessport_core::api::CoreState,
     trusted_roots: Vec<std::path::PathBuf>,
+    allow_boot: bool,
 }
 
 /// Маршруты, которые daemon добавляет к Core API.
 pub fn connector_router(
     state: harnessport_core::api::CoreState,
     trusted_roots: Vec<std::path::PathBuf>,
+    allow_boot: bool,
 ) -> Router {
     Router::new()
         .route("/v1/environments/{id}/connect", post(connect_request))
@@ -28,6 +30,7 @@ pub fn connector_router(
         .with_state(ConnectorState {
             core: state,
             trusted_roots,
+            allow_boot,
         })
 }
 
@@ -49,8 +52,6 @@ pub fn trusted_helper_roots_from_env() -> Vec<std::path::PathBuf> {
 #[derive(serde::Deserialize)]
 pub struct ConnectBody {
     pub helper: std::path::PathBuf,
-    #[serde(default, rename = "allowBoot")]
-    pub allow_boot: bool,
 }
 
 fn internal(error: harnessport_protocol::errors::PortError) -> (StatusCode, String) {
@@ -76,7 +77,7 @@ async fn connect_request(
     let grant = harnessport_environments::wsl::ConnectorGrant {
         environment_id,
         allow_connect: true,
-        allow_boot: body.allow_boot,
+        allow_boot: state.allow_boot,
         trusted_helper_roots: state.trusted_roots.clone(),
     };
     let info = connect_environment(&state.core, &grant, &body.helper)

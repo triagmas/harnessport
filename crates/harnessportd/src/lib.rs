@@ -266,6 +266,13 @@ pub async fn connect_with_spawner<S: harnessport_environments::wsl::ConnectorSpa
         ));
     }
     use harnessport_protocol::identity::EnvironmentKind;
+    if environment.kind == EnvironmentKind::WslDistro && !grant.allow_boot {
+        // wsl -d может загрузить дистрибутив: нужен явный consent на boot.
+        return Err(PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            "WSL может загрузить дистрибутив: нужен allow_boot",
+        ));
+    }
     let (executable, argv) = match environment.kind {
         EnvironmentKind::WslDistro => {
             let text = helper.to_string_lossy();
@@ -343,9 +350,13 @@ pub mod http;
 pub fn daemon_router(
     core: harnessport_core::api::CoreState,
     trusted_roots: Vec<PathBuf>,
+    allow_boot: bool,
 ) -> axum::Router {
-    harnessport_core::api::build_router(core.clone())
-        .merge(http::connector_router(core, trusted_roots))
+    harnessport_core::api::build_router(core.clone()).merge(http::connector_router(
+        core,
+        trusted_roots,
+        allow_boot,
+    ))
 }
 
 struct NoSpawner;
