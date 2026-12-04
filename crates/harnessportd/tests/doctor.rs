@@ -252,7 +252,7 @@ async fn http_router_enforces_scope_and_environment() {
         .expect("token")
         .trim()
         .to_string();
-    let router = harnessportd::http::connector_router(state.clone(), vec![directory.clone()]);
+    let router = harnessportd::daemon_router(state.clone(), vec![directory.clone()]);
     let body = serde_json::json!({"helper": helper.to_string_lossy()}).to_string();
     let post = |path: &str, auth: bool| {
         let mut builder = Request::builder()
@@ -264,6 +264,18 @@ async fn http_router_enforces_scope_and_environment() {
         }
         builder.body(Body::from(body.clone())).expect("request")
     };
+
+    let health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/health")
+                .body(Body::empty())
+                .expect("health"),
+        )
+        .await
+        .expect("health");
+    assert_eq!(health.status(), StatusCode::OK, "Core-маршрут смонтирован");
 
     let unauthorized = router
         .clone()
@@ -300,5 +312,65 @@ async fn http_router_enforces_scope_and_environment() {
         .expect("disconnect");
     assert_eq!(disconnected.status(), StatusCode::NO_CONTENT);
     assert!(state.connectors.is_empty());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct FakeCli {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl harnessport_environments::command::CommandRunner for FakeCli {
+    async fn run(
+        &self,
+        executable: &std::path::Path,
+        argv: &[std::ffi::OsString],
+        _timeout: std::time::Duration,
+        _max_bytes: usize,
+    ) -> Result<
+        harnessport_environments::command::CommandOutput,
+        harnessport_protocol::errors::PortError,
+    > {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("{} {:?}", executable.display(), argv));
+        Err(harnessport_protocol::errors::PortError::new(
+            harnessport_protocol::errors::ErrorCode::NotInstalled,
+            "fake cli",
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_with_fake_runner_is_hermetic() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-r2-hermetic-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let state = core_state_with_environment(&directory.join("state"));
+    let fake = FakeCli {
+        calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    harnessportd::refresh_inventory_with_runner(&state, fake.clone())
+        .await
+        .expect("refresh");
+    assert!(
+        !fake.calls.lock().expect("calls").is_empty(),
+        "runtime CLI вызывался через fake"
+    );
+    assert!(
+        state.inventory_snapshot().runtimes.runtimes.is_empty(),
+        "fake NotInstalled не даёт runtime"
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }

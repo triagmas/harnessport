@@ -68,9 +68,11 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buffer = Vec::new();
-    let mut limited = reader.take(limit as u64);
+    // +1 байт: ровно лимит — валидный вывод, больше — усечение.
+    let mut limited = reader.take(limit as u64 + 1);
     limited.read_to_end(&mut buffer).await?;
-    let truncated = buffer.len() >= limit;
+    let truncated = buffer.len() > limit;
+    buffer.truncate(limit);
     Ok((buffer, truncated))
 }
 

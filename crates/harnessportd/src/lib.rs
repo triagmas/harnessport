@@ -11,6 +11,17 @@ use std::path::PathBuf;
 
 /// Заполняет инвентарь Core при старте демона (read-only, без запуска движков).
 pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Result<(), PortError> {
+    refresh_inventory_with_runner(state, SystemCommandRunner).await
+}
+
+/// То же с инжектируемым runner: тесты не вызывают реальные CLI.
+pub async fn refresh_inventory_with_runner<R>(
+    state: &harnessport_core::api::CoreState,
+    runner: R,
+) -> Result<(), PortError>
+where
+    R: harnessport_environments::command::CommandRunner + Clone,
+{
     let host = harnessport_environments::current_host();
     let roots = match host {
         HostOs::Windows => harnessport_environments::windows::default_roots(),
@@ -32,7 +43,7 @@ pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Resu
             include_stopped: true,
         };
         let provider = WslProvider::new(
-            SystemCommandRunner,
+            runner.clone(),
             SystemConnectorSpawner,
             PathBuf::from("wsl.exe"),
             host,
@@ -41,11 +52,10 @@ pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Resu
             environments.extend(items);
         }
     }
-    let runner = SystemCommandRunner;
     let environment_id = harnessport_environments::local::host_environment_id(host)?;
     let mut runtimes = harnessport_runtimes::RuntimeInventory::default();
     for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
-        let provider = CliRuntimeProvider::new(runner, kind, environment_id.clone());
+        let provider = CliRuntimeProvider::new(runner.clone(), kind, environment_id.clone());
         if let Ok(inventory) = provider.discover().await {
             runtimes.runtimes.extend(inventory.runtimes);
             runtimes.containers.extend(inventory.containers);
@@ -61,8 +71,20 @@ pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Resu
 /// Собирает read-only отчёт: среды, кандидаты движков, runtime.
 pub async fn doctor_report(
     roots: Vec<PathBuf>,
-    _json: bool,
+    json: bool,
 ) -> Result<serde_json::Value, PortError> {
+    doctor_report_with_runner(roots, json, SystemCommandRunner).await
+}
+
+/// Doctor с инжектируемым runner для герметичных тестов.
+pub async fn doctor_report_with_runner<R>(
+    roots: Vec<PathBuf>,
+    _json: bool,
+    runner: R,
+) -> Result<serde_json::Value, PortError>
+where
+    R: harnessport_environments::command::CommandRunner + Clone,
+{
     let host = harnessport_environments::current_host();
     let default_roots = match host {
         HostOs::Windows => harnessport_environments::windows::default_roots(),
@@ -83,11 +105,10 @@ pub async fn doctor_report(
     use harnessport_environments::EnvironmentProvider;
     let environments = local.discover(&scope).await?;
     let candidates: Vec<EngineCandidate> = local.discover_candidates(&scope).await?;
-    let runner = SystemCommandRunner;
     let mut runtimes = Vec::new();
     for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
         let provider = CliRuntimeProvider::new(
-            runner,
+            runner.clone(),
             kind,
             harnessport_environments::local::host_environment_id(host)?,
         );
@@ -112,7 +133,7 @@ pub async fn doctor_report(
     if host == HostOs::Windows {
         let wsl_path = PathBuf::from("wsl.exe");
         let spawner = NoSpawner;
-        let provider = WslProvider::new(SystemCommandRunner, spawner, wsl_path, host);
+        let provider = WslProvider::new(runner.clone(), spawner, wsl_path, host);
         match provider
             .discover(&DiscoveryScope {
                 permitted_hosts: vec![HostOs::Linux],
@@ -317,6 +338,15 @@ pub async fn disconnect_environment(
 }
 
 pub mod http;
+
+/// Единая сборка роутера daemon: Core API + Connector lifecycle.
+pub fn daemon_router(
+    core: harnessport_core::api::CoreState,
+    trusted_roots: Vec<PathBuf>,
+) -> axum::Router {
+    harnessport_core::api::build_router(core.clone())
+        .merge(http::connector_router(core, trusted_roots))
+}
 
 struct NoSpawner;
 

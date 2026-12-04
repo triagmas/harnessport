@@ -38,3 +38,30 @@ async fn output_over_limit_is_typed_error_not_silent_status() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn exact_cap_is_allowed_and_one_over_is_error() {
+    let argv: Vec<OsString> = vec![
+        "-c".into(),
+        "dd if=/dev/zero bs=1024 count=1 2>/dev/null".into(),
+    ];
+    let output = SystemCommandRunner
+        .run(Path::new("/bin/sh"), &argv, Duration::from_secs(10), 1024)
+        .await
+        .expect("ровно лимит допустим");
+    assert_eq!(output.stdout.len(), 1024);
+    assert!(!output.truncated, "ровно лимит не считается усечением");
+
+    let argv: Vec<OsString> = vec![
+        "-c".into(),
+        "dd if=/dev/zero bs=1024 count=2 2>/dev/null".into(),
+    ];
+    let error = SystemCommandRunner
+        .run(Path::new("/bin/sh"), &argv, Duration::from_secs(10), 1024)
+        .await
+        .expect_err("больше лимита — ошибка");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::EngineError
+    );
+}

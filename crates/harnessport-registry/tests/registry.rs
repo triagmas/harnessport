@@ -138,7 +138,7 @@ fn cursor_is_persisted_and_reloaded() {
         );
         assert_eq!(registry.load_cursor("missing").expect("новый поток"), 0);
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -167,6 +167,17 @@ fn task_request_id_is_unique() {
     // Другая задача с тем же requestId отклоняется уникальным индексом.
     let duplicate = TaskRef::new("task-2", "request-1", address);
     assert!(registry.upsert_task(&duplicate, "running").is_err());
+}
+
+/// Windows: SQLite/WAL могут держать файлы после join — удаление с ретраями.
+fn cleanup(directory: &std::path::Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(directory) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
 }
 
 fn tempdir() -> std::path::PathBuf {
@@ -244,7 +255,7 @@ fn request_claim_survives_restart() {
                 .expect("поиск")
         );
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -281,7 +292,7 @@ fn incompatible_schema_version_fails_closed() {
         .expect("счётчик");
     assert_eq!(count, 1, "данные не удалены");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -366,7 +377,7 @@ fn bogus_schema_with_current_version_is_rejected() {
         error,
         harnessport_registry::RegistryError::SchemaInvalid(_)
     ));
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 fn session_with(environment: &str, installation: &str, native: &str) -> SessionRef {
@@ -487,7 +498,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
     assert_eq!(environment, "env-a");
     drop(connection);
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -533,7 +544,7 @@ fn v2_migration_with_conflicts_refuses_and_keeps_data() {
         "таблица tasks не пересобрана"
     );
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -569,7 +580,7 @@ fn v2_migration_refuses_orphan_tasks_without_losing_them() {
         .expect("счёт");
     assert_eq!(count, 2, "обе задачи, включая orphan, на месте");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -659,7 +670,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("legacy: повтор dsh блокируется")
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -698,7 +709,7 @@ fn legacy_claim_without_engine_blocks_every_engine() {
             .expect("новый requestId бронируется")
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -751,7 +762,7 @@ fn v3_migration_ambiguous_engines_keep_wildcard() {
         "повтор pi должен блокироваться"
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -827,7 +838,7 @@ fn v4_tasks_migration_adds_engine() {
         "engine задачи восстановлен из sessions"
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -963,7 +974,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
             .expect("открытие не должно падать");
         assert_eq!(version, 7, "все открытия видят актуальную версию");
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -995,7 +1006,7 @@ fn failed_verification_does_not_stamp_version() {
         .expect("версия");
     assert_eq!(version, 6, "неудачная проверка не штампует новую версию");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1033,7 +1044,7 @@ fn newer_database_keeps_its_journal_mode() {
         .expect("версия");
     assert_eq!(version, 99);
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1104,7 +1115,7 @@ fn wildcard_and_scoped_claims_are_exclusive_in_both_orders() {
     drop(connection);
     drop(http_conn);
     drop(scoped_conn);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1156,7 +1167,7 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
             .expect("count");
         assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[cfg(windows)]

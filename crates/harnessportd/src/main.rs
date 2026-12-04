@@ -3,7 +3,7 @@
 //! Запуск: `harnessportd --bind 127.0.0.1:41801 --state <каталог>`.
 //! Токен создаётся в каталоге состояния (0600) и не печатается.
 
-use harnessport_core::api::{CoreState, build_router, ensure_loopback};
+use harnessport_core::api::{CoreState, ensure_loopback};
 use harnessport_protocol::errors::PortError;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -130,10 +130,8 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         "harnessportd listening http://{address}/v1 (state={})",
         state_dir.display()
     );
-    let router = build_router(state.clone()).merge(harnessportd::http::connector_router(
-        state,
-        harnessportd::http::trusted_helper_roots_from_env(),
-    ));
+    let router =
+        harnessportd::daemon_router(state, harnessportd::http::trusted_helper_roots_from_env());
     axum::serve(listener, router).await.map_err(|error| {
         PortError::new(
             harnessport_protocol::errors::ErrorCode::EngineError,
