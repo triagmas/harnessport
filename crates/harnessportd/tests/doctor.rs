@@ -1,6 +1,9 @@
+type CliCall = (String, Vec<String>);
+
 #[derive(Clone)]
 struct FakeCli {
-    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// (executable, arguments) раздельно: аргумент не выдаёт себя за exe.
+    calls: std::sync::Arc<std::sync::Mutex<Vec<CliCall>>>,
 }
 
 #[async_trait::async_trait]
@@ -15,10 +18,12 @@ impl harnessport_environments::command::CommandRunner for FakeCli {
         harnessport_environments::command::CommandOutput,
         harnessport_protocol::errors::PortError,
     > {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(format!("{} {:?}", executable.display(), argv));
+        self.calls.lock().expect("calls").push((
+            executable.display().to_string(),
+            argv.iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect(),
+        ));
         Err(harnessport_protocol::errors::PortError::new(
             harnessport_protocol::errors::ErrorCode::NotInstalled,
             "fake cli",
@@ -394,8 +399,8 @@ async fn doctor_on_windows_intercepts_wsl_exe() {
     assert!(
         calls
             .iter()
-            .any(|call| call.to_ascii_lowercase().contains("wsl.exe")),
-        "wsl.exe должен идти через fake: {calls:?}"
+            .any(|(executable, _)| executable.to_ascii_lowercase().ends_with("wsl.exe")),
+        "именно executable wsl.exe должен идти через fake: {calls:?}"
     );
     drop(calls);
     assert!(
