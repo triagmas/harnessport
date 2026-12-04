@@ -59,15 +59,16 @@ pub struct CoreState {
     pub connectors: ConnectorSessions,
 }
 
-/// Реестр активных Connector-сессий, привязанных к среде.
+/// Реестр Connector-слотов: среда резервируется до spawn.
 #[derive(Clone, Default)]
 pub struct ConnectorSessions(
-    std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, harnessport_environments::wsl::ConnectorSession>,
-        >,
-    >,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ConnectorSlot>>>,
 );
+
+enum ConnectorSlot {
+    Reserved,
+    Active(Box<harnessport_environments::wsl::ConnectorSession>),
+}
 
 impl std::fmt::Debug for ConnectorSessions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,8 +77,31 @@ impl std::fmt::Debug for ConnectorSessions {
 }
 
 impl ConnectorSessions {
-    /// Занимает слот среды; повторный connect — ошибка.
-    pub fn insert(
+    fn key(environment_id: &harnessport_protocol::identity::EnvironmentId) -> String {
+        environment_id.as_str().to_string()
+    }
+
+    /// Занимает слот до spawn; повторный connect отклоняется сразу.
+    pub fn reserve(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+    ) -> Result<(), PortError> {
+        let mut sessions = self.0.lock().map_err(|_| {
+            PortError::new(ErrorCode::EngineError, "реестр Connector-сессий отравлен")
+        })?;
+        let key = Self::key(environment_id);
+        if sessions.contains_key(&key) {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("Connector-сессия для {key} уже активна"),
+            ));
+        }
+        sessions.insert(key, ConnectorSlot::Reserved);
+        Ok(())
+    }
+
+    /// Переводит резерв в активную сессию.
+    pub fn activate(
         &self,
         session: harnessport_environments::wsl::ConnectorSession,
     ) -> Result<(), PortError> {
@@ -85,24 +109,38 @@ impl ConnectorSessions {
             PortError::new(ErrorCode::EngineError, "реестр Connector-сессий отравлен")
         })?;
         let key = session.environment_id.as_str().to_string();
-        if sessions.contains_key(&key) {
-            return Err(PortError::new(
+        match sessions.get_mut(&key) {
+            Some(slot @ ConnectorSlot::Reserved) => {
+                *slot = ConnectorSlot::Active(Box::new(session));
+                Ok(())
+            }
+            _ => Err(PortError::new(
                 ErrorCode::EngineError,
-                format!("Connector-сессия для {key} уже активна"),
-            ));
+                format!("слот {key} не зарезервирован"),
+            )),
         }
-        sessions.insert(key, session);
-        Ok(())
     }
 
+    /// Снимает резерв при ошибке spawn/handshake.
+    pub fn release(&self, environment_id: &harnessport_protocol::identity::EnvironmentId) {
+        if let Ok(mut sessions) = self.0.lock() {
+            let key = Self::key(environment_id);
+            if matches!(sessions.get(&key), Some(ConnectorSlot::Reserved)) {
+                sessions.remove(&key);
+            }
+        }
+    }
+
+    /// Забирает активную сессию; резерв при этом снимается.
     pub fn take(
         &self,
         environment_id: &harnessport_protocol::identity::EnvironmentId,
     ) -> Option<harnessport_environments::wsl::ConnectorSession> {
-        self.0
-            .lock()
-            .ok()
-            .and_then(|mut sessions| sessions.remove(environment_id.as_str()))
+        let mut sessions = self.0.lock().ok()?;
+        match sessions.remove(&Self::key(environment_id)) {
+            Some(ConnectorSlot::Active(session)) => Some(*session),
+            _ => None,
+        }
     }
 
     pub fn len(&self) -> usize {

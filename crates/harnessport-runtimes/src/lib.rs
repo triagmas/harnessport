@@ -187,8 +187,9 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 endpoint
             }
             RuntimeKind::Podman => {
-                // Endpoint определяется по файловой системе, без обращения к
-                // podman: конфигурация remote-connection не участвует.
+                // Local-only: explicit setting или локальный socket из FS.
+                // Remote/daemonless без socket не поддерживаются.
+                let explicit = std::env::var("HARNESSPORT_PODMAN_SOCKET").ok();
                 #[cfg(unix)]
                 let rootless = std::fs::metadata("/proc/self")
                     .ok()
@@ -199,13 +200,19 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                     .map(|uid| format!("/run/user/{uid}/podman/podman.sock"));
                 #[cfg(not(unix))]
                 let rootless: Option<String> = None;
-                match rootless.filter(|path| std::path::Path::new(path).exists()) {
-                    Some(path) => format!("unix://{path}"),
-                    None if std::path::Path::new("/run/podman/podman.sock").exists() => {
-                        "unix:///run/podman/podman.sock".to_string()
-                    }
-                    None => "local://podman".to_string(),
-                }
+                let candidate = explicit
+                    .or_else(|| rootless.filter(|path| std::path::Path::new(path).exists()))
+                    .or_else(|| {
+                        let path = "/run/podman/podman.sock".to_string();
+                        std::path::Path::new(&path).exists().then_some(path)
+                    })
+                    .ok_or_else(|| {
+                        PortError::new(
+                            ErrorCode::Unsupported,
+                            "Podman local socket не найден: daemonless/remote unsupported",
+                        )
+                    })?;
+                validate_podman_socket(&candidate)?
             }
         };
         let output = match self.kind {
@@ -213,8 +220,11 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 self.call(&["-H", &transport, "info", "--format", "{{.ID}}"])
                     .await?
             }
-            // Podman: локальный store, без remote-client режима.
-            RuntimeKind::Podman => self.call(&["info", "--format", "{{.ID}}"]).await?,
+            // Podman: pinned local socket для каждого вызова.
+            RuntimeKind::Podman => {
+                self.call(&["--url", &transport, "info", "--format", "{{.ID}}"])
+                    .await?
+            }
         };
         if output.status != 0 {
             return Err(PortError::new(
@@ -230,6 +240,30 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
             ));
         }
         Ok((transport, format!("local:{}:{id}", self.kind.executable())))
+    }
+}
+
+/// Принимает только локальный unix/npipe путь; remote transport — Unsupported.
+fn validate_podman_socket(raw: &str) -> Result<String, PortError> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.contains("tcp://")
+        || text.contains("ssh://")
+        || !(text.starts_with("/run/")
+            || text.starts_with("/var/run/")
+            || text.starts_with("/tmp/")
+            || text.starts_with("unix://")
+            || text.starts_with("npipe://"))
+    {
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            format!("Podman transport не локальный: {text}"),
+        ));
+    }
+    if text.starts_with("unix://") || text.starts_with("npipe://") {
+        Ok(text.to_string())
+    } else {
+        Ok(format!("unix://{text}"))
     }
 }
 
@@ -323,8 +357,11 @@ impl<R: CommandRunner> RuntimeProvider for CliRuntimeProvider<R> {
                 ])
                 .await?
             }
-            // Podman: локальный store, без --url.
-            RuntimeKind::Podman => self.call(&["ps", "-a", "--format", "json"]).await?,
+            // Podman: pinned local socket для каждого вызова.
+            RuntimeKind::Podman => {
+                self.call(&["--url", &transport, "ps", "-a", "--format", "json"])
+                    .await?
+            }
         };
         if output.status != 0 {
             return Err(PortError::new(
@@ -485,4 +522,25 @@ pub fn dedup_inventory(inventories: Vec<RuntimeInventory>) -> RuntimeInventory {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod podman_transport_tests {
+    use super::validate_podman_socket;
+
+    #[test]
+    fn local_paths_are_accepted_and_remote_rejected() {
+        assert_eq!(
+            validate_podman_socket("/run/podman/podman.sock").expect("local"),
+            "unix:///run/podman/podman.sock"
+        );
+        for remote in ["tcp://host:2376", "ssh://host/socket", "", "relative.sock"] {
+            let error = validate_podman_socket(remote).expect_err(remote);
+            assert_eq!(
+                error.code,
+                harnessport_protocol::errors::ErrorCode::Unsupported,
+                "{remote}"
+            );
+        }
+    }
 }

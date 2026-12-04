@@ -313,6 +313,25 @@ pub async fn connect_with_spawner<S: harnessport_environments::wsl::ConnectorSpa
             connector_route(environment, &canonical)
         }
     };
+    // Слот резервируется ДО spawn и снимается при любой ошибке (RAII).
+    state.connectors.reserve(&grant.environment_id)?;
+    struct SlotGuard<'a> {
+        state: &'a harnessport_core::api::CoreState,
+        id: harnessport_protocol::identity::EnvironmentId,
+        armed: bool,
+    }
+    impl Drop for SlotGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.state.connectors.release(&self.id);
+            }
+        }
+    }
+    let mut guard = SlotGuard {
+        state,
+        id: grant.environment_id.clone(),
+        armed: true,
+    };
     let mut session = spawner
         .spawn(&executable, &argv, grant.environment_id.clone())
         .await?;
@@ -323,8 +342,8 @@ pub async fn connect_with_spawner<S: harnessport_environments::wsl::ConnectorSpa
             return Err(error);
         }
     };
-    // Слот занят: insert вернёт ошибку, child закрывается по kill_on_drop.
-    state.connectors.insert(session)?;
+    state.connectors.activate(session)?;
+    guard.armed = false;
     Ok(info)
 }
 

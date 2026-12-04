@@ -47,13 +47,31 @@ fn handle_with_state(request: &Value, initialized: bool) -> (Value, bool, bool) 
         .unwrap_or_default();
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let reply = match method {
-        "initialize" => response(
-            &id,
-            Ok(json!({
-                "protocolVersion": "1",
-                "methods": METHODS,
-            })),
-        ),
+        "initialize" => {
+            match params
+                .get("protocolVersion")
+                .and_then(|value| value.as_str())
+            {
+                None | Some("1") => response(
+                    &id,
+                    Ok(json!({
+                        "protocolVersion": "1",
+                        "methods": METHODS,
+                    })),
+                ),
+                Some(other) => response(
+                    &id,
+                    Err((-32602, format!("protocolVersion {other} не поддерживается"))),
+                ),
+            }
+        }
+        _ if !initialized => {
+            return (
+                response(&id, Err((-32002, "initialize не выполнен".to_string()))),
+                false,
+                initialized,
+            );
+        }
         "environment.info" => response(
             &id,
             Ok(json!({
@@ -62,13 +80,6 @@ fn handle_with_state(request: &Value, initialized: bool) -> (Value, bool, bool) 
                 "engineIds": ["dsh", "pi", "opencode", "codex"],
             })),
         ),
-        _ if !initialized => {
-            return (
-                response(&id, Err((-32002, "initialize не выполнен".to_string()))),
-                false,
-                initialized,
-            );
-        }
         "environment.probe" => {
             let engine = params
                 .get("engineId")

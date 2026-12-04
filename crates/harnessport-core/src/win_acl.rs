@@ -283,8 +283,7 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
             )
         };
         if ok == 0 {
-            // SAFETY: закрываем локальный handle при ошибке.
-            unsafe { CloseHandle(handle) };
+            // guard закроет handle при выходе из функции.
             return Err(format!("ReadFile: {}", std::io::Error::last_os_error()));
         }
         if read == 0 {
@@ -292,7 +291,6 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
         }
         bytes.extend_from_slice(&chunk[..read as usize]);
         if bytes.len() > 64 * 1024 {
-            unsafe { CloseHandle(handle) };
             return Err("token слишком велик".to_string());
         }
     }
@@ -313,10 +311,9 @@ pub fn verify_path_handle(path: &Path) -> Result<(), String> {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         flags,
     )?;
-    let result = verify_handle(handle, !path.is_dir());
-    // SAFETY: handle открыт выше.
-    unsafe { CloseHandle(handle) };
-    result
+    let guard = FileGuard(handle);
+    verify_handle_not_reparse_attribute(guard.0)?;
+    verify_handle(guard.0, !path.is_dir())
 }
 
 /// Открывает и проверяет каталог; handle держится до drop (rename/delete блокируются).

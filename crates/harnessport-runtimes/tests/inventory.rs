@@ -53,6 +53,13 @@ fn provider(
     kind: RuntimeKind,
     outputs: Vec<CommandOutput>,
 ) -> (CliRuntimeProvider<FakeRunner>, Calls) {
+    if kind == RuntimeKind::Podman {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: единственная установка до запуска тестовых провайдеров.
+            unsafe { std::env::set_var("HARNESSPORT_PODMAN_SOCKET", "/run/podman/podman.sock") };
+        });
+    }
     let calls = Arc::new(Mutex::new(Vec::new()));
     let runner = FakeRunner {
         outputs: Mutex::new(outputs.into_iter().map(Ok).collect()),
@@ -237,25 +244,20 @@ async fn podman_daemonless_uses_local_endpoint_without_socket() {
 }
 
 #[tokio::test]
-async fn podman_first_call_is_local_store_without_daemon_query() {
+async fn podman_first_call_is_pinned_to_local_socket() {
     let (podman, calls) = provider(
         RuntimeKind::Podman,
         vec![output("podman-id\n"), output("[]")],
     );
     podman.discover().await.expect("discover");
-    let first = {
-        let calls = calls.lock().expect("calls");
-        calls[0].clone()
-    };
-    assert_eq!(first[0], "info", "первый вызов — локальный store");
-    assert!(
-        !first.iter().any(|arg| arg == "--url" || arg == "-H"),
-        "remote-client режим не включается"
-    );
-    assert!(
-        !first.iter().any(|arg| arg.contains("ServiceIsRemote")),
-        "endpoint не определяется запросом к daemon"
-    );
+    let calls = calls.lock().expect("calls");
+    let first = calls[0].clone();
+    assert_eq!(first[0], "--url", "каждый вызов pin-ится");
+    assert_eq!(first[1], "unix:///run/podman/podman.sock");
+    assert_eq!(first[2], "info");
+    let ps = calls[1].clone();
+    assert_eq!(ps[0], "--url");
+    assert_eq!(ps[1], "unix:///run/podman/podman.sock");
 }
 
 #[tokio::test]

@@ -62,6 +62,11 @@ async fn refresh_with_fake_runner_is_hermetic() {
 }
 #[tokio::test]
 async fn doctor_report_is_read_only_and_lists_platforms() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: одна установка до вызовов doctor в этом тесте.
+        unsafe { std::env::set_var("HARNESSPORT_PODMAN_SOCKET", "/run/podman/podman.sock") };
+    });
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
@@ -511,5 +516,67 @@ async fn wsl_connect_requires_exact_approved_helper() {
         harnessport_protocol::errors::ErrorCode::PermissionRequired
     );
     assert!(error.message.contains("approved"), "{error}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+struct ReservationCheckSpawner {
+    state: harnessport_core::api::CoreState,
+    observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl harnessport_environments::wsl::ConnectorSpawner for ReservationCheckSpawner {
+    async fn spawn(
+        &self,
+        _executable: &std::path::Path,
+        _argv: &[std::ffi::OsString],
+        _environment_id: harnessport_protocol::identity::EnvironmentId,
+    ) -> Result<
+        harnessport_environments::wsl::ConnectorSession,
+        harnessport_protocol::errors::PortError,
+    > {
+        assert_eq!(self.state.connectors.len(), 1, "слот занят до spawn");
+        self.observed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(harnessport_protocol::errors::PortError::new(
+            harnessport_protocol::errors::ErrorCode::NotInstalled,
+            "fake spawn failure",
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connector_slot_is_reserved_before_spawn_and_released_on_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-slot-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let helper = directory.join("helper");
+    std::fs::write(&helper, b"#!/bin/sh\n").expect("write");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let state = core_state_with_environment(&directory.join("state"));
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner = ReservationCheckSpawner {
+        state: state.clone(),
+        observed: observed.clone(),
+    };
+    let grant = harnessport_environments::wsl::ConnectorGrant {
+        environment_id: harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
+        allow_connect: true,
+        allow_boot: false,
+        trusted_helper_roots: vec![directory.clone()],
+    };
+    let error = harnessportd::connect_with_spawner(&state, &grant, &helper, &spawner)
+        .await
+        .expect_err("spawn failure");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::NotInstalled
+    );
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(state.connectors.is_empty(), "резерв снят после ошибки");
     let _ = std::fs::remove_dir_all(&directory);
 }
