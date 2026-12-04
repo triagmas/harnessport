@@ -42,7 +42,8 @@ fn bearer(headers: &HeaderMap) -> &str {
         .unwrap_or_default()
 }
 
-/// Доверенные корни helper-путей задаёт оператор daemon, не клиент.
+/// Доверенные пути задаёт оператор daemon, не клиент: для host — корни,
+/// для WSL — точные approved helper-пути.
 pub fn trusted_helper_roots_from_env() -> Vec<std::path::PathBuf> {
     std::env::var_os("HARNESSPORT_TRUSTED_HELPER_ROOTS")
         .map(|value| std::env::split_paths(&value).collect())

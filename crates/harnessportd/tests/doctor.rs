@@ -453,7 +453,7 @@ async fn wsl_connect_requires_boot_consent() {
         environment_id,
         allow_connect: true,
         allow_boot: false,
-        trusted_helper_roots: vec![std::path::PathBuf::from("/opt")],
+        trusted_helper_roots: vec![std::path::PathBuf::from("/opt/harnessport/connector")],
     };
     let error = harnessportd::connect_with_spawner(
         &state,
@@ -468,5 +468,48 @@ async fn wsl_connect_requires_boot_consent() {
         harnessport_protocol::errors::ErrorCode::PermissionRequired
     );
     assert!(error.message.contains("allow_boot"), "{error}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wsl_connect_requires_exact_approved_helper() {
+    use harnessport_protocol::identity::{
+        EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
+    };
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-wslapproved-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let state = core_state_with_environment(&directory.join("state"));
+    let environment_id = EnvironmentId::new("env-wsl").expect("id");
+    state.set_inventory(harnessport_core::api::InventorySnapshot {
+        environments: vec![EnvironmentDescriptor {
+            id: environment_id.clone(),
+            host_os: HostOs::Linux,
+            kind: EnvironmentKind::WslDistro,
+            locator: "wsl://Ubuntu-24.04".to_string(),
+            state: EnvironmentState::Online,
+        }],
+        runtimes: harnessport_runtimes::RuntimeInventory::default(),
+    });
+    let grant = harnessport_environments::wsl::ConnectorGrant {
+        environment_id,
+        allow_connect: true,
+        allow_boot: true,
+        trusted_helper_roots: vec![std::path::PathBuf::from("/opt/approved/helper")],
+    };
+    let error = harnessportd::connect_with_spawner(
+        &state,
+        &grant,
+        std::path::Path::new("/opt/other/helper"),
+        &PanicSpawner,
+    )
+    .await
+    .expect_err("не-approve helper");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired
+    );
+    assert!(error.message.contains("approved"), "{error}");
     let _ = std::fs::remove_dir_all(&directory);
 }

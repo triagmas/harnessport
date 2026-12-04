@@ -187,39 +187,24 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 endpoint
             }
             RuntimeKind::Podman => {
-                // Без --url: локальный store (daemonless). Проверяем, что Podman
-                // не является remote-client, и берём локальный socket.
-                let socket = self
-                    .call(&[
-                        "info",
-                        "--format",
-                        "{{.Host.ServiceIsRemote}}|{{.Host.RemoteSocket.Path}}",
-                    ])
-                    .await?;
-                let raw = String::from_utf8_lossy(&socket.stdout);
-                let (remote, path) = raw.trim().split_once('|').unwrap_or(("true", ""));
-                let path = path.trim().to_string();
-                if socket.status != 0 || remote == "true" || path.is_empty() {
-                    return Err(PortError::new(
-                        ErrorCode::Unsupported,
-                        "Podman remote-client или пустой socket; запрос отклонён",
-                    ));
-                }
-                let local_path = path.starts_with("unix://")
-                    || path.starts_with("npipe://")
-                    || path.starts_with("/run/")
-                    || path.starts_with("/var/run/")
-                    || path.starts_with("/tmp/");
-                if !local_path || path.contains("tcp://") || path.contains("ssh://") {
-                    return Err(PortError::new(
-                        ErrorCode::Unsupported,
-                        "Podman socket не локальный; запрос отклонён",
-                    ));
-                }
-                if path.starts_with("unix://") || path.starts_with("npipe://") {
-                    path
-                } else {
-                    format!("unix://{path}")
+                // Endpoint определяется по файловой системе, без обращения к
+                // podman: конфигурация remote-connection не участвует.
+                #[cfg(unix)]
+                let rootless = std::fs::metadata("/proc/self")
+                    .ok()
+                    .map(|metadata| {
+                        use std::os::unix::fs::MetadataExt;
+                        metadata.uid()
+                    })
+                    .map(|uid| format!("/run/user/{uid}/podman/podman.sock"));
+                #[cfg(not(unix))]
+                let rootless: Option<String> = None;
+                match rootless.filter(|path| std::path::Path::new(path).exists()) {
+                    Some(path) => format!("unix://{path}"),
+                    None if std::path::Path::new("/run/podman/podman.sock").exists() => {
+                        "unix:///run/podman/podman.sock".to_string()
+                    }
+                    None => "local://podman".to_string(),
                 }
             }
         };

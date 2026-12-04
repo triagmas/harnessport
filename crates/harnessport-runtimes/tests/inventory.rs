@@ -110,11 +110,7 @@ async fn podman_array_and_labels_object_are_parsed() {
     let text = r#"[{"Id":"p1","Names":"codex-box","Image":"localhost/codex:latest","State":"running","Labels":{"harnessport.engine":"codex","SECRET":"x"}},{"Id":"p2","Names":"stopped","Image":"image","State":"exited","Labels":{}}]"#;
     let (provider, _calls) = provider(
         RuntimeKind::Podman,
-        vec![
-            output("false|/run/podman/podman.sock\n"),
-            output("podman-id\n"),
-            output(text),
-        ],
+        vec![output("podman-id\n"), output(text)],
     );
     let inventory = provider.discover().await.expect("discover");
     assert_eq!(inventory.containers.len(), 2);
@@ -230,22 +226,21 @@ async fn invalid_label_values_and_unknown_engine_are_dropped() {
 }
 
 #[tokio::test]
-async fn podman_without_local_socket_is_rejected_before_ps() {
-    let (provider, calls) = provider(RuntimeKind::Podman, vec![output("\n")]);
-    let error = provider.discover().await.expect_err("нет local socket");
-    assert_eq!(error.code, ErrorCode::Unsupported);
-    assert_eq!(calls.lock().expect("calls").len(), 1);
+async fn podman_daemonless_uses_local_endpoint_without_socket() {
+    let (podman, _calls) = provider(
+        RuntimeKind::Podman,
+        vec![output("podman-id\n"), output("[]")],
+    );
+    let inventory = podman.discover().await.expect("локальный store");
+    assert_eq!(inventory.containers.len(), 0);
+    assert_eq!(inventory.runtimes.len(), 1);
 }
 
 #[tokio::test]
-async fn podman_first_call_uses_local_store_and_rejects_remote() {
+async fn podman_first_call_is_local_store_without_daemon_query() {
     let (podman, calls) = provider(
         RuntimeKind::Podman,
-        vec![
-            output("false|/run/podman/podman.sock\n"),
-            output("id\n"),
-            output("[]"),
-        ],
+        vec![output("podman-id\n"), output("[]")],
     );
     podman.discover().await.expect("discover");
     let first = {
@@ -254,30 +249,19 @@ async fn podman_first_call_uses_local_store_and_rejects_remote() {
     };
     assert_eq!(first[0], "info", "первый вызов — локальный store");
     assert!(
-        !first.iter().any(|arg| arg == "--url"),
+        !first.iter().any(|arg| arg == "--url" || arg == "-H"),
         "remote-client режим не включается"
     );
-    assert!(first.iter().any(|arg| arg.contains("ServiceIsRemote")));
-
-    let (remote, _calls) = provider(
-        RuntimeKind::Podman,
-        vec![output("true|tcp://remote:2376\n")],
+    assert!(
+        !first.iter().any(|arg| arg.contains("ServiceIsRemote")),
+        "endpoint не определяется запросом к daemon"
     );
-    let error = remote.discover().await.expect_err("remote-client");
-    assert_eq!(error.code, ErrorCode::Unsupported);
 }
 
 #[tokio::test]
 async fn podman_names_array_and_malformed_id_are_handled() {
     let text = r#"[{"Id":"aaaaaaaaaaaaaaaa","Names":["alpha","beta"],"Image":"img","State":"running","Labels":{}},{"Id":"bad id","Names":"bad","Image":"img","State":"running","Labels":{}}]"#;
-    let (podman, _calls) = provider(
-        RuntimeKind::Podman,
-        vec![
-            output("false|/run/podman/podman.sock\n"),
-            output("id\n"),
-            output(text),
-        ],
-    );
+    let (podman, _calls) = provider(RuntimeKind::Podman, vec![output("id\n"), output(text)]);
     let inventory = podman.discover().await.expect("discover");
     assert_eq!(inventory.containers.len(), 1, "malformed ID отброшен");
     assert_eq!(inventory.containers[0].name, "alpha");

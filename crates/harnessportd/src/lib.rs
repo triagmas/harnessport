@@ -282,14 +282,12 @@ pub async fn connect_with_spawner<S: harnessport_environments::wsl::ConnectorSpa
                     "helper: нужен absolute Linux-путь (/...)",
                 ));
             }
-            if !grant
-                .trusted_helper_roots
-                .iter()
-                .any(|root| helper.starts_with(root))
-            {
+            // Для WSL запись grant — точный approved helper, не префикс.
+            let approved = grant.trusted_helper_roots.iter().any(|root| helper == root);
+            if !approved {
                 return Err(PortError::new(
                     harnessport_protocol::errors::ErrorCode::PermissionRequired,
-                    "helper вне trusted_helper_roots",
+                    "helper не входит в approved список",
                 ));
             }
             connector_route(environment, helper)
