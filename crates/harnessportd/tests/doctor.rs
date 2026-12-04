@@ -1,6 +1,66 @@
+#[derive(Clone)]
+struct FakeCli {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl harnessport_environments::command::CommandRunner for FakeCli {
+    async fn run(
+        &self,
+        executable: &std::path::Path,
+        argv: &[std::ffi::OsString],
+        _timeout: std::time::Duration,
+        _max_bytes: usize,
+    ) -> Result<
+        harnessport_environments::command::CommandOutput,
+        harnessport_protocol::errors::PortError,
+    > {
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(format!("{} {:?}", executable.display(), argv));
+        Err(harnessport_protocol::errors::PortError::new(
+            harnessport_protocol::errors::ErrorCode::NotInstalled,
+            "fake cli",
+        ))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_with_fake_runner_is_hermetic() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-r2-hermetic-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let state = core_state_with_environment(&directory.join("state"));
+    let fake = FakeCli {
+        calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    harnessportd::refresh_inventory_with_runner(&state, fake.clone())
+        .await
+        .expect("refresh");
+    assert!(
+        !fake.calls.lock().expect("calls").is_empty(),
+        "runtime CLI вызывался через fake"
+    );
+    assert!(
+        state.inventory_snapshot().runtimes.runtimes.is_empty(),
+        "fake NotInstalled не даёт runtime"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
 #[tokio::test]
 async fn doctor_report_is_read_only_and_lists_platforms() {
-    let report = harnessportd::doctor_report(Vec::new(), true)
+    let fake = FakeCli {
+        calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let report = harnessportd::doctor_report_with_runner(Vec::new(), true, fake.clone())
         .await
         .expect("doctor");
     assert_eq!(report["readOnly"], true);
@@ -9,12 +69,15 @@ async fn doctor_report_is_read_only_and_lists_platforms() {
     let runtimes = report["runtimes"].as_array().expect("runtimes");
     assert_eq!(runtimes.len(), 2, "docker и podman опрашиваются отдельно");
     for runtime in runtimes {
-        let status = runtime["status"].as_str().unwrap_or_default();
-        assert!(
-            ["available", "not_installed", "error"].contains(&status),
-            "неожиданный статус: {status}"
+        assert_eq!(
+            runtime["status"], "not_installed",
+            "fake runner не должен давать available"
         );
     }
+    assert!(
+        !fake.calls.lock().expect("calls").is_empty(),
+        "CLI вызывался через fake"
+    );
 }
 
 #[cfg(unix)]
@@ -32,7 +95,10 @@ async fn daemon_startup_populates_inventory() {
     std::fs::create_dir_all(&directory).expect("state dir");
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let state = harnessport_core::api::CoreState::new(&directory).expect("state");
-    harnessportd::refresh_inventory(&state)
+    let fake = FakeCli {
+        calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    harnessportd::refresh_inventory_with_runner(&state, fake)
         .await
         .expect("inventory");
     let snapshot = state.inventory_snapshot();
@@ -315,62 +381,25 @@ async fn http_router_enforces_scope_and_environment() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-#[cfg(unix)]
-#[derive(Clone)]
-struct FakeCli {
-    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-#[cfg(unix)]
-#[async_trait::async_trait]
-impl harnessport_environments::command::CommandRunner for FakeCli {
-    async fn run(
-        &self,
-        executable: &std::path::Path,
-        argv: &[std::ffi::OsString],
-        _timeout: std::time::Duration,
-        _max_bytes: usize,
-    ) -> Result<
-        harnessport_environments::command::CommandOutput,
-        harnessport_protocol::errors::PortError,
-    > {
-        self.calls
-            .lock()
-            .expect("calls")
-            .push(format!("{} {:?}", executable.display(), argv));
-        Err(harnessport_protocol::errors::PortError::new(
-            harnessport_protocol::errors::ErrorCode::NotInstalled,
-            "fake cli",
-        ))
-    }
-}
-
-#[cfg(unix)]
+#[cfg(windows)]
 #[tokio::test]
-async fn refresh_with_fake_runner_is_hermetic() {
-    let directory = std::env::temp_dir().join(format!(
-        "harnessport-r2-hermetic-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("время")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).expect("tmp");
-    let state = core_state_with_environment(&directory.join("state"));
+async fn doctor_on_windows_intercepts_wsl_exe() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    harnessportd::refresh_inventory_with_runner(&state, fake.clone())
+    let report = harnessportd::doctor_report_with_runner(Vec::new(), true, fake.clone())
         .await
-        .expect("refresh");
+        .expect("doctor");
+    let calls = fake.calls.lock().expect("calls");
     assert!(
-        !fake.calls.lock().expect("calls").is_empty(),
-        "runtime CLI вызывался через fake"
+        calls
+            .iter()
+            .any(|call| call.to_ascii_lowercase().contains("wsl.exe")),
+        "wsl.exe должен идти через fake: {calls:?}"
     );
+    drop(calls);
     assert!(
-        state.inventory_snapshot().runtimes.runtimes.is_empty(),
-        "fake NotInstalled не даёт runtime"
+        report["wsl"]["error"].is_string(),
+        "fake wsl.exe возвращает ошибку, реальный не запускается"
     );
-    let _ = std::fs::remove_dir_all(&directory);
 }
