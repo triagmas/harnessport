@@ -127,6 +127,17 @@ fn main() -> std::io::Result<()> {
                 oversized = false;
                 continue;
             }
+            if frame.len() > MAX_LINE + 1 {
+                // Полный кадр с newline тоже ограничен до обработки.
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": "frame too large"}
+                });
+                writeln!(stdout, "{reply}")?;
+                stdout.flush()?;
+                continue;
+            }
             let line = String::from_utf8_lossy(&frame[..frame.len() - 1]);
             let (reply, stop, next_initialized) = respond(&line, initialized)?;
             initialized = next_initialized;

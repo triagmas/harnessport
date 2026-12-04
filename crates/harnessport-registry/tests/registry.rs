@@ -1199,3 +1199,27 @@ fn existing_wal_database_is_rejected_fail_closed() {
     drop(holder);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[cfg(windows)]
+#[test]
+fn idle_wal_database_is_rejected_without_modification() {
+    let directory = tempdir();
+    let path = directory.join("idle-wal.sqlite");
+    {
+        let holder = rusqlite::Connection::open(&path).expect("open");
+        holder
+            .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .expect("schema");
+        holder
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("wal");
+    }
+    let error = Registry::open(&path).expect_err("idle WAL не переводится");
+    assert!(format!("{error}").contains("journal_mode"), "{error}");
+    let check = rusqlite::Connection::open(&path).expect("reopen");
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("mode");
+    assert_eq!(mode, "wal", "чужой журнал не изменён");
+    cleanup(&directory);
+}

@@ -184,9 +184,21 @@ impl CoreState {
     /// Файл, а не память: scoped requestId, задачи и курсоры должны переживать
     /// перезапуск Core (B2).
     pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
-        // Сначала безопасность каталога состояния: CoreAuth открывает state dir
-        // без симлинков и падает до любых побочных файлов. Только потом SQLite,
-        // чтобы небезопасный путь не оставлял после себя registry.sqlite.
+        // Сначала удерживаем доверенную цепочку предков: handle-ы живут в
+        // CoreState, проверка DACL идёт на handle. Затем token на одном handle.
+        #[cfg(windows)]
+        let win_dir_guard = {
+            // Каталог должен существовать с owner-only DACL до удержания chain.
+            crate::win_acl::ensure_secure_dir(state_dir).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("state dir ACL: {error}"))
+            })?;
+            crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
+            })?;
+            std::sync::Arc::new(crate::win_acl::hold_ancestor_chain(state_dir).map_err(
+                |error| PortError::new(ErrorCode::EngineError, format!("state chain: {error}")),
+            )?)
+        };
         let auth = CoreAuth::load_or_create(state_dir)?;
         // Закреплённый дескриптор каталога: SQLite открывается через
         // `/proc/self/fd/<fd>/registry.sqlite`, а не по строковому пути, поэтому
@@ -213,10 +225,7 @@ impl CoreState {
             state_guard.open_file_anchored("registry.sqlite")?
         };
         #[cfg(windows)]
-        let win_dir_guard = {
-            crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
-                PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
-            })?;
+        {
             crate::win_acl::create_secure_empty_file(&state_dir.join("registry.sqlite")).map_err(
                 |error| {
                     PortError::new(
@@ -236,10 +245,7 @@ impl CoreState {
                     })?;
                 }
             }
-            std::sync::Arc::new(crate::win_acl::hold_ancestor_chain(state_dir).map_err(
-                |error| PortError::new(ErrorCode::EngineError, format!("state chain: {error}")),
-            )?)
-        };
+        }
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {

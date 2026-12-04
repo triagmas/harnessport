@@ -264,8 +264,10 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
         FILE_SHARE_READ,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    verify_handle_not_reparse_attribute(handle)?;
-    verify_handle(handle, false)?;
+    // RAII сразу после open: любая ошибка ниже закрывает handle.
+    let guard = FileGuard(handle);
+    verify_handle_not_reparse_attribute(guard.0)?;
+    verify_handle(guard.0, false)?;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -273,7 +275,7 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
         // SAFETY: handle валиден, буфер принадлежит нам.
         let ok = unsafe {
             ReadFile(
-                handle,
+                guard.0,
                 chunk.as_mut_ptr(),
                 chunk.len() as u32,
                 &mut read,
@@ -294,7 +296,7 @@ pub fn read_verified(path: &Path) -> Result<(FileGuard, Vec<u8>), String> {
             return Err("token слишком велик".to_string());
         }
     }
-    Ok((FileGuard(handle), bytes))
+    Ok((guard, bytes))
 }
 
 /// Проверяет DACL по handle (verify-only, share all не мешает SQLite).
