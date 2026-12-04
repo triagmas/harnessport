@@ -272,7 +272,11 @@ impl CoreState {
                     )
                 },
             )?;
-            for name in ["registry.sqlite-wal", "registry.sqlite-shm"] {
+            for name in [
+                "registry.sqlite-wal",
+                "registry.sqlite-shm",
+                "registry.sqlite-journal",
+            ] {
                 let candidate = state_dir.join(name);
                 if candidate.exists() {
                     crate::win_acl::verify_path_handle(&candidate).map_err(|error| {
@@ -300,6 +304,7 @@ impl CoreState {
             "registry.sqlite",
             "registry.sqlite-wal",
             "registry.sqlite-shm",
+            "registry.sqlite-journal",
         ] {
             let path = state_dir.join(name);
             if path.exists() {

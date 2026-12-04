@@ -105,3 +105,33 @@ fn insecure_state_dacl_is_rejected_before_registry_exists() {
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[cfg(windows)]
+#[test]
+fn insecure_rollback_journal_is_rejected_before_open() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-win-journal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    harnessport_core::win_acl::ensure_secure_dir(&directory).expect("secure dir");
+    let journal = directory.join("registry.sqlite-journal");
+    std::fs::write(&journal, b"x").expect("journal");
+    let status = std::process::Command::new("icacls")
+        .arg(&journal)
+        .args(["/grant", "*S-1-1-0:F"])
+        .status()
+        .expect("icacls");
+    assert!(status.success(), "icacls не удался");
+    let error = harnessport_core::api::CoreState::new(&directory)
+        .expect_err("небезопасный rollback journal должен отклоняться");
+    assert!(
+        error.message.contains("journal"),
+        "ожидалась ошибка journal: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
