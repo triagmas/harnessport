@@ -12,10 +12,12 @@ import { AdapterError } from '../adapter.mjs'
 export function resolveSdkBin(bin, platform = process.platform, env = process.env) {
   const hasPath = bin.includes('/') || bin.includes('\\') || isAbsolute(bin)
   if (hasPath) {
+    // Сначала тип: .cmd-шим отклоняется даже если файла ещё нет.
+    validateSdkBin(bin, platform)
     if (!existsSync(bin)) {
       throw new AdapterError('UNSUPPORTED', `dsh не найден: ${bin}`)
     }
-    return validateSdkBin(bin, platform)
+    return bin
   }
   const extensions = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : ['']
   for (const directory of (env.PATH ?? '').split(delimiter)) {
