@@ -407,6 +407,7 @@ fn sid_from_string(text: &str) -> Result<Vec<u8>, String> {
 fn verify_ancestor_dacl(
     handle: windows_sys::Win32::Foundation::HANDLE,
     trusted: &[Vec<u8>],
+    ancestor: &Path,
 ) -> Result<(), String> {
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -476,7 +477,10 @@ fn verify_ancestor_dacl(
                 } else {
                     "unknown".to_string()
                 };
-                return Err(format!("write-ACE предка выдан недоверенному SID {name}"));
+                return Err(format!(
+                    "write-ACE предка {} выдан недоверенному SID {name}",
+                    ancestor.display()
+                ));
             }
         }
         Ok(())
@@ -488,7 +492,10 @@ fn verify_ancestor_dacl(
 
 /// Граница доверия: предок либо принадлежит текущему пользователю, либо
 /// системному SID (SYSTEM/Administrators/TrustedInstaller). Иначе fail-closed.
-fn verify_ancestor_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+fn verify_ancestor_owner(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    ancestor: &Path,
+) -> Result<(), String> {
     let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: handle валиден; дескриптор освобождается LocalFree.
@@ -525,7 +532,7 @@ fn verify_ancestor_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> Resu
             trusted.push(sid_from_string(text)?);
         }
         if trusted.iter().any(|sid| sid == &actual) {
-            verify_ancestor_dacl(handle, &trusted)?;
+            verify_ancestor_dacl(handle, &trusted, ancestor)?;
             return Ok(());
         }
         Err("предок state dir принадлежит недоверенному owner".to_string())
@@ -562,7 +569,7 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
-        } else if let Err(error) = verify_ancestor_owner(handle) {
+        } else if let Err(error) = verify_ancestor_owner(handle, ancestor) {
             unsafe { CloseHandle(handle) };
             return Err(error);
         }
