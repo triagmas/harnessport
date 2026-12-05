@@ -2,10 +2,12 @@
 // Автономный DSH Engine Adapter: line JSON-RPC как node-mock, но с двумя
 // реальными транспортами (SDK stdio, Web mux), переиспользующими legacy daemon.
 
+import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { createAdapter, handleRequest } from './adapter.mjs'
 import { DshSdkTransport } from './transports/sdk.mjs'
 import { DshWebTransport } from './transports/web.mjs'
+import { FixtureWebTransport } from './transports/fixture.mjs'
 
 const logger = (...parts) => process.stderr.write(parts.join(' ') + '\n')
 
@@ -16,6 +18,12 @@ function buildTransports() {
     cwd: process.env.HARNESSPORT_DSH_CWD ?? process.cwd(),
     gatewayKey: process.env.HARNESSPORT_GW_KEY ?? 'adapter',
   })
+  // Test-only hook: детерминированный session/follow для Core contract test.
+  const fixture = process.env.HARNESSPORT_DSH_FOLLOW_FIXTURE
+  if (fixture) {
+    const framesBySession = JSON.parse(readFileSync(fixture, 'utf8'))
+    return { sdk, web: new FixtureWebTransport({ framesBySession }) }
+  }
   const webBase = process.env.HARNESSPORT_DSH_WEB_BASE
   const web = webBase ? new DshWebTransport({ base: webBase }) : null
   return { sdk, web }
