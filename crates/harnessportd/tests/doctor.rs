@@ -879,6 +879,13 @@ async fn http_crash_cleanup_preserves_replacement_session() {
 
 #[tokio::test]
 async fn native_loopback_smoke_over_real_socket() {
+    #[cfg(windows)]
+    let directory = std::path::PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE"))
+        .join("AppData")
+        .join("Local")
+        .join("Temp")
+        .join(format!("harnessport-r2-loopback-{}", std::process::id()));
+    #[cfg(unix)]
     let directory =
         std::env::temp_dir().join(format!("harnessport-r2-loopback-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("tmp");
