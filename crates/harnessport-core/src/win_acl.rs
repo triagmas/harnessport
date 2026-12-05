@@ -403,6 +403,73 @@ fn sid_from_string(text: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// В DACL предка запрещены write-ACE для SID вне доверенного списка.
+fn verify_ancestor_dacl(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    trusted: &[Vec<u8>],
+) -> Result<(), String> {
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: handle валиден; дескриптор освобождается LocalFree.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GetSecurityInfo(ancestor dacl): {status}"));
+    }
+    let result = (|| {
+        if dacl.is_null() {
+            return Err("DACL предка отсутствует".to_string());
+        }
+        let count = unsafe { (*dacl).AceCount } as usize;
+        for index in 0..count {
+            let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 || ace.is_null() {
+                return Err("GetAce(ancestor) не удался".to_string());
+            }
+            let header = unsafe { &*(ace as *const ACE_HEADER) };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ace as *const u8, header.AceSize as usize) };
+            // deny ACE не выдаёт доступ.
+            if bytes[0] != 0 {
+                continue;
+            }
+            let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            const WRITE_BITS: u32 =
+                0x4000_0000 | 0x2 | 0x4 | 0x10 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000;
+            if mask & WRITE_BITS == 0 {
+                continue;
+            }
+            let header_len = std::mem::size_of::<ACE_HEADER>() + 4;
+            if bytes.len() < header_len + 8 {
+                return Err("ACE предка короче минимального".to_string());
+            }
+            let sid_count = bytes[header_len + 1] as usize;
+            let sid_len = 8 + sid_count * 4;
+            if header_len + sid_len > bytes.len() {
+                return Err("SID предка выходит за границы ACE".to_string());
+            }
+            let sid = &bytes[header_len..header_len + sid_len];
+            if !trusted.iter().any(|allowed| allowed.as_slice() == sid) {
+                return Err("write-ACE предка выдан недоверенному SID".to_string());
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: дескриптор выделен GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
 /// Граница доверия: предок либо принадлежит текущему пользователю, либо
 /// системному SID (SYSTEM/Administrators/TrustedInstaller). Иначе fail-closed.
 fn verify_ancestor_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
@@ -433,14 +500,17 @@ fn verify_ancestor_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> Resu
         if actual == current {
             return Ok(());
         }
+        let mut trusted = vec![current.clone()];
         for text in [
             "S-1-5-18",
             "S-1-5-32-544",
             "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
         ] {
-            if actual == sid_from_string(text)? {
-                return Ok(());
-            }
+            trusted.push(sid_from_string(text)?);
+        }
+        if trusted.iter().any(|sid| sid == &actual) {
+            verify_ancestor_dacl(handle, &trusted)?;
+            return Ok(());
         }
         Err("предок state dir принадлежит недоверенному owner".to_string())
     })();

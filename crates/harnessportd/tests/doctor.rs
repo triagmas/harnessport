@@ -693,6 +693,20 @@ async fn http_scoped_request_and_crash_reconnect() {
         .expect("leaked");
     assert_eq!(leaked.status(), StatusCode::BAD_REQUEST, "scope method");
 
+    let no_disconnect = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/request",
+            serde_json::json!({"method": "environment.disconnect"}),
+        ))
+        .await
+        .expect("disconnect method");
+    assert_eq!(
+        no_disconnect.status(),
+        StatusCode::BAD_REQUEST,
+        "disconnect идёт только через /disconnect"
+    );
+
     let disconnected = router
         .clone()
         .oneshot(post(
