@@ -203,8 +203,8 @@ async fn connect_requires_explicit_grant_and_does_not_spawn() {
     let allowed = ConnectorGrant {
         environment_id: id,
         allow_connect: true,
-        allow_boot: false,
-        trusted_helper_roots: vec![std::path::PathBuf::from("/opt")],
+        allow_boot: true,
+        trusted_helper_roots: vec![connector_path()],
     };
     let error = provider
         .connect(&allowed, connector_path().as_path())
@@ -260,7 +260,7 @@ async fn disconnect_kills_only_own_child() {
         .kill_on_drop(true)
         .spawn()
         .expect("sleep");
-    let session = ConnectorSession::new(
+    let mut session = ConnectorSession::new(
         child,
         harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
     );

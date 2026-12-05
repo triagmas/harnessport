@@ -113,6 +113,7 @@ pub struct ConnectorSession {
     stdout: Option<tokio::io::BufReader<tokio::process::ChildStdout>>,
     /// Среда сессии.
     pub environment_id: EnvironmentId,
+    next_id: u64,
 }
 
 impl std::fmt::Debug for ConnectorSession {
@@ -134,6 +135,7 @@ impl ConnectorSession {
             stdin,
             stdout,
             environment_id,
+            next_id: 2,
         }
     }
 
@@ -146,13 +148,13 @@ impl ConnectorSession {
             "method": "initialize",
             "params": {"protocolVersion": "1"}
         });
-        let mut stdin = self
+        let stdin = self
             .stdin
-            .take()
+            .as_mut()
             .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdin недоступен"))?;
-        let mut stdout = self
+        let stdout = self
             .stdout
-            .take()
+            .as_mut()
             .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdout недоступен"))?;
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut frame = serde_json::to_vec(&request)
@@ -220,8 +222,6 @@ impl ConnectorSession {
                 return Err(PortError::new(ErrorCode::Disconnected, "таймаут handshake"));
             }
         };
-        self.stdin = Some(stdin);
-        self.stdout = Some(stdout);
         let version = result
             .get("result")
             .and_then(|value| value.get("protocolVersion"))
@@ -236,8 +236,92 @@ impl ConnectorSession {
         Ok(result)
     }
 
+    /// Scoped request после initialize: тот же stdio, bounded frame.
+    pub async fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, PortError> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdin недоступен"))?;
+        let stdout = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| PortError::new(ErrorCode::Disconnected, "helper stdout недоступен"))?;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut frame = serde_json::to_vec(&request)
+                .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+            frame.push(b'\n');
+            stdin
+                .write_all(&frame)
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+            const MAX_FRAME: usize = 64 * 1024;
+            let mut line: Vec<u8> = Vec::new();
+            loop {
+                let chunk = stdout
+                    .fill_buf()
+                    .await
+                    .map_err(|error| PortError::new(ErrorCode::Disconnected, error.to_string()))?;
+                if chunk.is_empty() {
+                    return Err(PortError::new(
+                        ErrorCode::Disconnected,
+                        "helper закрыл канал",
+                    ));
+                }
+                let newline = chunk.iter().position(|byte| *byte == b'\n');
+                let take = newline.map(|position| position + 1).unwrap_or(chunk.len());
+                if line.len() + take > MAX_FRAME + 1 {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "helper превысил лимит кадра",
+                    ));
+                }
+                line.extend_from_slice(&chunk[..take]);
+                stdout.consume(take);
+                if newline.is_some() {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&line);
+            let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("response JSON: {error}"))
+            })?;
+            if value.get("jsonrpc").and_then(|item| item.as_str()) != Some("2.0")
+                || value.get("id").and_then(|item| item.as_i64()) != Some(id as i64)
+            {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "response: неверный jsonrpc/id",
+                ));
+            }
+            Ok(value)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(PortError::new(ErrorCode::Disconnected, "таймаут request")),
+        }
+    }
+
     /// Завершает только этот child.
-    pub async fn disconnect(mut self) -> Result<(), PortError> {
+    pub async fn disconnect(&mut self) -> Result<(), PortError> {
         let _ = self.child.kill().await;
         self.child
             .wait()
@@ -429,23 +513,6 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
                 "нет явного разрешения на connect",
             ));
         }
-        let connector_text = connector.to_string_lossy();
-        if !connector_text.starts_with('/') || connector_text.contains('\\') {
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                "helper: нужен absolute Linux-путь (/...)",
-            ));
-        }
-        if !grant
-            .trusted_helper_roots
-            .iter()
-            .any(|root| connector.starts_with(root))
-        {
-            return Err(PortError::new(
-                ErrorCode::PermissionRequired,
-                "helper вне trusted_helper_roots",
-            ));
-        }
         let scope = self
             .scope
             .lock()
@@ -489,10 +556,29 @@ impl<C: CommandRunner, S: ConnectorSpawner> WslProvider<C, S> {
                     "среда не найдена; сначала выполните discovery",
                 )
             })?;
-        if distro.state != EnvironmentState::Online && !grant.allow_boot {
+        if !grant.allow_boot {
+            // wsl -d может загрузить дистрибутив: consent обязателен и для Online.
             return Err(PortError::new(
                 ErrorCode::PermissionRequired,
-                "среда offline/unknown; нужен явный allow_boot",
+                "WSL может загрузить дистрибутив: нужен allow_boot",
+            ));
+        }
+        if !connector.to_string_lossy().starts_with('/')
+            || connector.to_string_lossy().contains('\\')
+        {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "helper: нужен absolute Linux-путь (/...)",
+            ));
+        }
+        if !grant
+            .trusted_helper_roots
+            .iter()
+            .any(|approved| connector == approved)
+        {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "helper не входит в approved список",
             ));
         }
         let argv: Vec<OsString> = [

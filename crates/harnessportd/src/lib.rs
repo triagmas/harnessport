@@ -11,13 +11,18 @@ use std::path::PathBuf;
 
 /// Заполняет инвентарь Core при старте демона (read-only, без запуска движков).
 pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Result<(), PortError> {
-    refresh_inventory_with_runner(state, SystemCommandRunner).await
+    refresh_inventory_with_runner(state, SystemCommandRunner, env_podman_socket()).await
+}
+
+fn env_podman_socket() -> Option<PathBuf> {
+    std::env::var_os("HARNESSPORT_PODMAN_SOCKET").map(PathBuf::from)
 }
 
 /// То же с инжектируемым runner: тесты не вызывают реальные CLI.
 pub async fn refresh_inventory_with_runner<R>(
     state: &harnessport_core::api::CoreState,
     runner: R,
+    podman_socket: Option<PathBuf>,
 ) -> Result<(), PortError>
 where
     R: harnessport_environments::command::CommandRunner + Clone,
@@ -55,7 +60,8 @@ where
     let environment_id = harnessport_environments::local::host_environment_id(host)?;
     let mut runtimes = harnessport_runtimes::RuntimeInventory::default();
     for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
-        let provider = CliRuntimeProvider::new(runner.clone(), kind, environment_id.clone());
+        let provider = CliRuntimeProvider::new(runner.clone(), kind, environment_id.clone())
+            .with_podman_socket(podman_socket.clone());
         if let Ok(inventory) = provider.discover().await {
             runtimes.runtimes.extend(inventory.runtimes);
             runtimes.containers.extend(inventory.containers);
@@ -73,7 +79,7 @@ pub async fn doctor_report(
     roots: Vec<PathBuf>,
     json: bool,
 ) -> Result<serde_json::Value, PortError> {
-    doctor_report_with_runner(roots, json, SystemCommandRunner).await
+    doctor_report_with_runner(roots, json, SystemCommandRunner, env_podman_socket()).await
 }
 
 /// Doctor с инжектируемым runner для герметичных тестов.
@@ -81,6 +87,7 @@ pub async fn doctor_report_with_runner<R>(
     roots: Vec<PathBuf>,
     _json: bool,
     runner: R,
+    podman_socket: Option<PathBuf>,
 ) -> Result<serde_json::Value, PortError>
 where
     R: harnessport_environments::command::CommandRunner + Clone,
@@ -111,7 +118,8 @@ where
             runner.clone(),
             kind,
             harnessport_environments::local::host_environment_id(host)?,
-        );
+        )
+        .with_podman_socket(podman_socket.clone());
         match provider.discover().await {
             Ok(inventory) => runtimes.push(serde_json::json!({
                 "kind": kind,
@@ -358,7 +366,8 @@ pub async fn disconnect_environment(
             "активной Connector-сессии нет",
         )
     })?;
-    session.disconnect().await
+    let mut guard = session.lock().await;
+    guard.disconnect().await
 }
 
 pub mod http;

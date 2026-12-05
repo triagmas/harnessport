@@ -158,11 +158,63 @@ pub fn ensure_secure_dir(path: &Path) -> Result<(), String> {
     if ok == 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
-            return verify_secure(path);
+            verify_secure(path)?;
+            return verify_dir_inheritance_flags(path);
         }
         return Err(format!("создание state dir: {error}"));
     }
-    Ok(())
+    verify_dir_inheritance_flags(path)
+}
+
+/// Каталог должен распространять owner-only ACE на потомков (OI|CI).
+fn verify_dir_inheritance_flags(path: &Path) -> Result<(), String> {
+    let handle = open_handle(
+        path,
+        0x0002_0000, // READ_CONTROL
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let guard = FileGuard(handle);
+    verify_handle_not_reparse_attribute(guard.0)?;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: handle валиден; дескриптор освобождается LocalFree.
+    let status = unsafe {
+        GetSecurityInfo(
+            guard.0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GetSecurityInfo(dir flags): {status}"));
+    }
+    let result = (|| {
+        if dacl.is_null() || unsafe { (*dacl).AceCount } != 1 {
+            return Err("ожидался один ACE каталога".to_string());
+        }
+        let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, 0, &mut ace) } == 0 || ace.is_null() {
+            return Err("GetAce(dir) не удался".to_string());
+        }
+        let flags = unsafe { (*(ace as *const ACE_HEADER)).AceFlags };
+        const OBJECT_INHERIT_ACE: u8 = 0x1;
+        const CONTAINER_INHERIT_ACE: u8 = 0x2;
+        if flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+            != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+        {
+            return Err("ACE каталога не наследуется на файлы и каталоги".to_string());
+        }
+        Ok(())
+    })();
+    // SAFETY: дескриптор выделен GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    result
 }
 
 /// Создаёт новый файл с owner-only DACL. Существующий файл — ошибка.

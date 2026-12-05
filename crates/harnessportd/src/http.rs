@@ -27,6 +27,7 @@ pub fn connector_router(
     Router::new()
         .route("/v1/environments/{id}/connect", post(connect_request))
         .route("/v1/environments/{id}/disconnect", post(disconnect_request))
+        .route("/v1/environments/{id}/request", post(request_route))
         .with_state(ConnectorState {
             core: state,
             trusted_roots,
@@ -53,6 +54,13 @@ pub fn trusted_helper_roots_from_env() -> Vec<std::path::PathBuf> {
 #[derive(serde::Deserialize)]
 pub struct ConnectBody {
     pub helper: std::path::PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RequestBody {
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
 }
 
 fn internal(error: harnessport_protocol::errors::PortError) -> (StatusCode, String) {
@@ -101,4 +109,49 @@ async fn disconnect_request(
         .await
         .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Scoped request/response в активную сессию среды.
+async fn request_route(
+    State(state): State<ConnectorState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<RequestBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.core.auth.accepts(bearer(&headers)) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let environment_id =
+        EnvironmentId::new(id).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    if !body.method.starts_with("environment.") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "method вне environment scope".to_string(),
+        ));
+    }
+    let session = state
+        .core
+        .connectors
+        .session(&environment_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "активной сессии нет".to_string()))?;
+    let outcome = {
+        let mut guard = session.lock().await;
+        guard.request(&body.method, body.params).await
+    };
+    match outcome {
+        Ok(value) => Ok(Json(value)),
+        Err(error) => {
+            let disconnected = error.code == harnessport_protocol::errors::ErrorCode::Disconnected;
+            if disconnected {
+                // Crash/EOF: слот освобождается, повторный connect возможен.
+                let _ = state.core.connectors.take(&environment_id);
+            }
+            let status = if disconnected {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((status, error.to_string()))
+        }
+    }
 }

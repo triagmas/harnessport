@@ -130,6 +130,10 @@ fn insecure_rollback_journal_is_rejected_before_open() {
     let error = harnessport_core::api::CoreState::new(&directory)
         .expect_err("небезопасный rollback journal должен отклоняться");
     assert!(
+        !directory.join("api-token").exists(),
+        "preflight не должен создавать token"
+    );
+    assert!(
         error.message.contains("journal"),
         "ожидалась ошибка journal: {error}"
     );

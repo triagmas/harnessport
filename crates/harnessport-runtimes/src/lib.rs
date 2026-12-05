@@ -128,14 +128,23 @@ pub struct CliRuntimeProvider<R: CommandRunner> {
     executable: PathBuf,
     kind: RuntimeKind,
     environment_id: EnvironmentId,
+    /// Локальный socket задаётся оператором; тесты инжектируют его напрямую.
+    podman_socket: Option<PathBuf>,
 }
 
 impl<R: CommandRunner> CliRuntimeProvider<R> {
+    /// Явный локальный Podman socket (без чтения process env).
+    pub fn with_podman_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.podman_socket = socket;
+        self
+    }
+
     /// Создаёт провайдер.
     pub fn new(runner: R, kind: RuntimeKind, environment_id: EnvironmentId) -> Self {
         Self {
             runner,
             executable: PathBuf::from(kind.executable()),
+            podman_socket: None,
             kind,
             environment_id,
         }
@@ -189,7 +198,10 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
             RuntimeKind::Podman => {
                 // Local-only: explicit setting или локальный socket из FS.
                 // Remote/daemonless без socket не поддерживаются.
-                let explicit = std::env::var("HARNESSPORT_PODMAN_SOCKET").ok();
+                let explicit = self
+                    .podman_socket
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
                 #[cfg(unix)]
                 let rootless = std::fs::metadata("/proc/self")
                     .ok()
@@ -246,25 +258,27 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
 /// Принимает только локальный unix/npipe путь; remote transport — Unsupported.
 fn validate_podman_socket(raw: &str) -> Result<String, PortError> {
     let text = raw.trim();
-    if text.is_empty()
-        || text.contains("tcp://")
-        || text.contains("ssh://")
-        || !(text.starts_with("/run/")
-            || text.starts_with("/var/run/")
-            || text.starts_with("/tmp/")
-            || text.starts_with("unix://")
-            || text.starts_with("npipe://"))
+    let path = if let Some(rest) = text.strip_prefix("unix://") {
+        rest
+    } else if text.starts_with('/') {
+        text
+    } else {
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            format!("Podman transport не локальный unix: {text}"),
+        ));
+    };
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.contains('\\')
+        || path.split('/').any(|component| component == "..")
     {
         return Err(PortError::new(
             ErrorCode::Unsupported,
-            format!("Podman transport не локальный: {text}"),
+            format!("Podman unix socket небезопасен: {text}"),
         ));
     }
-    if text.starts_with("unix://") || text.starts_with("npipe://") {
-        Ok(text.to_string())
-    } else {
-        Ok(format!("unix://{text}"))
-    }
+    Ok(format!("unix://{path}"))
 }
 
 fn parse_state(raw: &str) -> ContainerState {
@@ -534,7 +548,15 @@ mod podman_transport_tests {
             validate_podman_socket("/run/podman/podman.sock").expect("local"),
             "unix:///run/podman/podman.sock"
         );
-        for remote in ["tcp://host:2376", "ssh://host/socket", "", "relative.sock"] {
+        for remote in [
+            "tcp://host:2376",
+            "ssh://host/socket",
+            "",
+            "relative.sock",
+            "npipe:////./pipe/podman",
+            "unix://",
+            "unix:///run/../x.sock",
+        ] {
             let error = validate_podman_socket(remote).expect_err(remote);
             assert_eq!(
                 error.code,

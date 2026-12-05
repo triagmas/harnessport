@@ -47,7 +47,7 @@ async fn refresh_with_fake_runner_is_hermetic() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    harnessportd::refresh_inventory_with_runner(&state, fake.clone())
+    harnessportd::refresh_inventory_with_runner(&state, fake.clone(), None)
         .await
         .expect("refresh");
     assert!(
@@ -62,17 +62,17 @@ async fn refresh_with_fake_runner_is_hermetic() {
 }
 #[tokio::test]
 async fn doctor_report_is_read_only_and_lists_platforms() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: одна установка до вызовов doctor в этом тесте.
-        unsafe { std::env::set_var("HARNESSPORT_PODMAN_SOCKET", "/run/podman/podman.sock") };
-    });
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let report = harnessportd::doctor_report_with_runner(Vec::new(), true, fake.clone())
-        .await
-        .expect("doctor");
+    let report = harnessportd::doctor_report_with_runner(
+        Vec::new(),
+        true,
+        fake.clone(),
+        Some(std::path::PathBuf::from("/run/podman/podman.sock")),
+    )
+    .await
+    .expect("doctor");
     assert_eq!(report["readOnly"], true);
     assert!(report["environments"].as_array().expect("envs").len() <= 1);
     assert!(report["engineCandidates"].is_array());
@@ -108,7 +108,7 @@ async fn daemon_startup_populates_inventory() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    harnessportd::refresh_inventory_with_runner(&state, fake)
+    harnessportd::refresh_inventory_with_runner(&state, fake, None)
         .await
         .expect("inventory");
     let snapshot = state.inventory_snapshot();
@@ -397,9 +397,14 @@ async fn doctor_on_windows_intercepts_wsl_exe() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    let report = harnessportd::doctor_report_with_runner(Vec::new(), true, fake.clone())
-        .await
-        .expect("doctor");
+    let report = harnessportd::doctor_report_with_runner(
+        Vec::new(),
+        true,
+        fake.clone(),
+        Some(std::path::PathBuf::from("/run/podman/podman.sock")),
+    )
+    .await
+    .expect("doctor");
     let calls = fake.calls.lock().expect("calls");
     assert!(
         calls
@@ -578,5 +583,146 @@ async fn connector_slot_is_reserved_before_spawn_and_released_on_error() {
     );
     assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
     assert!(state.connectors.is_empty(), "резерв снят после ошибки");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+fn http_helper_script(directory: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory.join(name);
+    std::fs::write(&path, body).expect("helper script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http_scoped_request_and_crash_reconnect() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-request-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let info = http_helper_script(
+        &directory,
+        "info-helper",
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\"}}\\n';;\n    *environment.info*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"connector\":\"fake\"}}\\n';;\n  esac\ndone\n",
+    );
+    let crashing = http_helper_script(
+        &directory,
+        "crash-helper",
+        "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\"}}\\n'\n",
+    );
+    let state = core_state_with_environment(&directory.join("state"));
+    let token = std::fs::read_to_string(directory.join("state").join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let router = harnessportd::daemon_router(state.clone(), vec![directory.clone()], false);
+    let auth = format!("Bearer {token}");
+    let post = |path: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("authorization", auth.clone())
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    };
+
+    let connected = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/connect",
+            serde_json::json!({"helper": info.to_string_lossy()}),
+        ))
+        .await
+        .expect("connect");
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    let response = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/request",
+            serde_json::json!({"method": "environment.info", "params": {}}),
+        ))
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["result"]["connector"], "fake");
+
+    let foreign = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-other/request",
+            serde_json::json!({"method": "environment.info"}),
+        ))
+        .await
+        .expect("foreign");
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+    let leaked = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/request",
+            serde_json::json!({"method": "engine.exec"}),
+        ))
+        .await
+        .expect("leaked");
+    assert_eq!(leaked.status(), StatusCode::BAD_REQUEST, "scope method");
+
+    let disconnected = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/disconnect",
+            serde_json::json!({}),
+        ))
+        .await
+        .expect("disconnect");
+    assert_eq!(disconnected.status(), StatusCode::NO_CONTENT);
+    assert!(state.connectors.is_empty());
+
+    // Crash/EOF: сессия умирает, слот освобождается, reconnect возможен.
+    let connected = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/connect",
+            serde_json::json!({"helper": crashing.to_string_lossy()}),
+        ))
+        .await
+        .expect("connect crash helper");
+    assert_eq!(connected.status(), StatusCode::OK);
+    let dead = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/request",
+            serde_json::json!({"method": "environment.info"}),
+        ))
+        .await
+        .expect("dead request");
+    assert_eq!(dead.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.connectors.is_empty(), "crash освобождает слот");
+    let reconnect = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/connect",
+            serde_json::json!({"helper": crashing.to_string_lossy()}),
+        ))
+        .await
+        .expect("reconnect");
+    assert_eq!(reconnect.status(), StatusCode::OK);
+    let _ = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/disconnect",
+            serde_json::json!({}),
+        ))
+        .await;
     let _ = std::fs::remove_dir_all(&directory);
 }

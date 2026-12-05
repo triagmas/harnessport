@@ -94,7 +94,9 @@ fn handle_with_state(request: &Value, initialized: bool) -> (Value, bool, bool) 
         "environment.disconnect" => response(&id, Ok(json!({"ok": true}))),
         _ => response(&id, Err((-32601, format!("unknown method {method}")))),
     };
-    let next_initialized = initialized || method == "initialize";
+    // Состояние меняется только при успешном initialize.
+    let ok = reply.get("error").is_none();
+    let next_initialized = initialized || (method == "initialize" && ok);
     (reply, method == "environment.disconnect", next_initialized)
 }
 
@@ -180,8 +182,9 @@ mod tests {
 
     #[test]
     fn initialize_lists_methods() {
-        let (reply, stop) =
-            handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        let (reply, stop) = handle(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1"}}),
+        );
         assert!(!stop);
         assert_eq!(reply["result"]["protocolVersion"], "1");
         assert_eq!(
@@ -235,16 +238,31 @@ mod scoped_ipc_tests {
     #[test]
     fn wrong_jsonrpc_version_is_rejected() {
         let (reply, _, _) = handle_with_state(
-            &json!({"jsonrpc":"1.0","id":2,"method":"initialize","params":{}}),
+            &json!({"jsonrpc":"1.0","id":2,"method":"initialize","params":{"protocolVersion":"1"}}),
             false,
         );
         assert_eq!(reply["error"]["code"], -32600);
     }
 
     #[test]
+    fn failed_initialize_does_not_authorize_environment_methods() {
+        let (reply, _, initialized) = handle_with_state(
+            &json!({"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"9"}}),
+            false,
+        );
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(!initialized, "ошибка initialize не открывает scope");
+        let (denied, _, _) = handle_with_state(
+            &json!({"jsonrpc":"2.0","id":10,"method":"environment.info","params":{}}),
+            initialized,
+        );
+        assert_eq!(denied["error"]["code"], -32002);
+    }
+
+    #[test]
     fn initialize_then_probe_is_allowed() {
         let (_, _, initialized) = handle_with_state(
-            &json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}),
+            &json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"1"}}),
             false,
         );
         assert!(initialized);

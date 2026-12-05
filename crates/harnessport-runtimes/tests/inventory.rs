@@ -53,20 +53,16 @@ fn provider(
     kind: RuntimeKind,
     outputs: Vec<CommandOutput>,
 ) -> (CliRuntimeProvider<FakeRunner>, Calls) {
-    if kind == RuntimeKind::Podman {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // SAFETY: единственная установка до запуска тестовых провайдеров.
-            unsafe { std::env::set_var("HARNESSPORT_PODMAN_SOCKET", "/run/podman/podman.sock") };
-        });
-    }
     let calls = Arc::new(Mutex::new(Vec::new()));
     let runner = FakeRunner {
         outputs: Mutex::new(outputs.into_iter().map(Ok).collect()),
         calls: calls.clone(),
     };
+    let socket =
+        (kind == RuntimeKind::Podman).then(|| std::path::PathBuf::from("/run/podman/podman.sock"));
     (
-        CliRuntimeProvider::new(runner, kind, EnvironmentId::new("env-host").expect("id")),
+        CliRuntimeProvider::new(runner, kind, EnvironmentId::new("env-host").expect("id"))
+            .with_podman_socket(socket),
         calls,
     )
 }
