@@ -142,7 +142,15 @@ async fn dsh_adapter_watch_returns_bounded_normalized_events() {
         .await
         .expect("watchSession");
     assert!(result.get("events").and_then(|v| v.as_array()).is_some());
-    assert_eq!(result.get("transport").and_then(|v| v.as_str()), Some("sdk"));
-    assert_eq!(result.pointer("/bounded/max_events").and_then(|v| v.as_u64()), Some(10));
+    assert_eq!(
+        result.get("transport").and_then(|v| v.as_str()),
+        Some("sdk")
+    );
+    assert_eq!(
+        result
+            .pointer("/bounded/max_events")
+            .and_then(|v| v.as_u64()),
+        Some(10)
+    );
     process.shutdown().await;
 }
