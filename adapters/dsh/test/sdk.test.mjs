@@ -23,13 +23,8 @@ test('SDK transport initializes and prompts without real dsh', async () => {
   const script = join(dir, 'fake-dsh.mjs')
   writeFileSync(script, FAKE)
   chmodSync(script, 0o755)
-  let bin = script
-  if (process.platform === 'win32') {
-    // Windows не запускает .mjs по shebang: нужен cmd-wrapper.
-    bin = join(dir, 'fake-dsh.cmd')
-    writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
-  }
-  const transport = new DshSdkTransport({ bin, cwd: dir })
+  // Универсально: запускаем Node с fixture-скриптом как первым argv.
+  const transport = new DshSdkTransport({ bin: process.execPath, binArgs: [script], cwd: dir })
   try {
     const result = await transport.prompt({ native_session_id: 'native-1' }, 'hi')
     assert.equal(result.sessionId, 'native-1')

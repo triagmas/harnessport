@@ -9,8 +9,9 @@ export class DshSdkTransport {
   #history = []
   #model
 
-  constructor({ bin = 'dsh', profile = 'harnessport', cwd = process.cwd(), gatewayKey = 'adapter', model = null } = {}) {
+  constructor({ bin = 'dsh', binArgs = [], profile = 'harnessport', cwd = process.cwd(), gatewayKey = 'adapter', model = null } = {}) {
     this.bin = bin
+    this.binArgs = binArgs
     this.profile = profile
     this.cwd = cwd
     this.gatewayKey = gatewayKey
@@ -35,6 +36,7 @@ export class DshSdkTransport {
     if (this.#process) return this.#process
     const process = new DshProcess({
       bin: this.bin,
+      binArgs: this.binArgs,
       profile: this.profile,
       cwd: this.cwd,
       gatewayKey: this.gatewayKey,
