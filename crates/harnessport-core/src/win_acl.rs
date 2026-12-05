@@ -440,7 +440,6 @@ fn verify_ancestor_dacl(
             return Err("DACL предка отсутствует".to_string());
         }
         let count = unsafe { (*dacl).AceCount } as usize;
-        eprintln!("DBG dacl ancestor={} count={}", ancestor.display(), count);
         for index in 0..count {
             let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
             if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 || ace.is_null() {
@@ -554,9 +553,6 @@ fn verify_ancestor_owner(
         }
         let current = current_user_sid()?;
         let actual = sid_bytes(owner);
-        if actual == current {
-            return Ok(());
-        }
         let mut trusted = vec![current.clone()];
         for text in [
             "S-1-5-18",
@@ -565,13 +561,13 @@ fn verify_ancestor_owner(
         ] {
             trusted.push(sid_from_string(text)?);
         }
-        if trusted.iter().any(|sid| sid == &actual) {
-            if check_dacl {
-                verify_ancestor_dacl(handle, &trusted, ancestor)?;
-            }
-            return Ok(());
+        if !trusted.iter().any(|sid| sid == &actual) {
+            return Err("предок state dir принадлежит недоверенному owner".to_string());
         }
-        Err("предок state dir принадлежит недоверенному owner".to_string())
+        if check_dacl {
+            verify_ancestor_dacl(handle, &trusted, ancestor)?;
+        }
+        Ok(())
     })();
     // SAFETY: дескриптор выделен GetSecurityInfo.
     unsafe { LocalFree(descriptor) };
@@ -605,14 +601,9 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
-        } else if let Err(error) = {
-            eprintln!(
-                "DBG ancestor={} check={}",
-                ancestor.display(),
-                !trusted_boundary_contains(ancestor)
-            );
+        } else if let Err(error) =
             verify_ancestor_owner(handle, ancestor, !trusted_boundary_contains(ancestor))
-        } {
+        {
             unsafe { CloseHandle(handle) };
             return Err(error);
         }
