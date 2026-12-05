@@ -7,9 +7,7 @@ fn test_root() -> std::path::PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("AppData")
-        .join("Local")
-        .join("Temp");
+        .join(".harnessport-r2-tests");
     std::fs::create_dir_all(&base).expect("trusted temp");
     base
 }
