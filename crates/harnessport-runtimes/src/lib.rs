@@ -185,15 +185,13 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                     ])
                     .await?;
                 let endpoint = String::from_utf8_lossy(&host.stdout).trim().to_string();
-                if host.status != 0
-                    || !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://"))
-                {
+                if host.status != 0 {
                     return Err(PortError::new(
                         ErrorCode::Unsupported,
-                        "endpoint не локальный; запрос отклонён",
+                        "context inspect недоступен".to_string(),
                     ));
                 }
-                endpoint
+                validate_docker_endpoint(&endpoint)?
             }
             RuntimeKind::Podman => {
                 // Local-only: explicit setting или локальный socket из FS.
@@ -253,6 +251,43 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
         }
         Ok((transport, format!("local:{}:{id}", self.kind.executable())))
     }
+}
+
+/// Docker endpoint: абсолютный unix socket или канонический локальный pipe.
+fn validate_docker_endpoint(raw: &str) -> Result<String, PortError> {
+    let text = raw.trim();
+    if let Some(path) = text.strip_prefix("unix://") {
+        if path.is_empty()
+            || !path.starts_with('/')
+            || path.contains('\\')
+            || path.split('/').any(|component| component == "..")
+        {
+            return Err(PortError::new(
+                ErrorCode::Unsupported,
+                format!("Docker unix socket небезопасен: {text}"),
+            ));
+        }
+        return Ok(format!("unix://{path}"));
+    }
+    if let Some(rest) = text.strip_prefix("npipe://") {
+        // Локальный Docker Engine pipe: npipe:////./pipe/<name>.
+        if let Some(name) = rest.strip_prefix("//./pipe/")
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.".contains(symbol))
+        {
+            return Ok(format!("npipe:////./pipe/{name}"));
+        }
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            format!("Docker npipe не локальный: {text}"),
+        ));
+    }
+    Err(PortError::new(
+        ErrorCode::Unsupported,
+        format!("Docker endpoint не локальный: {text}"),
+    ))
 }
 
 /// Принимает только локальный unix/npipe путь; remote transport — Unsupported.
@@ -541,6 +576,36 @@ pub fn dedup_inventory(inventories: Vec<RuntimeInventory>) -> RuntimeInventory {
 #[cfg(test)]
 mod podman_transport_tests {
     use super::validate_podman_socket;
+
+    #[test]
+    fn docker_local_endpoints_are_accepted_and_remote_rejected() {
+        use super::validate_docker_endpoint;
+        assert_eq!(
+            validate_docker_endpoint("unix:///var/run/docker.sock").expect("unix"),
+            "unix:///var/run/docker.sock"
+        );
+        assert_eq!(
+            validate_docker_endpoint("npipe:////./pipe/docker_engine").expect("npipe"),
+            "npipe:////./pipe/docker_engine"
+        );
+        for remote in [
+            "npipe://server/pipe/docker_engine",
+            "npipe:////./pipe/",
+            "npipe:////./pipe/bad name",
+            "unix://relative.sock",
+            "unix://",
+            "unix:///run/../x.sock",
+            "tcp://host:2375",
+            "",
+        ] {
+            let error = validate_docker_endpoint(remote).expect_err(remote);
+            assert_eq!(
+                error.code,
+                harnessport_protocol::errors::ErrorCode::Unsupported,
+                "{remote}"
+            );
+        }
+    }
 
     #[test]
     fn local_paths_are_accepted_and_remote_rejected() {

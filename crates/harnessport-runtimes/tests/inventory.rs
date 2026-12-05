@@ -229,7 +229,7 @@ async fn invalid_label_values_and_unknown_engine_are_dropped() {
 }
 
 #[tokio::test]
-async fn podman_daemonless_uses_local_endpoint_without_socket() {
+async fn podman_injected_local_endpoint_is_pinned() {
     let (podman, _calls) = provider(
         RuntimeKind::Podman,
         vec![output("podman-id\n"), output("[]")],
@@ -263,4 +263,40 @@ async fn podman_names_array_and_malformed_id_are_handled() {
     let inventory = podman.discover().await.expect("discover");
     assert_eq!(inventory.containers.len(), 1, "malformed ID отброшен");
     assert_eq!(inventory.containers[0].name, "alpha");
+}
+
+#[tokio::test]
+async fn docker_invalid_endpoint_is_rejected_before_info() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![
+            output("default\n"),
+            output("npipe://server/pipe/docker_engine\n"),
+        ],
+    );
+    let error = provider.discover().await.expect_err("remote npipe");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls.len(), 2, "info/ps не вызываются");
+    assert!(!calls.iter().any(|call| call.contains(&"info".to_string())));
+}
+
+#[tokio::test]
+async fn docker_local_named_pipe_is_accepted_and_pinned() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![
+            output("default\n"),
+            output("npipe:////./pipe/docker_engine\n"),
+            output("daemon-id\n"),
+            output(DOCKER_PS),
+        ],
+    );
+    let inventory = provider.discover().await.expect("local npipe");
+    assert_eq!(inventory.containers.len(), 2);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls[2][0], "-H");
+    assert_eq!(calls[2][1], "npipe:////./pipe/docker_engine");
+    assert_eq!(calls[3][0], "-H");
+    assert_eq!(calls[3][1], "npipe:////./pipe/docker_engine");
 }

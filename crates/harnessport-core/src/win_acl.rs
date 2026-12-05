@@ -387,11 +387,12 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
     }
 }
 
-/// Граница доверия — корень профиля пользователя: выше него ACL задаёт ОС.
+/// Граница доверия: строго выше профиля пользователя ACL задаёт ОС (тома,
+/// C:\Users). Сам профиль и всё ниже проверяются owner+DACL.
 fn trusted_boundary_contains(ancestor: &Path) -> bool {
     std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
-        .map(|profile| profile.starts_with(ancestor))
+        .map(|profile| profile.starts_with(ancestor) && profile != ancestor)
         .unwrap_or(false)
 }
 
