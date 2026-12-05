@@ -150,6 +150,28 @@ impl ConnectorSessions {
         }
     }
 
+    /// Удаляет слот, только если там всё ещё та же сессия (crash cleanup).
+    pub fn remove_if_same(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+        expected: &std::sync::Arc<
+            tokio::sync::Mutex<harnessport_environments::wsl::ConnectorSession>,
+        >,
+    ) -> bool {
+        let Ok(mut sessions) = self.0.lock() else {
+            return false;
+        };
+        let key = Self::key(environment_id);
+        let same = matches!(
+            sessions.get(&key),
+            Some(ConnectorSlot::Active(current)) if std::sync::Arc::ptr_eq(current, expected)
+        );
+        if same {
+            sessions.remove(&key);
+        }
+        same
+    }
+
     /// Активная сессия без изъятия слота (для scoped request).
     pub fn session(
         &self,
@@ -873,5 +895,43 @@ mod connector_slot_tests {
         sessions.release(&id);
         sessions.reserve(&id).expect("после release слот свободен");
         sessions.release(&id);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod connector_crash_tests {
+    use super::ConnectorSessions;
+    use harnessport_environments::wsl::ConnectorSession;
+    use harnessport_protocol::identity::EnvironmentId;
+
+    fn spawn_session(id: &EnvironmentId) -> ConnectorSession {
+        let child = tokio::process::Command::new("/bin/sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sleep");
+        ConnectorSession::new(child, id.clone())
+    }
+
+    #[tokio::test]
+    async fn stale_request_does_not_remove_replacement_session() {
+        let sessions = ConnectorSessions::default();
+        let id = EnvironmentId::new("env-race-crash").expect("id");
+        sessions.reserve(&id).expect("reserve A");
+        sessions.activate(spawn_session(&id)).expect("activate A");
+        let stale = sessions.session(&id).expect("A");
+        sessions.take(&id).expect("disconnect A");
+
+        sessions.reserve(&id).expect("reserve B");
+        sessions.activate(spawn_session(&id)).expect("activate B");
+        assert!(
+            !sessions.remove_if_same(&id, &stale),
+            "stale request не должен удалять B"
+        );
+        assert_eq!(sessions.len(), 1);
+
+        let current = sessions.session(&id).expect("B");
+        assert!(sessions.remove_if_same(&id, &current));
+        assert!(sessions.is_empty());
     }
 }

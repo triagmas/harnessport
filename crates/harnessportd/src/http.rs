@@ -143,8 +143,11 @@ async fn request_route(
         Err(error) => {
             let disconnected = error.code == harnessport_protocol::errors::ErrorCode::Disconnected;
             if disconnected {
-                // Crash/EOF: слот освобождается, повторный connect возможен.
-                let _ = state.core.connectors.take(&environment_id);
+                // Crash/EOF: удаляем слот, только если это та же сессия.
+                state
+                    .core
+                    .connectors
+                    .remove_if_same(&environment_id, &session);
             }
             let status = if disconnected {
                 StatusCode::SERVICE_UNAVAILABLE
