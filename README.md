@@ -42,6 +42,7 @@
 - [ROADMAP.md](ROADMAP.md) — последовательность фаз и проверяемые gates.
 - [docs/adr/](docs/adr/README.md) — решения и неутверждённые альтернативы.
 - [R1 Core/SDK implementation plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment implementation plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) — планы утверждены владельцем 2026-11-30. R1 реализован и объединён 2026-12-02: Linux/WSL 160 тестов, Windows native 112 переносимых тестов, Windows ACL — R2a, macOS VFS — отложено. Доказательства: [docs/reviews/2026-11-30-r1-evidence.md](docs/reviews/2026-11-30-r1-evidence.md). R2 не разрешён к исполнению.
+- [Ветка R2](https://github.com/triagmas/harnessport/tree/impl/r2-environment-layer) — Environment Layer: scope/identity, local и WSL discovery, connector --stdio, Docker/Podman inventory, Core API и doctor. Windows ACL остаётся fail-closed (R2a blocker); macOS и реальные runtime NOT VERIFIED.
 - [docs/decisions.md](docs/decisions.md) — исторические решения v1, не глобальный стандарт для V2.
 
 **Принцип:** ни одна идея в SPEC/ROADMAP сама по себе не разрешает разработчику или агенту устанавливать движки, менять native sessions, запускать чужие контейнеры, удалять legacy код либо объединять PR. Это отдельные решения владельца.

@@ -1,0 +1,13 @@
+[package]
+name = "harnessport-connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+harnessport-protocol = { path = "../harnessport-protocol" }
+harnessport-environments = { path = "../harnessport-environments" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "io-util", "time"] }

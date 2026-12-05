@@ -138,7 +138,7 @@ fn cursor_is_persisted_and_reloaded() {
         );
         assert_eq!(registry.load_cursor("missing").expect("новый поток"), 0);
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -169,17 +169,36 @@ fn task_request_id_is_unique() {
     assert!(registry.upsert_task(&duplicate, "running").is_err());
 }
 
+/// Windows: SQLite/WAL могут держать файлы после join — удаление с ретраями.
+fn cleanup(directory: &std::path::Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(directory) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
 fn tempdir() -> std::path::PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "harnessport-registry-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("время")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&base).expect("tmp");
-    base
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let base = std::env::temp_dir().join(format!(
+            "harnessport-registry-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&base) {
+            Ok(()) => return base,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("tmp: {error}"),
+        }
+    }
 }
 
 #[test]
@@ -236,7 +255,7 @@ fn request_claim_survives_restart() {
                 .expect("поиск")
         );
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -273,7 +292,7 @@ fn incompatible_schema_version_fails_closed() {
         .expect("счётчик");
     assert_eq!(count, 1, "данные не удалены");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -358,7 +377,7 @@ fn bogus_schema_with_current_version_is_rejected() {
         error,
         harnessport_registry::RegistryError::SchemaInvalid(_)
     ));
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 fn session_with(environment: &str, installation: &str, native: &str) -> SessionRef {
@@ -479,7 +498,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
     assert_eq!(environment, "env-a");
     drop(connection);
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -525,7 +544,7 @@ fn v2_migration_with_conflicts_refuses_and_keeps_data() {
         "таблица tasks не пересобрана"
     );
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -561,7 +580,7 @@ fn v2_migration_refuses_orphan_tasks_without_losing_them() {
         .expect("счёт");
     assert_eq!(count, 2, "обе задачи, включая orphan, на месте");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -651,7 +670,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("legacy: повтор dsh блокируется")
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -690,7 +709,7 @@ fn legacy_claim_without_engine_blocks_every_engine() {
             .expect("новый requestId бронируется")
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -743,7 +762,7 @@ fn v3_migration_ambiguous_engines_keep_wildcard() {
         "повтор pi должен блокироваться"
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -819,7 +838,7 @@ fn v4_tasks_migration_adds_engine() {
         "engine задачи восстановлен из sessions"
     );
     drop(registry);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -913,6 +932,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
         connection
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
+                 PRAGMA journal_mode = DELETE;
                  CREATE TABLE environments (id TEXT PRIMARY KEY, host_os TEXT NOT NULL,
                      kind TEXT NOT NULL, locator TEXT NOT NULL, state TEXT NOT NULL,
                      updated_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -954,7 +974,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
             .expect("открытие не должно падать");
         assert_eq!(version, 7, "все открытия видят актуальную версию");
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -986,7 +1006,7 @@ fn failed_verification_does_not_stamp_version() {
         .expect("версия");
     assert_eq!(version, 6, "неудачная проверка не штампует новую версию");
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1024,7 +1044,7 @@ fn newer_database_keeps_its_journal_mode() {
         .expect("версия");
     assert_eq!(version, 99);
     drop(connection);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1095,7 +1115,7 @@ fn wildcard_and_scoped_claims_are_exclusive_in_both_orders() {
     drop(connection);
     drop(http_conn);
     drop(scoped_conn);
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
 }
 
 #[test]
@@ -1147,5 +1167,59 @@ fn wildcard_and_scoped_claims_race_with_real_overlap() {
             .expect("count");
         assert_eq!(rows, 1, "round {round}: ровно одна строка в ledger");
     }
-    std::fs::remove_dir_all(&directory).expect("очистка");
+    cleanup(&directory);
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_wal_database_is_rejected_fail_closed() {
+    let directory = std::env::temp_dir().join(format!(
+        "harnessport-wal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let path = directory.join("wal.sqlite");
+    let holder = rusqlite::Connection::open(&path).expect("open");
+    holder
+        .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+        .expect("schema");
+    holder
+        .pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+    holder
+        .execute_batch("BEGIN; SELECT * FROM t;")
+        .expect("read txn");
+    let error = harnessport_registry::Registry::open(&path)
+        .expect_err("WAL-база под читателем должна быть отклонена");
+    assert!(format!("{error}").contains("journal_mode"), "{error}");
+    drop(holder);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(windows)]
+#[test]
+fn idle_wal_database_is_rejected_without_modification() {
+    let directory = tempdir();
+    let path = directory.join("idle-wal.sqlite");
+    {
+        let holder = rusqlite::Connection::open(&path).expect("open");
+        holder
+            .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .expect("schema");
+        holder
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("wal");
+    }
+    let error = Registry::open(&path).expect_err("idle WAL не переводится");
+    assert!(format!("{error}").contains("journal_mode"), "{error}");
+    let check = rusqlite::Connection::open(&path).expect("reopen");
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("mode");
+    assert_eq!(mode, "wal", "чужой журнал не изменён");
+    cleanup(&directory);
 }

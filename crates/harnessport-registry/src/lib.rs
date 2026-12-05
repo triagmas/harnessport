@@ -84,6 +84,29 @@ impl Registry {
         // Ждём чужую write-транзакцию вместо мгновенного SQLITE_BUSY.
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         registry_prepare(&connection)?;
+        // Windows: гарантируем DELETE journal (без WAL/SHM) до транзакции.
+        // PRAGMA journal_mode не работает внутри транзакции.
+        #[cfg(windows)]
+        {
+            let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            if mode != "delete" {
+                // Чужую БД не переводим: только свежая пустая может быть DELETE.
+                let fresh = precheck == 0 && path.metadata().map(|m| m.len()).unwrap_or(1) == 0;
+                if !fresh {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "journal_mode={mode}; существующая БД не изменяется"
+                    )));
+                }
+                let _ = connection.execute_batch("PRAGMA journal_mode=DELETE;");
+                let mode: String =
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                if mode != "delete" {
+                    return Err(RegistryError::SchemaInvalid(format!(
+                        "journal_mode={mode}, требуется delete"
+                    )));
+                }
+            }
+        }
         let registry = Self { connection };
         registry.connection.execute_batch("BEGIN IMMEDIATE;")?;
         let opened = (|| -> Result<(), RegistryError> {

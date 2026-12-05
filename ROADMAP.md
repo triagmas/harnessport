@@ -20,7 +20,7 @@
 |---|---|---|---|
 | R0: Audit/Design | Ревизия v1, SPEC v2, migration inventory | Владелец проверил и утвердил документы; никакого удаления/изменения runtime | — |
 | R1: Core contracts **DONE (2026-12-02)** | Типы, capabilities, events, ошибки, mock SDK | Независимый mock adapter проходит contract suite и безопасно деградирует при unsupported. Linux/WSL 160 тестов; Windows native 112 переносимых; ACL — R2a; macOS VFS отложен | R0 |
-| R2: Environment discovery | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Windows + WSL E2E; Linux/macOS tests; runtimes/containers найдены без изменения их состояния | R1 |
+| R2: Environment discovery **IN PROGRESS** | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Windows + WSL E2E; Linux/macOS tests; runtimes/containers найдены без изменения их состояния. Реализация: ветка `impl/r2-environment-layer`; ACL/macOS/runtime — BLOCKED или NOT VERIFIED | R1 |
 | R3: DSH adapter | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят | R1–R2 |
 | R4: Pi adapter | Обнаружение Pi и native session history | Проекты/диалоги, read-only history, capability-fenced resume/watch, Standalone PASS | R1–R2 |
 | R5: OpenCode + Codex | Отдельные адаптеры тех же контрактов | По каждому: detect, list, history; attach/fallback доказан независимо | R1–R2 |
@@ -147,4 +147,4 @@ SPEC V2 и ROADMAP V2 приняты владельцем **для планир�
 
 **R1 реализован и объединён 2026-12-02** (PR #3): Linux/WSL — 160 тестов, fmt/clippy 0; Windows native — 112 переносимых тестов, Windows-only fail-closed ok; 49 Unix-only тестов не применимы на Windows. Windows ACL и native Windows readiness — R2a. macOS VFS/TOCTOU остаётся отложенной задачей. Доказательства — `docs/reviews/2026-11-30-r1-evidence.md`.
 
-**R2 не разрешён к исполнению.** Следующее решение владельца — допуск R2 (Environment discovery) и/или платформенных задач R2a. Никакого автоматического merge или запуска R2.
+**R2 разрешён и реализуется** в ветке `impl/r2-environment-layer`; merge не выполнялся. Windows ACL (R2a) — fail-closed blocker, macOS — NOT VERIFIED. **R3 не разрешён.** Следующее решение владельца — допуск R2 (Environment discovery) и/или платформенных задач R2a. Никакого автоматического merge или запуска R2.

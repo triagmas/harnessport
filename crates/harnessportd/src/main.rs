@@ -3,7 +3,7 @@
 //! Запуск: `harnessportd --bind 127.0.0.1:41801 --state <каталог>`.
 //! Токен создаётся в каталоге состояния (0600) и не печатается.
 
-use harnessport_core::api::{CoreState, build_router, ensure_loopback};
+use harnessport_core::api::{CoreState, ensure_loopback};
 use harnessport_protocol::errors::PortError;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,9 +11,61 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<(), PortError> {
+    let mut arguments = std::env::args().skip(1);
+    if let Some(first) = arguments.next() {
+        if first == "doctor" {
+            return run_doctor(arguments.collect()).await;
+        }
+        return run_daemon(first, arguments.collect()).await;
+    }
+    run_daemon(String::new(), Vec::new()).await
+}
+
+async fn run_doctor(arguments: Vec<String>) -> Result<(), PortError> {
+    let mut read_only = false;
+    let mut json = false;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--read-only" => read_only = true,
+            "--json" => json = true,
+            "--root" => {
+                index += 1;
+                let value = arguments.get(index).ok_or_else(|| {
+                    PortError::new(
+                        harnessport_protocol::errors::ErrorCode::EngineError,
+                        "--root требует путь",
+                    )
+                })?;
+                roots.push(PathBuf::from(value));
+            }
+            other => {
+                return Err(PortError::new(
+                    harnessport_protocol::errors::ErrorCode::EngineError,
+                    format!("неизвестный аргумент doctor: {other}"),
+                ));
+            }
+        }
+        index += 1;
+    }
+    if !read_only {
+        return Err(PortError::new(
+            harnessport_protocol::errors::ErrorCode::PermissionRequired,
+            "doctor требует --read-only",
+        ));
+    }
+    let report = harnessportd::doctor_report(roots, json).await?;
+    println!("{report}");
+    Ok(())
+}
+
+async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let mut bind: SocketAddr = "127.0.0.1:41801".parse().expect("адрес по умолчанию");
     let mut state_dir: Option<PathBuf> = None;
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = std::iter::once(first)
+        .chain(rest)
+        .filter(|item| !item.is_empty());
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--bind" => {
@@ -59,6 +111,9 @@ async fn main() -> Result<(), PortError> {
         None => harnessport_core::auth::CoreAuth::default_state_dir()?,
     };
     let state = CoreState::new(&state_dir)?;
+    if let Err(error) = harnessportd::refresh_inventory(&state).await {
+        eprintln!("discovery при старте: {error}");
+    }
     let listener = TcpListener::bind(bind).await.map_err(|error| {
         PortError::new(
             harnessport_protocol::errors::ErrorCode::EngineError,
@@ -75,12 +130,15 @@ async fn main() -> Result<(), PortError> {
         "harnessportd listening http://{address}/v1 (state={})",
         state_dir.display()
     );
-    axum::serve(listener, build_router(state))
-        .await
-        .map_err(|error| {
-            PortError::new(
-                harnessport_protocol::errors::ErrorCode::EngineError,
-                error.to_string(),
-            )
-        })
+    let router = harnessportd::daemon_router(
+        state,
+        harnessportd::http::trusted_helper_roots_from_env(),
+        std::env::var("HARNESSPORT_ALLOW_BOOT").is_ok_and(|value| value == "1"),
+    );
+    axum::serve(listener, router).await.map_err(|error| {
+        PortError::new(
+            harnessport_protocol::errors::ErrorCode::EngineError,
+            error.to_string(),
+        )
+    })
 }

@@ -16,12 +16,22 @@ use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::events::EventEnvelope;
-use harnessport_protocol::identity::EnvironmentId;
+use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId};
+use harnessport_runtimes::RuntimeInventory;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Инвентарь, собранный Environment Layer (R2).
+#[derive(Clone, Debug, Default)]
+pub struct InventorySnapshot {
+    /// Найденные среды.
+    pub environments: Vec<EnvironmentDescriptor>,
+    /// Найденные runtime и контейнеры.
+    pub runtimes: RuntimeInventory,
+}
 
 /// Состояние Core для headless API.
 #[derive(Clone, Debug)]
@@ -40,6 +50,148 @@ pub struct CoreState {
     pub auth: Arc<CoreAuth>,
     /// Закреплённый дескриптор каталога состояния (anchored SQLite).
     _state_guard: Option<StateAnchor>,
+    /// Read-only инвентарь R2.
+    inventory: Arc<Mutex<InventorySnapshot>>,
+    /// Windows: открытый handle каталога состояния (ancestor swap).
+    #[cfg(windows)]
+    _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
+    /// Активные Connector-сессии: ровно одна на EnvironmentId.
+    pub connectors: ConnectorSessions,
+}
+
+/// Реестр Connector-слотов: среда резервируется до spawn.
+#[derive(Clone, Default)]
+pub struct ConnectorSessions(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ConnectorSlot>>>,
+);
+
+enum ConnectorSlot {
+    Reserved,
+    Active(std::sync::Arc<tokio::sync::Mutex<harnessport_environments::wsl::ConnectorSession>>),
+}
+
+impl std::fmt::Debug for ConnectorSessions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ConnectorSessions")
+    }
+}
+
+impl ConnectorSessions {
+    fn key(environment_id: &harnessport_protocol::identity::EnvironmentId) -> String {
+        environment_id.as_str().to_string()
+    }
+
+    /// Занимает слот до spawn; повторный connect отклоняется сразу.
+    pub fn reserve(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+    ) -> Result<(), PortError> {
+        let mut sessions = self.0.lock().map_err(|_| {
+            PortError::new(ErrorCode::EngineError, "реестр Connector-сессий отравлен")
+        })?;
+        let key = Self::key(environment_id);
+        if sessions.contains_key(&key) {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("Connector-сессия для {key} уже активна"),
+            ));
+        }
+        sessions.insert(key, ConnectorSlot::Reserved);
+        Ok(())
+    }
+
+    /// Переводит резерв в активную сессию.
+    pub fn activate(
+        &self,
+        session: harnessport_environments::wsl::ConnectorSession,
+    ) -> Result<(), PortError> {
+        let mut sessions = self.0.lock().map_err(|_| {
+            PortError::new(ErrorCode::EngineError, "реестр Connector-сессий отравлен")
+        })?;
+        let key = session.environment_id.as_str().to_string();
+        match sessions.get_mut(&key) {
+            Some(slot @ ConnectorSlot::Reserved) => {
+                *slot =
+                    ConnectorSlot::Active(std::sync::Arc::new(tokio::sync::Mutex::new(session)));
+                Ok(())
+            }
+            _ => Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("слот {key} не зарезервирован"),
+            )),
+        }
+    }
+
+    /// Снимает резерв при ошибке spawn/handshake.
+    pub fn release(&self, environment_id: &harnessport_protocol::identity::EnvironmentId) {
+        if let Ok(mut sessions) = self.0.lock() {
+            let key = Self::key(environment_id);
+            if matches!(sessions.get(&key), Some(ConnectorSlot::Reserved)) {
+                sessions.remove(&key);
+            }
+        }
+    }
+
+    /// Забирает активную сессию; резерв при этом снимается.
+    pub fn take(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+    ) -> Option<std::sync::Arc<tokio::sync::Mutex<harnessport_environments::wsl::ConnectorSession>>>
+    {
+        let mut sessions = self.0.lock().ok()?;
+        let key = Self::key(environment_id);
+        // Pending reserve снимает только его владелец через release.
+        if matches!(sessions.get(&key), Some(ConnectorSlot::Reserved)) {
+            return None;
+        }
+        match sessions.remove(&key) {
+            Some(ConnectorSlot::Active(session)) => Some(session),
+            _ => None,
+        }
+    }
+
+    /// Удаляет слот, только если там всё ещё та же сессия (crash cleanup).
+    pub fn remove_if_same(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+        expected: &std::sync::Arc<
+            tokio::sync::Mutex<harnessport_environments::wsl::ConnectorSession>,
+        >,
+    ) -> bool {
+        let Ok(mut sessions) = self.0.lock() else {
+            return false;
+        };
+        let key = Self::key(environment_id);
+        let same = matches!(
+            sessions.get(&key),
+            Some(ConnectorSlot::Active(current)) if std::sync::Arc::ptr_eq(current, expected)
+        );
+        if same {
+            sessions.remove(&key);
+        }
+        same
+    }
+
+    /// Активная сессия без изъятия слота (для scoped request).
+    pub fn session(
+        &self,
+        environment_id: &harnessport_protocol::identity::EnvironmentId,
+    ) -> Option<std::sync::Arc<tokio::sync::Mutex<harnessport_environments::wsl::ConnectorSession>>>
+    {
+        let sessions = self.0.lock().ok()?;
+        match sessions.get(&Self::key(environment_id)) {
+            Some(ConnectorSlot::Active(session)) => Some(session.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|sessions| sessions.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Unix держит каталог открытым; Windows — без fd, путь обычный.
@@ -112,9 +264,37 @@ impl CoreState {
     /// Файл, а не память: scoped requestId, задачи и курсоры должны переживать
     /// перезапуск Core (B2).
     pub fn new(state_dir: &std::path::Path) -> Result<Self, PortError> {
-        // Сначала безопасность каталога состояния: CoreAuth открывает state dir
-        // без симлинков и падает до любых побочных файлов. Только потом SQLite,
-        // чтобы небезопасный путь не оставлял после себя registry.sqlite.
+        // Сначала удерживаем доверенную цепочку предков: handle-ы живут в
+        // CoreState, проверка DACL идёт на handle. Затем token на одном handle.
+        #[cfg(windows)]
+        let win_dir_guard = {
+            // Каталог должен существовать с owner-only DACL до удержания chain.
+            crate::win_acl::ensure_secure_dir(state_dir).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("state dir ACL: {error}"))
+            })?;
+            crate::win_acl::reject_reparse_ancestors(state_dir).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("state ancestors: {error}"))
+            })?;
+            std::sync::Arc::new(crate::win_acl::hold_ancestor_chain(state_dir).map_err(
+                |error| PortError::new(ErrorCode::EngineError, format!("state chain: {error}")),
+            )?)
+        };
+        // Preflight существующих чувствительных файлов ДО записи token/DB.
+        #[cfg(windows)]
+        for name in [
+            "api-token",
+            "registry.sqlite",
+            "registry.sqlite-wal",
+            "registry.sqlite-shm",
+            "registry.sqlite-journal",
+        ] {
+            let path = state_dir.join(name);
+            if path.exists() {
+                crate::win_acl::verify_path_handle(&path).map_err(|error| {
+                    PortError::new(ErrorCode::EngineError, format!("{name} preflight: {error}"))
+                })?;
+            }
+        }
         let auth = CoreAuth::load_or_create(state_dir)?;
         // Закреплённый дескриптор каталога: SQLite открывается через
         // `/proc/self/fd/<fd>/registry.sqlite`, а не по строковому пути, поэтому
@@ -140,6 +320,32 @@ impl CoreState {
             state_guard.verify_same_inode()?;
             state_guard.open_file_anchored("registry.sqlite")?
         };
+        #[cfg(windows)]
+        {
+            crate::win_acl::create_secure_empty_file(&state_dir.join("registry.sqlite")).map_err(
+                |error| {
+                    PortError::new(
+                        ErrorCode::EngineError,
+                        format!("registry.sqlite до open: {error}"),
+                    )
+                },
+            )?;
+            for name in [
+                "registry.sqlite-wal",
+                "registry.sqlite-shm",
+                "registry.sqlite-journal",
+            ] {
+                let candidate = state_dir.join(name);
+                if candidate.exists() {
+                    crate::win_acl::verify_path_handle(&candidate).map_err(|error| {
+                        PortError::new(
+                            ErrorCode::EngineError,
+                            format!("{name} ACL до open: {error}"),
+                        )
+                    })?;
+                }
+            }
+        }
         let registry = Registry::open(&registry_path).map_err(|error| {
             let code = match error {
                 crate::registry::RegistryError::Incompatible { .. } => {
@@ -151,6 +357,20 @@ impl CoreState {
         })?;
         #[cfg(all(unix, not(target_os = "linux")))]
         state_guard.verify_file_same_inode(&anchored_file, "registry.sqlite")?;
+        #[cfg(windows)]
+        for name in [
+            "registry.sqlite",
+            "registry.sqlite-wal",
+            "registry.sqlite-shm",
+            "registry.sqlite-journal",
+        ] {
+            let path = state_dir.join(name);
+            if path.exists() {
+                crate::win_acl::verify_secure_inherited(&path).map_err(|error| {
+                    PortError::new(ErrorCode::EngineError, format!("{name} ACL: {error}"))
+                })?;
+            }
+        }
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
             events: Arc::new(Mutex::new(EventLog::new(1_000))),
@@ -159,7 +379,26 @@ impl CoreState {
             adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
             auth: Arc::new(auth),
             _state_guard: Some(state_guard),
+            inventory: Arc::new(Mutex::new(InventorySnapshot::default())),
+            #[cfg(windows)]
+            _win_dir_guard: Some(win_dir_guard),
+            connectors: ConnectorSessions::default(),
         })
+    }
+
+    /// Заменяет инвентарь сред и runtime.
+    pub fn set_inventory(&self, snapshot: InventorySnapshot) {
+        if let Ok(mut inventory) = self.inventory.lock() {
+            *inventory = snapshot;
+        }
+    }
+
+    /// Текущий инвентарь.
+    pub fn inventory_snapshot(&self) -> InventorySnapshot {
+        self.inventory
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Пытается «забронировать» requestId в области environment+installation.
@@ -286,6 +525,7 @@ pub fn build_router(state: CoreState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/environments", get(environments))
+        .route("/v1/runtimes", get(runtimes))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
         .route("/v1/sessions", get(sessions))
@@ -337,15 +577,41 @@ async fn environments(State(state): State<CoreState>, headers: HeaderMap) -> Res
     if !authorized(&state, &headers) {
         return unauthorized();
     }
+    let discovered = state.inventory_snapshot().environments;
     let registry = state.registry.lock().expect("registry");
     match registry.list_environments() {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Ok(mut items) => {
+            let mut seen: std::collections::BTreeSet<String> = items
+                .iter()
+                .map(|item| item.id.as_str().to_string())
+                .collect();
+            for environment in discovered {
+                if seen.insert(environment.id.as_str().to_string()) {
+                    items.push(environment);
+                }
+            }
+            Json(json!({ "items": items })).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(PortError::new(ErrorCode::EngineError, error.to_string())),
         )
             .into_response(),
     }
+}
+
+async fn runtimes(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let inventory = state.inventory_snapshot();
+    Json(json!({
+        "runtimes": inventory.runtimes.runtimes,
+        "containers": inventory.runtimes.containers,
+        "origin": "external",
+        "control": "observe",
+    }))
+    .into_response()
 }
 
 async fn capabilities(State(state): State<CoreState>, headers: HeaderMap) -> Response {
@@ -612,4 +878,60 @@ fn event_frame(event: EventEnvelope) -> SseEvent {
         .id(event.event_id.clone())
         .event("core")
         .data(serde_json::to_string(&event).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod connector_slot_tests {
+    use super::ConnectorSessions;
+    use harnessport_protocol::identity::EnvironmentId;
+
+    #[test]
+    fn foreign_disconnect_does_not_steal_pending_reservation() {
+        let sessions = ConnectorSessions::default();
+        let id = EnvironmentId::new("env-race").expect("id");
+        sessions.reserve(&id).expect("A reserve");
+        assert!(sessions.take(&id).is_none(), "disconnect не снимает резерв");
+        assert!(sessions.reserve(&id).is_err(), "B не может занять слот A");
+        sessions.release(&id);
+        sessions.reserve(&id).expect("после release слот свободен");
+        sessions.release(&id);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod connector_crash_tests {
+    use super::ConnectorSessions;
+    use harnessport_environments::wsl::ConnectorSession;
+    use harnessport_protocol::identity::EnvironmentId;
+
+    fn spawn_session(id: &EnvironmentId) -> ConnectorSession {
+        let child = tokio::process::Command::new("/bin/sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sleep");
+        ConnectorSession::new(child, id.clone())
+    }
+
+    #[tokio::test]
+    async fn stale_request_does_not_remove_replacement_session() {
+        let sessions = ConnectorSessions::default();
+        let id = EnvironmentId::new("env-race-crash").expect("id");
+        sessions.reserve(&id).expect("reserve A");
+        sessions.activate(spawn_session(&id)).expect("activate A");
+        let stale = sessions.session(&id).expect("A");
+        sessions.take(&id).expect("disconnect A");
+
+        sessions.reserve(&id).expect("reserve B");
+        sessions.activate(spawn_session(&id)).expect("activate B");
+        assert!(
+            !sessions.remove_if_same(&id, &stale),
+            "stale request не должен удалять B"
+        );
+        assert_eq!(sessions.len(), 1);
+
+        let current = sessions.session(&id).expect("B");
+        assert!(sessions.remove_if_same(&id, &current));
+        assert!(sessions.is_empty());
+    }
 }
