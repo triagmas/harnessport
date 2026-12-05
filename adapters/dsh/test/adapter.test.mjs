@@ -2,6 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createAdapter, handleRequest } from '../adapter.mjs'
 
+function ref(native = 'sdk-1', environment = 'env-dsh') {
+  return {
+    installation: { environment_id: environment, engine_id: 'dsh', installation_id: 'dsh-install' },
+    native_session_id: native,
+  }
+}
+
 function fakes({ sdkList = false } = {}) {
   const calls = { prompts: [], lists: [] }
   const sdk = {
@@ -11,7 +18,10 @@ function fakes({ sdkList = false } = {}) {
       return []
     },
     async getHistory() { return [{ role: 'assistant', text: 'sdk history' }] },
-    async prompt(ref, text) { calls.prompts.push({ ref, text }); return { sessionId: ref?.native_session_id ?? 'sdk-1' } },
+    async prompt(target, text, requestId) {
+      calls.prompts.push({ ref: target, text, requestId })
+      return { sessionId: target?.native_session_id ?? 'sdk-1' }
+    },
     async stop() {},
   }
   const web = {
@@ -20,7 +30,11 @@ function fakes({ sdkList = false } = {}) {
       return [{ sessionId: 'web-1', title: 'web session' }]
     },
     async getHistory() { throw Object.assign(new Error('web history'), { code: 'UNSUPPORTED' }) },
-    async prompt(ref) { calls.prompts.push({ ref, text: 'web' }); return { sessionId: ref?.native_session_id } },
+    async prompt(target, text, requestId) {
+      calls.prompts.push({ ref: target, text, requestId })
+      return { sessionId: target?.native_session_id }
+    },
+    async watch() { return [] },
     async close() {},
   }
   return { sdk, web, calls }
@@ -83,14 +97,95 @@ test('foreign environment sessionRef is rejected', async () => {
   }, scope), /вне scope/)
 })
 
-test('sendMessage deduplicates by requestId and never mixes model', async () => {
+test('sendMessage deduplicates by scoped requestId and never mixes model', async () => {
   const { sdk, calls } = fakes()
   const adapter = createAdapter({ sdk })
-  const first = await adapter.sendMessage({ text: 'hi', requestId: 'r1' }, scope)
-  const second = await adapter.sendMessage({ text: 'hi', requestId: 'r1' }, scope)
+  const sessionRef = ref()
+  const first = await adapter.sendMessage({ text: 'hi', requestId: 'r1', sessionRef }, scope)
+  const second = await adapter.sendMessage({ text: 'hi', requestId: 'r1', sessionRef }, scope)
+  assert.equal(calls.prompts.length, 1)
+  assert.equal(calls.prompts[0].requestId, 'r1')
+  assert.deepEqual(first, second)
+  await assert.rejects(() => adapter.sendMessage({ text: 'x', requestId: 'r2', sessionRef, model: 'other' }, scope), /model switch/)
+})
+
+test('concurrent same scoped requestId sends one prompt', async () => {
+  const { sdk, calls } = fakes()
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    await gate
+    return { sessionId: target.native_session_id }
+  }
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  const a = adapter.sendMessage({ text: 'hi', requestId: 'same', sessionRef }, scope)
+  const b = adapter.sendMessage({ text: 'hi', requestId: 'same', sessionRef }, scope)
+  release()
+  const [first, second] = await Promise.all([a, b])
   assert.equal(calls.prompts.length, 1)
   assert.deepEqual(first, second)
-  await assert.rejects(() => adapter.sendMessage({ text: 'x', requestId: 'r2', model: 'other' }, scope), /model switch/)
+})
+
+test('conflicting payload for same scoped requestId is rejected', async () => {
+  const { sdk } = fakes()
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  await adapter.sendMessage({ text: 'one', requestId: 'conflict', sessionRef }, scope)
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'two', requestId: 'conflict', sessionRef }, scope),
+    /другим payload/,
+  )
+})
+
+test('cross-scope requestId reuse does not leak cached result', async () => {
+  const { sdk, calls } = fakes()
+  const adapter = createAdapter({ sdk })
+  await adapter.sendMessage({ text: 'hi', requestId: 'shared', sessionRef: ref('n1', 'env-a') }, { environment_id: 'env-a' })
+  const other = await adapter.sendMessage(
+    { text: 'hi', requestId: 'shared', sessionRef: ref('n2', 'env-b') },
+    { environment_id: 'env-b' },
+  )
+  assert.equal(calls.prompts.length, 2)
+  assert.equal(other.sessionId, 'n2')
+})
+
+test('ambiguous timeout blocks duplicate prompt', async () => {
+  const { sdk, calls } = fakes()
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    throw new Error('mux session/prompt: таймаут 30000 мс')
+  }
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'amb', sessionRef }, scope), /таймаут/)
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'amb', sessionRef }, scope),
+    /неизвестен/,
+  )
+  assert.equal(calls.prompts.length, 1)
+})
+
+test('watchSession normalizes bounded web follow events', async () => {
+  const web = {
+    async listSessions() { return [] },
+    async prompt() { return {} },
+    async watch() {
+      return [
+        { event: { type: 'turn/start' } },
+        { event: { type: 'message', role: 'assistant', text: 'hello' } },
+        { event: { type: 'turn/end' } },
+      ]
+    },
+    async close() {},
+  }
+  const adapter = createAdapter({ web })
+  const result = await adapter.watchSession({ sessionRef: ref('web-1') }, scope)
+  assert.equal(result.transport, 'web')
+  assert.deepEqual(result.events.map(event => event.type), ['turn', 'message', 'turn'])
+  assert.deepEqual(result.events.map(event => event.state).filter(Boolean), ['started', 'ended'])
+  assert.equal(result.bounded.max_events, 100)
 })
 
 test('SDK listSessions yields typed UNSUPPORTED', async () => {

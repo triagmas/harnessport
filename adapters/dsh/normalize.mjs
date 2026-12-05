@@ -67,3 +67,33 @@ export function normalizeEvent(method, params, { sessionNumber = 0 } = {}) {
     },
   }
 }
+
+/** Нормализует кадры session/follow в v1-события (bounded watch, не R6). */
+export function normalizeWatchFrames(frames, { sessionRef: ref = null, transport = 'web' } = {}) {
+  const events = []
+  for (const frame of frames ?? []) {
+    const event = frame?.event ?? frame
+    const type = String(event?.type ?? frame?.type ?? 'event')
+    if (type === 'turn/start') {
+      events.push({ type: 'turn', state: 'started', session_ref: ref, transport })
+      continue
+    }
+    if (type === 'turn/end') {
+      events.push({ type: 'turn', state: 'ended', session_ref: ref, transport })
+      continue
+    }
+    const text = typeof event?.text === 'string'
+      ? event.text
+      : Array.isArray(event?.content) ? event.content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : ''
+    if (text.length > 0) {
+      events.push({
+        type: type.includes('thinking') ? 'thinking' : 'message',
+        role: event?.role === 'user' ? 'user' : 'assistant',
+        blocks: [{ type: 'text', text }],
+        session_ref: ref,
+        transport,
+      })
+    }
+  }
+  return events
+}

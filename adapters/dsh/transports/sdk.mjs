@@ -149,6 +149,14 @@ export class DshSdkTransport {
     return this.#history.filter(message => !ref || message.sessionId === ref.native_session_id)
   }
 
+  async watch(ref, { maxEvents = 100 } = {}) {
+    // Bounded snapshot уже полученных notifications; live replay SDK не даёт.
+    return this.#history
+      .filter(message => !ref || message.sessionId === ref.native_session_id)
+      .slice(-maxEvents)
+      .map(message => ({ event: { type: 'message', role: message.role, text: message.text } }))
+  }
+
   async stop() {
     this.#process?.stop()
     this.#process = null

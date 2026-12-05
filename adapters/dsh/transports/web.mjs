@@ -57,12 +57,13 @@ export class DshWebTransport {
     return value?.items ?? []
   }
 
-  async prompt(ref, text) {
+  async prompt(ref, text, requestId = null) {
     const cookie = await this.ensure()
     const result = await this.#deps.rpc(this.base, cookie, 'session/prompt', {
       args: {
         request: {
-          requestId: randomUUID(),
+          // Стабильный scoped requestId из адаптера; иначе новый.
+          requestId: requestId ?? randomUUID(),
           sessionId: ref?.native_session_id,
           mode: 'queue',
           content: [{ type: 'text', text }],
@@ -74,6 +75,52 @@ export class DshWebTransport {
 
   async getHistory() {
     throw new AdapterError('UNSUPPORTED', 'web session/follow history не заявлена в R3')
+  }
+
+  /**
+   * Bounded session/follow: собирает кадры до turn/end, лимита или таймаута.
+   * Это не R6 live attach: подписка закрывается, reconnects не выполняются.
+   */
+  async watch(ref, { maxEvents = 100, timeoutMs = 5000 } = {}) {
+    if (typeof ref?.native_session_id !== 'string' || ref.native_session_id.length === 0) {
+      throw new AdapterError('ENGINE_ERROR', 'watch требует sessionRef.native_session_id')
+    }
+    const cookie = await this.ensure()
+    const mux = await this.#deps.openMux(this.base, cookie)
+    this.#mux = mux
+    return new Promise((resolve, reject) => {
+      const frames = []
+      let subscription = null
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        subscription?.close?.()
+        resolve(frames)
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      try {
+        subscription = mux.stream('session/follow', {
+          args: {
+            request: {
+              address: { kind: 'session', sessionId: ref.native_session_id },
+              assistantStream: true,
+            },
+          },
+        }, {
+          onItem: frame => {
+            frames.push(frame)
+            if (frame?.event?.type === 'turn/end' || frames.length >= maxEvents) finish()
+          },
+          onError: () => finish(),
+          onEnd: () => finish(),
+        })
+      } catch (error) {
+        clearTimeout(timer)
+        reject(error)
+      }
+    })
   }
 
   async close() {

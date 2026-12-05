@@ -1,7 +1,7 @@
 // Ядро DSH-адаптера: чистые операции поверх двух транспортов. Адаптер не
 // запускает нативную установку для discovery и не смешивает SDK/web модели.
 
-import { normalizeHistory, normalizeSessions, sessionRef } from './normalize.mjs'
+import { normalizeHistory, normalizeSessions, normalizeWatchFrames } from './normalize.mjs'
 
 export const SDK_API = '1'
 export const PLUGIN_ID = 'harnessport-dsh'
@@ -50,7 +50,7 @@ export class DshAdapter {
   #web
   #installationId
   #logger
-  #sent = new Map()
+  #requests = new Map()
   #sessionTransport = new Map()
 
   constructor({ sdk = null, web = null, installationId = 'dsh-install', logger = () => {} } = {}) {
@@ -99,6 +99,7 @@ export class DshAdapter {
 
   #capabilities() {
     const sdkReady = this.#sdkReady()
+    const watchReady = Boolean(this.#web?.watch) || Boolean(sdkReady && this.#sdk?.watch)
     return [
       {
         name: 'session.read',
@@ -106,7 +107,12 @@ export class DshAdapter {
         reason: this.#web ? null : 'SDK stdio не предоставляет session/list; нужен web transport',
         limits: null,
       },
-      { name: 'session.watch', supported: Boolean(this.#web) || sdkReady, reason: null, limits: null },
+      {
+        name: 'session.watch',
+        supported: watchReady,
+        reason: watchReady ? null : 'watch/session.follow не поддержан транспортом',
+        limits: null,
+      },
       {
         name: 'session.send',
         supported: sdkReady || Boolean(this.#web),
@@ -158,6 +164,30 @@ export class DshAdapter {
     return { messages: normalizeHistory(messages, { transport: transportName }), source: 'dsh' }
   }
 
+  async watchSession(params = {}, scope = {}) {
+    const ref = requireRef(params, scope, this.#installationId)
+    const transportName = params?.transport
+      ?? this.#sessionTransport.get([ref.installation.environment_id, ref.native_session_id].join('/'))
+      ?? (this.#web?.watch ? 'web' : 'sdk')
+    const transport = this.#transport(transportName)
+    if (typeof transport.watch !== 'function') {
+      fail('UNSUPPORTED', `${transportName} не умеет session/follow`)
+    }
+    const maxEvents = Number.isInteger(params.maxEvents) && params.maxEvents > 0
+      ? Math.min(params.maxEvents, 1000)
+      : 100
+    const timeoutMs = Number.isInteger(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.min(params.timeoutMs, 30000)
+      : 5000
+    const frames = await transport.watch(ref, { maxEvents, timeoutMs })
+    return {
+      events: normalizeWatchFrames(frames, { sessionRef: ref, transport: transportName }),
+      transport: transportName,
+      session_ref: ref,
+      bounded: { max_events: maxEvents, timeout_ms: timeoutMs },
+    }
+  }
+
   async sendMessage(params = {}, scope = {}) {
     const environmentId = requireScope(scope)
     if (typeof params?.text !== 'string' || params.text.length === 0) {
@@ -170,24 +200,55 @@ export class DshAdapter {
     if (typeof requestId !== 'string' || requestId.length === 0) {
       fail('ENGINE_ERROR', 'sendMessage требует requestId для идемпотентности')
     }
-    if (this.#sent.has(requestId)) return this.#sent.get(requestId)
-
     const ref = params.sessionRef ?? null
     if (ref) requireRef({ sessionRef: ref }, scope, this.#installationId)
+    const sessionId = ref?.native_session_id ?? (typeof params.sessionId === 'string' ? params.sessionId : null)
+    if (!sessionId) fail('ENGINE_ERROR', 'sendMessage требует sessionRef или sessionId')
+
+    // Scope входит в ключ до кэша: чужой запрос не получает чужой результат.
+    const key = [environmentId, this.#installationId, sessionId, requestId].join('/')
+    const payload = JSON.stringify({ text: params.text })
+    const existing = this.#requests.get(key)
+    if (existing) {
+      if (existing.payload !== payload) {
+        fail('ENGINE_ERROR', 'requestId уже использован с другим payload в этом scope')
+      }
+      if (existing.state === 'pending') return existing.promise
+      if (existing.state === 'ambiguous') {
+        fail('ENGINE_ERROR', 'результат предыдущего prompt неизвестен: повтор не отправлен')
+      }
+      return existing.value
+    }
+
     const transportName = params.transport
-      ?? (ref ? this.#sessionTransport.get([environmentId, ref.native_session_id].join('/')) : null)
+      ?? this.#sessionTransport.get([environmentId, sessionId].join('/'))
       ?? (this.#sdk ? 'sdk' : 'web')
     const transport = this.#transport(transportName)
     if (typeof transport.prompt !== 'function') fail('UNSUPPORTED', `${transportName} не умеет prompt`)
-    const result = await transport.prompt(ref, params.text)
-    const value = {
-      accepted: true,
-      requestId,
-      transport: transportName,
-      sessionId: result?.sessionId ?? ref?.native_session_id ?? null,
+    const promise = (async () => {
+      const result = await transport.prompt(ref ?? { native_session_id: sessionId }, params.text, requestId)
+      return {
+        accepted: true,
+        requestId,
+        transport: transportName,
+        sessionId: result?.sessionId ?? sessionId,
+      }
+    })()
+    const claim = { payload, state: 'pending', promise, value: null }
+    this.#requests.set(key, claim)
+    try {
+      claim.value = await promise
+      claim.state = 'done'
+      return claim.value
+    } catch (error) {
+      if (/timeout|таймаут/i.test(error?.message ?? '')) {
+        // Неоднозначный обрыв: повтор не отправляет второй prompt.
+        claim.state = 'ambiguous'
+      } else {
+        this.#requests.delete(key)
+      }
+      throw error
     }
-    this.#sent.set(requestId, value)
-    return value
   }
 
   async shutdown() {
@@ -217,6 +278,7 @@ export async function handleRequest(adapter, request) {
       case 'listSessions': result = await adapter.listSessions(params, scope); break
       case 'getHistory': result = await adapter.getHistory(params, scope); break
       case 'sendMessage': result = await adapter.sendMessage(params, scope); break
+      case 'watchSession': result = await adapter.watchSession(params, scope); break
       case 'sendCount': result = adapter.detect ? 0 : 0; break
       case 'shutdown': result = await adapter.shutdown(); break
       default: fail('UNSUPPORTED', `неизвестный метод ${request.method}`)

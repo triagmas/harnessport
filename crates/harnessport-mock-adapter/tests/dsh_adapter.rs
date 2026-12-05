@@ -118,3 +118,31 @@ async fn manifest_loader_starts_dsh_adapter_through_core_policy() {
     assert!(capabilities.as_array().is_some(), "capabilities — массив");
     adapter.shutdown().await;
 }
+
+#[tokio::test]
+async fn dsh_adapter_watch_returns_bounded_normalized_events() {
+    let mut process = dsh_process().await;
+    let result = process
+        .call_scoped(
+            "watchSession",
+            serde_json::json!({
+                "sessionRef": {
+                    "installation": {
+                        "environment_id": "env-dsh",
+                        "engine_id": "dsh",
+                        "installation_id": "dsh-install"
+                    },
+                    "native_session_id": "native-1"
+                },
+                "maxEvents": 10,
+                "timeoutMs": 500
+            }),
+            Some(scope("env-dsh")),
+        )
+        .await
+        .expect("watchSession");
+    assert!(result.get("events").and_then(|v| v.as_array()).is_some());
+    assert_eq!(result.get("transport").and_then(|v| v.as_str()), Some("sdk"));
+    assert_eq!(result.pointer("/bounded/max_events").and_then(|v| v.as_u64()), Some(10));
+    process.shutdown().await;
+}
