@@ -1,6 +1,6 @@
 # HarnessPort v2 — план разработки
 
-**Статус: ACCEPTED FOR PLANNING (владелец, 2026-11-30); документы объединены в `master`.** R1 реализован и объединён 2026-12-02; R2 не разрешён к исполнению. Первоначальная версия документа — 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Правила AI-исполнителя: [AGENTS.md](AGENTS.md). Участие разработчиков: [CONTRIBUTING.md](CONTRIBUTING.md). Реестр решений: [docs/adr/README.md](docs/adr/README.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
+**Статус: ACCEPTED FOR PLANNING (владелец, 2026-11-30); документы объединены в `master`.** R1 реализован и объединён 2026-12-02; R2 реализован и объединён в master 2026-12-05 (squash `8599771`); R3 не начат. Первоначальная версия документа — 2026-11-29. Целевая архитектура: [SPEC.md](SPEC.md). Правила AI-исполнителя: [AGENTS.md](AGENTS.md). Участие разработчиков: [CONTRIBUTING.md](CONTRIBUTING.md). Реестр решений: [docs/adr/README.md](docs/adr/README.md). Ревизия состояния v0.1.0: [docs/reviews/2026-11-29-v1-audit.md](docs/reviews/2026-11-29-v1-audit.md). Исторический план этапов 0–5 v1 находится в Git history и отдельном архивном документе; их PASS не переносится автоматически на v2.
 
 ## 0. Зафиксированное направление
 
@@ -20,7 +20,7 @@
 |---|---|---|---|
 | R0: Audit/Design | Ревизия v1, SPEC v2, migration inventory | Владелец проверил и утвердил документы; никакого удаления/изменения runtime | — |
 | R1: Core contracts **DONE (2026-12-02)** | Типы, capabilities, events, ошибки, mock SDK | Независимый mock adapter проходит contract suite и безопасно деградирует при unsupported. Linux/WSL 160 тестов; Windows native 112 переносимых; ACL — R2a; macOS VFS отложен | R0 |
-| R2: Environment discovery **IN PROGRESS** | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Windows + WSL E2E; Linux/macOS tests; runtimes/containers найдены без изменения их состояния. Реализация: ветка `impl/r2-environment-layer`; ACL/macOS/runtime — BLOCKED или NOT VERIFIED | R1 |
+| R2: Environment discovery **DONE (2026-12-05, squash `8599771`)** | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Linux 228/0, Windows native 173/0, loopback smoke обе ОС; Windows ACL реализован. Реальные runtime/WSL/engine E2E и macOS — NOT VERIFIED; macOS VFS DEFERRED | R1 |
 | R3: DSH adapter | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят | R1–R2 |
 | R4: Pi adapter | Обнаружение Pi и native session history | Проекты/диалоги, read-only history, capability-fenced resume/watch, Standalone PASS | R1–R2 |
 | R5: OpenCode + Codex | Отдельные адаптеры тех же контрактов | По каждому: detect, list, history; attach/fallback доказан независимо | R1–R2 |
@@ -62,15 +62,15 @@ R3–R5 могут идти независимо после общего кон�
 
 ### R2 — Environment Layer (Windows, Linux, macOS; WSL = Linux instance)
 
-- [ ] R2a: создать portable Core с Windows-first deployment и общим Connector contract; найти разрешённые WSL-дистрибутивы и локальные пути движков без установки/перезапуска.
+- [x] R2a: создать portable Core с Windows-first deployment и общим Connector contract; найти разрешённые WSL-дистрибутивы и локальные пути движков без установки/перезапуска. Core/ACL и discovery реализованы; live WSL connect — NOT VERIFIED.
 - [ ] R2a: реализовать WSL-specific discovery/launcher (Connector on-demand, без постоянного демона и без автоматического запуска остановленного WSL), Linux plugin-host и безопасный local IPC.
 - [ ] R2b: запустить Core/Connector локально на **реальном macOS** (с участием владельца Mac) и **обычном Linux**; проверить сборку, права, пути, discover/stop/reconnect и mock Engine Adapter.
-- [ ] R2c: обнаружить установленные Docker/Podman на Windows/Linux/macOS и перечислить существующие running/stopped containers без запуска/установки. Сформировать Runtime Provider contract, identity runtime endpoint + containerId, dedup Windows/WSL при общем daemon и безопасный список engine candidates по image/labels/metadata.
-- [ ] Environment-aware path mapping, статусы и scope разрешений для Windows/Linux/macOS/WSL.
-- [ ] Создать изолированный plugin-host/transport; отключение не влияет на уже запущенные native процессы.
+- [x] R2c: обнаружить установленные Docker/Podman на Windows/Linux/macOS и перечислить существующие running/stopped containers без запуска/установки. Сформировать Runtime Provider contract, identity runtime endpoint + containerId, dedup Windows/WSL при общем daemon и безопасный список engine candidates по image/labels/metadata. Реализовано local-only с spy-тестами; реальные runtime — NOT VERIFIED, daemonless Podman UNSUPPORTED.
+- [x] Environment-aware path mapping, статусы и scope разрешений для Windows/Linux/macOS/WSL (ScopedPath, scope, stable identity).
+- [x] Создать изолированный plugin-host/transport; отключение не влияет на уже запущенные native процессы (connector lifecycle, kill только своего child).
 - [ ] Провести read-only inventory четырёх установок владельца в Windows/WSL и их версий; не предполагать их наличие на Mac/Linux.
 
-**Gate:** среда Windows/WSL различается в API без смешения nativeSessionId; macOS/native Linux проходят локальные smoke/contract tests; Docker/Podman и уже существующие контейнеры, если доступны, обнаруживаются read-only, без автоматического `exec`/start. Без подтверждённого Engine Adapter только candidate, не live attach. Никаких изменений агента. Если Mac недоступен для проверки, статус BLOCKED, а не фиктивный PASS. Sandbox execution проверяется отдельно на R8a.
+**Gate (итог 2026-12-05):** Windows/WSL различаются в API; Loopback HTTP smoke пройден на Linux и Windows; Docker/Podman обнаружение local-only с negative/spy-тестами. **Не подтверждено:** native Linux/macOS smoke, live WSL connect, реальные runtime/container E2E, четыре установки владельца — NOT VERIFIED/BLOCKED, не PASS. macOS VFS DEFERRED; sandbox execution — R8a.
 
 ### R3–R5 — четыре adapters
 

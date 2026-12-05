@@ -2,7 +2,7 @@
 
 **Независимая платформа для подключения AI coding agents, их окружений, проектов, нативных сессий и задач.**
 
-> **Проект в переходном состоянии.** Исполняемая версия репозитория — `0.1.0`, локальный Node.js gateway/UI для DeepSeek Harness. Архитектура V2 и документы объединены в `master`. R1 (Rust Core / Plugin SDK contracts) реализован и объединён 2026-12-02; runtime V2 и R2 ещё не начаты. Не путайте заявленные цели с доступными функциями.
+> **Проект в переходном состоянии.** Исполняемая версия репозитория — `0.1.0`, локальный Node.js gateway/UI для DeepSeek Harness. Архитектура V2 и документы объединены в `master`. R1 (Rust Core / Plugin SDK contracts) реализован и объединён 2026-12-02. R2 (Environment Layer) реализован и объединён в master 2026-12-05 (squash `8599771`): Linux 228 тестов, Windows native 173, native loopback smoke обе ОС. Реальные Docker/Podman/WSL/engine E2E не выполнялись — NOT VERIFIED; macOS VFS отложен. Не путайте заявленные цели с доступными функциями.
 
 ## Что работает сейчас (v0.1.0)
 
@@ -41,8 +41,8 @@
 - [SPEC.md](SPEC.md) — целевые контракты, ограничения и scope.
 - [ROADMAP.md](ROADMAP.md) — последовательность фаз и проверяемые gates.
 - [docs/adr/](docs/adr/README.md) — решения и неутверждённые альтернативы.
-- [R1 Core/SDK implementation plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment implementation plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) — планы утверждены владельцем 2026-11-30. R1 реализован и объединён 2026-12-02: Linux/WSL 160 тестов, Windows native 112 переносимых тестов, Windows ACL — R2a, macOS VFS — отложено. Доказательства: [docs/reviews/2026-11-30-r1-evidence.md](docs/reviews/2026-11-30-r1-evidence.md). R2 не разрешён к исполнению.
-- [Ветка R2](https://github.com/triagmas/harnessport/tree/impl/r2-environment-layer) — Environment Layer: scope/identity, local и WSL discovery, connector --stdio, Docker/Podman inventory, Core API и doctor. Windows ACL остаётся fail-closed (R2a blocker); macOS и реальные runtime NOT VERIFIED.
+- [R1 Core/SDK implementation plan](docs/superpowers/plans/2026-11-30-r1-core-contracts.md) и [R2 Environment implementation plan](docs/superpowers/plans/2026-11-30-r2-environment-connectors.md) — планы утверждены владельцем 2026-11-30. R1 реализован и объединён 2026-12-02: Linux/WSL 160 тестов, Windows native 112 переносимых тестов, Windows ACL — R2a, macOS VFS — отложено. Доказательства: [docs/reviews/2026-11-30-r1-evidence.md](docs/reviews/2026-11-30-r1-evidence.md). R2 реализован и объединён 2026-12-05: [docs/reviews/2026-12-02-r2-evidence.md](docs/reviews/2026-12-02-r2-evidence.md); реальные runtime/WSL/engine — NOT VERIFIED.
+- **R2 Environment Layer — merged в master** (`impl/r2-environment-layer`, squash `8599771`): scope/identity, local и WSL discovery, connector --stdio, Docker/Podman local-only inventory, Core API и doctor. Windows ACL/state реализованы; macOS, реальные runtime и live WSL E2E — NOT VERIFIED.
 - [docs/decisions.md](docs/decisions.md) — исторические решения v1, не глобальный стандарт для V2.
 
 **Принцип:** ни одна идея в SPEC/ROADMAP сама по себе не разрешает разработчику или агенту устанавливать движки, менять native sessions, запускать чужие контейнеры, удалять legacy код либо объединять PR. Это отдельные решения владельца.
