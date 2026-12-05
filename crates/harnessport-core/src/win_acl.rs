@@ -448,16 +448,11 @@ fn verify_ancestor_dacl(
             let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
             // Опасны generic-all/write, delete, delete-child, DACL/owner и
             // write-data/attributes: они дают контроль над entry state dir.
-            const WRITE_BITS: u32 = 0x1000_0000
-                | 0x4000_0000
-                | 0x2
-                | 0x4
-                | 0x10
-                | 0x100
-                | 0x40
-                | 0x1_0000
-                | 0x4_0000
-                | 0x8_0000;
+            // Create/add (0x2/0x4) не даёт контролировать существующий entry;
+            // опасны generic-all/write, delete, delete-child, DACL/owner,
+            // write-data/attributes.
+            const WRITE_BITS: u32 =
+                0x1000_0000 | 0x4000_0000 | 0x10 | 0x100 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000;
             if mask & WRITE_BITS == 0 {
                 continue;
             }
