@@ -460,7 +460,21 @@ fn verify_ancestor_dacl(
             }
             let sid = &bytes[header_len..header_len + sid_len];
             if !trusted.iter().any(|allowed| allowed.as_slice() == sid) {
-                return Err("write-ACE предка выдан недоверенному SID".to_string());
+                let mut text: *mut u16 = std::ptr::null_mut();
+                let ok = unsafe { ConvertSidToStringSidW(sid as *const _ as *mut _, &mut text) };
+                let name = if ok != 0 && !text.is_null() {
+                    let mut length = 0usize;
+                    while unsafe { *text.add(length) } != 0 {
+                        length += 1;
+                    }
+                    let slice = unsafe { std::slice::from_raw_parts(text, length) };
+                    let value = String::from_utf16_lossy(slice);
+                    unsafe { LocalFree(text as *mut _) };
+                    value
+                } else {
+                    "unknown".to_string()
+                };
+                return Err(format!("write-ACE предка выдан недоверенному SID {name}"));
             }
         }
         Ok(())
