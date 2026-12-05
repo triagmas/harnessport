@@ -605,9 +605,14 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
-        } else if let Err(error) =
+        } else if let Err(error) = {
+            eprintln!(
+                "DBG ancestor={} check={}",
+                ancestor.display(),
+                !trusted_boundary_contains(ancestor)
+            );
             verify_ancestor_owner(handle, ancestor, !trusted_boundary_contains(ancestor))
-        {
+        } {
             unsafe { CloseHandle(handle) };
             return Err(error);
         }
