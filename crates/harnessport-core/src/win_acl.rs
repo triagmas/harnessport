@@ -440,6 +440,7 @@ fn verify_ancestor_dacl(
             return Err("DACL предка отсутствует".to_string());
         }
         let count = unsafe { (*dacl).AceCount } as usize;
+        eprintln!("DBG dacl ancestor={} count={}", ancestor.display(), count);
         for index in 0..count {
             let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
             if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 || ace.is_null() {
