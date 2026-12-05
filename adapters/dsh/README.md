@@ -12,3 +12,7 @@
 
 Запуск: `node index.mjs` (stdio). Конфиг: `HARNESSPORT_DSH_BIN`,
 `HARNESSPORT_DSH_PROFILE`, `HARNESSPORT_DSH_CWD`, `HARNESSPORT_DSH_WEB_BASE`.
+
+Windows: `HARNESSPORT_DSH_BIN` должен указывать на native `.exe` (или на `dsh`
+из PATH). npm-шимы `.cmd`/`.bat` не поддержаны — адаптер возвращает typed
+`UNSUPPORTED` до spawn, а не EINVAL/EFTYPE.

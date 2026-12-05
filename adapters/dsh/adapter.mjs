@@ -110,7 +110,7 @@ export class DshAdapter {
       {
         name: 'session.send',
         supported: sdkReady || Boolean(this.#web),
-        reason: sdkReady || this.#web ? null : 'dsh не найден: укажите HARNESSPORT_DSH_BIN',
+        reason: sdkReady || this.#web ? null : this.#sdk?.unavailableReason?.() ?? 'dsh не найден: укажите HARNESSPORT_DSH_BIN',
         limits: null,
       },
     ]

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DshSdkTransport } from '../transports/sdk.mjs'
+import { DshSdkTransport, resolveSdkBin, validateSdkBin } from '../transports/sdk.mjs'
 
 const FAKE = `#!/usr/bin/env node
 import { createInterface } from 'node:readline'
@@ -37,5 +37,39 @@ test('SDK transport initializes and prompts without real dsh', async () => {
       // Windows: дочерний процесс может ещё держать каталог; профиль теста
       // одноразовый, поэтому EPERM на очистке не должен валить тест.
     }
+  }
+})
+
+test('Windows .cmd/.bat shim is rejected before spawn', () => {
+  assert.throws(() => validateSdkBin('C:\\tools\\dsh.cmd', 'win32'), /native dsh\.exe/)
+  assert.throws(() => validateSdkBin('dsh.bat', 'win32'), /native dsh\.exe/)
+  assert.equal(validateSdkBin('C:\\tools\\dsh.exe', 'win32'), 'C:\\tools\\dsh.exe')
+  assert.equal(validateSdkBin('/usr/bin/dsh', 'linux'), '/usr/bin/dsh')
+})
+
+test('transport with shim reports unavailable instead of EINVAL', async () => {
+  const transport = new DshSdkTransport({ bin: 'C:\\tools\\dsh.cmd' })
+  if (process.platform === 'win32') {
+    assert.equal(transport.available(), false)
+    assert.match(transport.unavailableReason(), /native dsh\.exe/)
+    await assert.rejects(() => transport.prompt({ native_session_id: 'x' }, 'hi'), /native dsh\.exe/)
+  }
+})
+
+test('resolveSdkBin: PATH без dsh даёт typed UNSUPPORTED', () => {
+  assert.throws(() => resolveSdkBin('dsh', 'linux', { PATH: '/nonexistent' }), /HARNESSPORT_DSH_BIN/)
+  const dir = mkdtempSync(join(tmpdir(), 'hp-dsh-path-'))
+  try {
+    writeFileSync(join(dir, 'dsh'), '#!/bin/sh\n')
+    assert.equal(resolveSdkBin('dsh', 'linux', { PATH: dir }), join(dir, 'dsh'))
+    const winDir = mkdtempSync(join(tmpdir(), 'hp-dsh-win-'))
+    try {
+      writeFileSync(join(winDir, 'dsh.cmd'), '@echo off\n')
+      assert.throws(() => resolveSdkBin('dsh', 'win32', { PATH: winDir }), /native dsh\.exe/)
+    } finally {
+      rmSync(winDir, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

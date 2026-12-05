@@ -1,8 +1,47 @@
 // SDK stdio транспорт: переиспользует вендоренный JsonRpcLineTransport и
 // lifecycle dsh.mjs. Нативный dsh не запускается при discovery.
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, existsSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { DshProcess } from '../../../daemon/src/dsh.mjs'
 import { AdapterError } from '../adapter.mjs'
+
+/**
+ * Разрешает bin в путь: явный путь или поиск по PATH. Windows .cmd/.bat шимы
+ * не спавнятся без shell — fail-closed с подсказкой про native .exe.
+ */
+export function resolveSdkBin(bin, platform = process.platform, env = process.env) {
+  const hasPath = bin.includes('/') || bin.includes('\\') || isAbsolute(bin)
+  if (hasPath) {
+    if (!existsSync(bin)) {
+      throw new AdapterError('UNSUPPORTED', `dsh не найден: ${bin}`)
+    }
+    return validateSdkBin(bin, platform)
+  }
+  const extensions = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : ['']
+  for (const directory of (env.PATH ?? '').split(delimiter)) {
+    if (!directory) continue
+    for (const extension of extensions) {
+      const candidate = join(directory, bin + extension)
+      if (!existsSync(candidate)) continue
+      return validateSdkBin(candidate, platform)
+    }
+  }
+  throw new AdapterError(
+    'UNSUPPORTED',
+    `dsh не найден в PATH: укажите HARNESSPORT_DSH_BIN (native executable)`,
+  )
+}
+
+/** Windows npm-шим (.cmd/.bat) нельзя спавнить без shell: fail-closed. */
+export function validateSdkBin(bin, platform = process.platform) {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
+    throw new AdapterError(
+      'UNSUPPORTED',
+      'Windows .cmd/.bat shim не поддержан: укажите native dsh.exe в HARNESSPORT_DSH_BIN',
+    )
+  }
+  return bin
+}
 
 export class DshSdkTransport {
   #process = null
@@ -12,13 +51,24 @@ export class DshSdkTransport {
   constructor({ bin = 'dsh', binArgs = [], profile = 'harnessport', cwd = process.cwd(), gatewayKey = 'adapter', model = null } = {}) {
     this.bin = bin
     this.binArgs = binArgs
+    this.binError = null
+    try {
+      this.bin = resolveSdkBin(bin)
+    } catch (error) {
+      this.binError = error
+    }
     this.profile = profile
     this.cwd = cwd
     this.gatewayKey = gatewayKey
     this.#model = model
   }
 
+  unavailableReason() {
+    return this.binError?.message ?? null
+  }
+
   available() {
+    if (this.binError) return false
     try {
       if (this.bin.includes('/') || this.bin.includes('\\')) accessSync(this.bin, constants.X_OK)
       else return true
@@ -33,6 +83,7 @@ export class DshSdkTransport {
   }
 
   async ensure() {
+    if (this.binError) throw this.binError
     if (this.#process) return this.#process
     const process = new DshProcess({
       bin: this.bin,
