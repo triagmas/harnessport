@@ -141,6 +141,22 @@ fn core_state_with_environment(directory: &std::path::Path) -> harnessport_core:
     state
 }
 
+#[cfg(windows)]
+fn core_state_with_environment(directory: &std::path::Path) -> harnessport_core::api::CoreState {
+    let state = harnessport_core::api::CoreState::new(directory).expect("state");
+    state.set_inventory(harnessport_core::api::InventorySnapshot {
+        environments: vec![harnessport_protocol::identity::EnvironmentDescriptor {
+            id: harnessport_protocol::identity::EnvironmentId::new("env-test").expect("id"),
+            host_os: harnessport_protocol::identity::HostOs::Windows,
+            kind: harnessport_protocol::identity::EnvironmentKind::Host,
+            locator: "host://windows-test".to_string(),
+            state: harnessport_protocol::identity::EnvironmentState::Online,
+        }],
+        runtimes: harnessport_runtimes::RuntimeInventory::default(),
+    });
+    state
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn production_connect_runs_real_helper_handshake() {
@@ -847,7 +863,6 @@ async fn http_crash_cleanup_preserves_replacement_session() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn native_loopback_smoke_over_real_socket() {
     let directory =
