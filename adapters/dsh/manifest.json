@@ -1,0 +1,9 @@
+{
+  "id": "harnessport-dsh",
+  "kind": "engine-adapter",
+  "version": "0.1.0",
+  "sdk_api": "1",
+  "engine": "dsh",
+  "entry": ["node", "index.mjs"],
+  "permissions": ["session.read", "session.watch", "session.send"]
+}
