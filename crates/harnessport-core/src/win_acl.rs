@@ -444,8 +444,10 @@ fn verify_ancestor_dacl(
                 continue;
             }
             let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            const WRITE_BITS: u32 =
-                0x4000_0000 | 0x2 | 0x4 | 0x10 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000;
+            // Создание файлов/подкаталогов в предке не даёт контролировать
+            // state dir (handles без FILE_SHARE_DELETE блокируют подмену);
+            // опасны write-data/delete/DACL/owner.
+            const WRITE_BITS: u32 = 0x4000_0000 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000;
             if mask & WRITE_BITS == 0 {
                 continue;
             }
