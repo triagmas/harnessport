@@ -20,9 +20,15 @@ rl.on('line', line => {
 
 test('SDK transport initializes and prompts without real dsh', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hp-dsh-sdk-'))
-  const bin = join(dir, 'fake-dsh.mjs')
-  writeFileSync(bin, FAKE)
-  chmodSync(bin, 0o755)
+  const script = join(dir, 'fake-dsh.mjs')
+  writeFileSync(script, FAKE)
+  chmodSync(script, 0o755)
+  let bin = script
+  if (process.platform === 'win32') {
+    // Windows не запускает .mjs по shebang: нужен cmd-wrapper.
+    bin = join(dir, 'fake-dsh.cmd')
+    writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+  }
   const transport = new DshSdkTransport({ bin, cwd: dir })
   try {
     const result = await transport.prompt({ native_session_id: 'native-1' }, 'hi')
