@@ -532,7 +532,11 @@ fn verify_ancestor_owner(
             trusted.push(sid_from_string(text)?);
         }
         if trusted.iter().any(|sid| sid == &actual) {
-            verify_ancestor_dacl(handle, &trusted, ancestor)?;
+            // Корень тома — граница ОС: его ACL задаёт система, write-ACE
+            // здесь не признак подмены (handles всё равно блокируют rename).
+            if ancestor.parent().is_some() {
+                verify_ancestor_dacl(handle, &trusted, ancestor)?;
+            }
             return Ok(());
         }
         Err("предок state dir принадлежит недоверенному owner".to_string())
