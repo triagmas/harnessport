@@ -726,3 +726,123 @@ async fn http_scoped_request_and_crash_reconnect() {
         .await;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http_crash_cleanup_preserves_replacement_session() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-replace-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    // A: отвечает на initialize, затем падает после запроса (без ответа).
+    let helper_a = http_helper_script(
+        &directory,
+        "slow-crash",
+        "#!/bin/sh\nread line\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\"}}\\n'\nread line\nsleep 2\nexit 0\n",
+    );
+    let helper_b = http_helper_script(
+        &directory,
+        "replacement",
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"1\"}}\\n';;\n    *environment.info*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"connector\":\"B\"}}\\n';;\n  esac\ndone\n",
+    );
+    let state = core_state_with_environment(&directory.join("state"));
+    let token = std::fs::read_to_string(directory.join("state").join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let router = harnessportd::daemon_router(state.clone(), vec![directory.clone()], false);
+    let auth = format!("Bearer {token}");
+    let post = move |path: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("authorization", auth.clone())
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    };
+
+    let connected = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/connect",
+            serde_json::json!({"helper": helper_a.to_string_lossy()}),
+        ))
+        .await
+        .expect("connect A");
+    assert_eq!(connected.status(), StatusCode::OK);
+
+    let request_router = router.clone();
+    let request_post = post.clone();
+    let request = tokio::spawn(async move {
+        request_router
+            .oneshot(request_post(
+                "/v1/environments/env-test/request",
+                serde_json::json!({"method": "environment.info"}),
+            ))
+            .await
+            .expect("request A")
+            .status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let disconnect_router = router.clone();
+    let disconnect_post = post.clone();
+    let disconnect = tokio::spawn(async move {
+        disconnect_router
+            .oneshot(disconnect_post(
+                "/v1/environments/env-test/disconnect",
+                serde_json::json!({}),
+            ))
+            .await
+            .expect("disconnect A")
+            .status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let replacement = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/connect",
+            serde_json::json!({"helper": helper_b.to_string_lossy()}),
+        ))
+        .await
+        .expect("connect B");
+    assert_eq!(replacement.status(), StatusCode::OK, "B подключился");
+
+    assert_eq!(
+        request.await.expect("join request"),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        disconnect.await.expect("join disconnect"),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(state.connectors.len(), 1, "B не удалён stale cleanup");
+
+    let alive = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/request",
+            serde_json::json!({"method": "environment.info"}),
+        ))
+        .await
+        .expect("request B");
+    assert_eq!(alive.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(alive.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["result"]["connector"], "B");
+    let _ = router
+        .clone()
+        .oneshot(post(
+            "/v1/environments/env-test/disconnect",
+            serde_json::json!({}),
+        ))
+        .await;
+    let _ = std::fs::remove_dir_all(&directory);
+}
