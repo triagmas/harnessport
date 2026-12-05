@@ -31,6 +31,11 @@ test('SDK transport initializes and prompts without real dsh', async () => {
     assert.equal(transport.available(), true)
   } finally {
     await transport.stop()
-    rmSync(dir, { recursive: true, force: true })
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    } catch {
+      // Windows: дочерний процесс может ещё держать каталог; профиль теста
+      // одноразовый, поэтому EPERM на очистке не должен валить тест.
+    }
   }
 })
