@@ -28,7 +28,8 @@ export class DshProcess {
   #notificationHandler
   #requestHandler
 
-  constructor({ profile = 'harnessport', provider = 'commandcode', model = 'deepseek/deepseek-v4.1-flash', cwd = process.cwd(), gatewayKey = 'daemon', log = console.log } = {}) {
+  constructor({ bin = 'dsh', profile = 'harnessport', provider = 'commandcode', model = 'deepseek/deepseek-v4.1-flash', cwd = process.cwd(), gatewayKey = 'daemon', log = console.log } = {}) {
+    this.bin = bin
     this.profile = profile
     this.provider = provider
     this.model = model
@@ -40,7 +41,7 @@ export class DshProcess {
   get pid() { return this.#child?.pid }
 
   start() {
-    this.#child = spawn('dsh', ['--profile', this.profile], {
+    this.#child = spawn(this.bin, ['--profile', this.profile], {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'inherit'],
       // Ключ генерируется демоном на запуск: ребёнок знает его, и только он.
