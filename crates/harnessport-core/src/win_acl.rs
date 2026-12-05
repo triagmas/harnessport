@@ -11,12 +11,13 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
@@ -386,6 +387,68 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
     }
 }
 
+/// Разбирает строковый SID (например, S-1-5-18) в байты.
+fn sid_from_string(text: &str) -> Result<Vec<u8>, String> {
+    let wide_text = wide(OsStr::new(text));
+    let mut pointer: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: строка NUL-terminated, память освобождается LocalFree.
+    let ok = unsafe { ConvertStringSidToSidW(wide_text.as_ptr(), &mut pointer) };
+    if ok == 0 || pointer.is_null() {
+        return Err(format!("ConvertStringSidToSidW({text})"));
+    }
+    let length = unsafe { GetLengthSid(pointer) } as usize;
+    // SAFETY: SID валиден, длина получена из API.
+    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) }.to_vec();
+    unsafe { LocalFree(pointer) };
+    Ok(bytes)
+}
+
+/// Граница доверия: предок либо принадлежит текущему пользователю, либо
+/// системному SID (SYSTEM/Administrators/TrustedInstaller). Иначе fail-closed.
+fn verify_ancestor_owner(handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+    let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: handle валиден; дескриптор освобождается LocalFree.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!("GetSecurityInfo(ancestor owner): {status}"));
+    }
+    let result = (|| {
+        if owner.is_null() {
+            return Err("owner предка отсутствует".to_string());
+        }
+        let current = current_user_sid()?;
+        let actual = sid_bytes(owner);
+        if actual == current {
+            return Ok(());
+        }
+        for text in [
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        ] {
+            if actual == sid_from_string(text)? {
+                return Ok(());
+            }
+        }
+        Err("предок state dir принадлежит недоверенному owner".to_string())
+    })();
+    // SAFETY: дескриптор выделен GetSecurityInfo.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
 /// Удерживает state dir и всех существующих предков без FILE_SHARE_DELETE.
 /// Пока живы handles, rename/delete любого элемента цепочки заблокирован.
 pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
@@ -413,6 +476,9 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
+        } else if let Err(error) = verify_ancestor_owner(handle) {
+            unsafe { CloseHandle(handle) };
+            return Err(error);
         }
         guards.push(FileGuard(handle));
     }

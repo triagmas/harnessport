@@ -846,3 +846,51 @@ async fn http_crash_cleanup_preserves_replacement_session() {
         .await;
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_loopback_smoke_over_real_socket() {
+    let directory =
+        std::env::temp_dir().join(format!("harnessport-r2-loopback-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let state = core_state_with_environment(&directory.join("state"));
+    let token = std::fs::read_to_string(directory.join("state").join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let router = harnessportd::daemon_router(state.clone(), vec![directory.clone()], false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve");
+    });
+
+    async fn get(address: std::net::SocketAddr, path: &str, auth: Option<&str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let authorization = auth
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("read");
+        response
+    }
+
+    let health = get(address, "/v1/health", None).await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let unauthorized = get(address, "/v1/environments", None).await;
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    let authorized = get(address, "/v1/environments", Some(&token)).await;
+    assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&directory);
+}
