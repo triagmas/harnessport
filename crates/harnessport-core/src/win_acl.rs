@@ -387,6 +387,14 @@ pub fn open_verified_dir(path: &Path) -> Result<FileGuard, String> {
     }
 }
 
+/// Граница доверия — корень профиля пользователя: выше него ACL задаёт ОС.
+fn trusted_boundary_contains(ancestor: &Path) -> bool {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|profile| profile.starts_with(ancestor))
+        .unwrap_or(false)
+}
+
 /// Разбирает строковый SID (например, S-1-5-18) в байты.
 fn sid_from_string(text: &str) -> Result<Vec<u8>, String> {
     let wide_text = wide(OsStr::new(text));
@@ -519,6 +527,7 @@ fn verify_ancestor_dacl(
 fn verify_ancestor_owner(
     handle: windows_sys::Win32::Foundation::HANDLE,
     ancestor: &Path,
+    check_dacl: bool,
 ) -> Result<(), String> {
     let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -556,7 +565,9 @@ fn verify_ancestor_owner(
             trusted.push(sid_from_string(text)?);
         }
         if trusted.iter().any(|sid| sid == &actual) {
-            verify_ancestor_dacl(handle, &trusted, ancestor)?;
+            if check_dacl {
+                verify_ancestor_dacl(handle, &trusted, ancestor)?;
+            }
             return Ok(());
         }
         Err("предок state dir принадлежит недоверенному owner".to_string())
@@ -593,7 +604,9 @@ pub fn hold_ancestor_chain(state_dir: &Path) -> Result<Vec<FileGuard>, String> {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
-        } else if let Err(error) = verify_ancestor_owner(handle, ancestor) {
+        } else if let Err(error) =
+            verify_ancestor_owner(handle, ancestor, !trusted_boundary_contains(ancestor))
+        {
             unsafe { CloseHandle(handle) };
             return Err(error);
         }
