@@ -123,10 +123,13 @@ async fn request_route(
     }
     let environment_id =
         EnvironmentId::new(id).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-    if !body.method.starts_with("environment.") {
+    if !matches!(
+        body.method.as_str(),
+        "environment.info" | "environment.probe"
+    ) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "method вне environment scope".to_string(),
+            "method вне scoped allowlist environment.info|environment.probe".to_string(),
         ));
     }
     let session = state
