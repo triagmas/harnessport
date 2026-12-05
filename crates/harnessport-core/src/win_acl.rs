@@ -440,28 +440,57 @@ fn verify_ancestor_dacl(
             let header = unsafe { &*(ace as *const ACE_HEADER) };
             let bytes =
                 unsafe { std::slice::from_raw_parts(ace as *const u8, header.AceSize as usize) };
-            // deny ACE не выдаёт доступ.
-            if bytes[0] != 0 {
+            // Проверяются все разрешающие типы; deny не выдаёт доступ.
+            let allowed_type = matches!(bytes[0], 0 | 5 | 9 | 11);
+            if !allowed_type {
                 continue;
             }
             let mask = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            // Создание файлов/подкаталогов в предке не даёт контролировать
-            // state dir (handles без FILE_SHARE_DELETE блокируют подмену);
-            // опасны write-data/delete/DACL/owner.
-            const WRITE_BITS: u32 = 0x4000_0000 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000;
+            // Опасны generic-all/write, delete, delete-child, DACL/owner и
+            // write-data/attributes: они дают контроль над entry state dir.
+            const WRITE_BITS: u32 = 0x1000_0000
+                | 0x4000_0000
+                | 0x2
+                | 0x4
+                | 0x10
+                | 0x100
+                | 0x40
+                | 0x1_0000
+                | 0x4_0000
+                | 0x8_0000;
             if mask & WRITE_BITS == 0 {
                 continue;
             }
-            let header_len = std::mem::size_of::<ACE_HEADER>() + 4;
-            if bytes.len() < header_len + 8 {
+            let base = std::mem::size_of::<ACE_HEADER>() + 4;
+            if bytes.len() < base + 8 {
                 return Err("ACE предка короче минимального".to_string());
             }
-            let sid_count = bytes[header_len + 1] as usize;
-            let sid_len = 8 + sid_count * 4;
-            if header_len + sid_len > bytes.len() {
+            // Object ACE: после mask идёт flags + optional GUID'ы.
+            let mut sid_offset = base;
+            if matches!(bytes[0], 5 | 11) {
+                let flags = u32::from_le_bytes([
+                    bytes[base],
+                    bytes[base + 1],
+                    bytes[base + 2],
+                    bytes[base + 3],
+                ]);
+                sid_offset += 4;
+                if flags & 0x1 != 0 {
+                    sid_offset += 16;
+                }
+                if flags & 0x2 != 0 {
+                    sid_offset += 16;
+                }
+            }
+            if bytes.len() < sid_offset + 8 {
                 return Err("SID предка выходит за границы ACE".to_string());
             }
-            let sid = &bytes[header_len..header_len + sid_len];
+            let sid_count = bytes[sid_offset + 1] as usize;
+            let sid_len = 8 + sid_count * 4;
+            if sid_offset + sid_len > bytes.len() {
+                return Err("SID предка выходит за границы ACE".to_string());
+            }
+            let sid = &bytes[sid_offset..sid_offset + sid_len];
             if !trusted.iter().any(|allowed| allowed.as_slice() == sid) {
                 let mut text: *mut u16 = std::ptr::null_mut();
                 let ok = unsafe { ConvertSidToStringSidW(sid as *const _ as *mut _, &mut text) };
@@ -532,11 +561,7 @@ fn verify_ancestor_owner(
             trusted.push(sid_from_string(text)?);
         }
         if trusted.iter().any(|sid| sid == &actual) {
-            // Корень тома — граница ОС: его ACL задаёт система, write-ACE
-            // здесь не признак подмены (handles всё равно блокируют rename).
-            if ancestor.parent().is_some() {
-                verify_ancestor_dacl(handle, &trusted, ancestor)?;
-            }
+            verify_ancestor_dacl(handle, &trusted, ancestor)?;
             return Ok(());
         }
         Err("предок state dir принадлежит недоверенному owner".to_string())

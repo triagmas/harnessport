@@ -2,9 +2,21 @@
 
 #![cfg(windows)]
 
+/// Доверенная цепочка: профиль пользователя, не F:\ с Authenticated Users(M).
+fn test_root() -> std::path::PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AppData")
+        .join("Local")
+        .join("Temp");
+    std::fs::create_dir_all(&base).expect("trusted temp");
+    base
+}
+
 #[test]
 fn secure_core_state_creates_owner_only_token() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = test_root().join(format!(
         "harnessport-win-secure-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -25,7 +37,7 @@ fn secure_core_state_creates_owner_only_token() {
 
 #[test]
 fn existing_insecure_token_is_rejected() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = test_root().join(format!(
         "harnessport-win-insecure-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -43,7 +55,7 @@ fn existing_insecure_token_is_rejected() {
 
 #[test]
 fn state_dir_rename_blocked_while_core_runs() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = test_root().join(format!(
         "harnessport-win-swap-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -64,7 +76,7 @@ fn state_dir_rename_blocked_while_core_runs() {
 
 #[test]
 fn intermediate_ancestor_rename_blocked_while_core_runs() {
-    let base = std::env::temp_dir().join(format!(
+    let base = test_root().join(format!(
         "harnessport-win-chain-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -86,7 +98,7 @@ fn intermediate_ancestor_rename_blocked_while_core_runs() {
 
 #[test]
 fn insecure_state_dacl_is_rejected_before_registry_exists() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = test_root().join(format!(
         "harnessport-win-dacl-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -109,7 +121,7 @@ fn insecure_state_dacl_is_rejected_before_registry_exists() {
 #[cfg(windows)]
 #[test]
 fn insecure_rollback_journal_is_rejected_before_open() {
-    let directory = std::env::temp_dir().join(format!(
+    let directory = test_root().join(format!(
         "harnessport-win-journal-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -138,4 +150,31 @@ fn insecure_rollback_journal_is_rejected_before_open() {
         "ожидалась ошибка journal: {error}"
     );
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn ancestor_write_ace_for_authenticated_users_is_rejected() {
+    let parent = test_root().join(format!(
+        "harnessport-win-unsafe-parent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("время")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&parent).expect("parent");
+    let status = std::process::Command::new("icacls")
+        .arg(&parent)
+        .args(["/grant", "*S-1-5-11:(OI)(CI)(M)"])
+        .status()
+        .expect("icacls");
+    assert!(status.success(), "icacls");
+    let error = harnessport_core::api::CoreState::new(&parent.join("state"))
+        .expect_err("write-ACE Authenticated Users должен отклоняться");
+    assert!(
+        error.message.contains("write-ACE"),
+        "ожидалась ошибка write-ACE: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&parent);
 }
