@@ -102,20 +102,32 @@ export class PiSessionSource {
 
   async list() {
     this.#assertReady()
-    // listAll(dir) читает только .jsonl в самом dir; штатный root содержит
-    // подкаталоги проектов, поэтому обходим и их (только чтение).
-    let infos = await this.#sdk.SessionManager.listAll(this.#root)
-    if ((infos ?? []).length === 0) {
-      const collected = []
-      for (const entry of readdirSync(this.#root, { withFileTypes: true })) {
-        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
-        try {
-          collected.push(...await this.#sdk.SessionManager.listAll(`${this.#root}/${entry.name}`))
-        } catch {
-          // Битый/недоступный проект пропускаем: discovery не должен падать целиком.
-        }
+    const root = this.#realRoot
+    const entries = readdirSync(root, { withFileTypes: true })
+    const jsonl = entries.filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
+    let infos = []
+    // Прямые .jsonl в корне читаем только если каждый канонически внутри root.
+    if (jsonl.length > 0 && jsonl.every(entry => this.#contained(join(root, entry.name)))) {
+      infos.push(...await this.#sdk.SessionManager.listAll(root))
+    }
+    // Проектные подкаталоги: канонизируем ДО вызова SDK и skip-аем симлинки
+    // наружу; каталог с симлинк-файлом наружу не читаем вовсе (fail-closed).
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+      const path = join(root, entry.name)
+      let real
+      try { real = realpathSync(path) } catch { continue }
+      if (!this.#contained(real)) continue
+      let files
+      try { files = readdirSync(real, { withFileTypes: true }) } catch { continue }
+      const unsafe = files.some(file => file.name.endsWith('.jsonl')
+        && (!file.isFile() || !this.#contained(join(real, file.name))))
+      if (unsafe) continue
+      try {
+        infos.push(...await this.#sdk.SessionManager.listAll(real))
+      } catch {
+        // Битый/недоступный проект пропускаем: discovery не должен падать целиком.
       }
-      infos = collected
     }
     return (infos ?? []).filter(info => typeof info?.path === 'string' && this.#contained(info.path))
   }

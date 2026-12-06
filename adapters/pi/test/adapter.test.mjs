@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
@@ -125,4 +125,38 @@ test('missing root fail-closed с NOT_INSTALLED, detect честный', async (
     () => adapter.listSessions({}, { environment_id: ENV }),
     error => error.code === 'NOT_INSTALLED',
   )
+})
+
+test('discovery не читает симлинки наружу: canonical path до SDK', async t => {
+  const root = makeRoot()
+  const outside = mkdtempSync(join(tmpdir(), 'hp-pi-outside-'))
+  writeFileSync(join(outside, 'outside.jsonl'),
+    JSON.stringify({ type: 'session', version: 3, id: 'session-outside', timestamp: '2026-01-03T00:00:00.000Z', cwd: '/outside' }) + '\n'
+    + JSON.stringify({ type: 'message', id: 'o1', parentId: null, timestamp: '2026-01-03T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'secret' }] } }) + '\n')
+  try {
+    symlinkSync(outside, join(root, '--outside--'), 'dir')
+    symlinkSync(join(outside, 'outside.jsonl'), join(root, '--proj--', 'linked-outside.jsonl'))
+  } catch (error) {
+    t.skip(`symlink недоступен: ${error.code}`)
+    rmSync(root, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+    return
+  }
+  const calls = []
+  class RecordingSessionManager extends sdk.SessionManager {
+    static async listAll(dir) { calls.push(dir); return super.listAll(dir) }
+  }
+  const adapter = createAdapter({
+    sessionsRoot: root,
+    installationId: INSTALL,
+    sdk: { SessionManager: RecordingSessionManager, buildSessionContext: sdk.buildSessionContext },
+  })
+  const result = await adapter.listSessions({}, { environment_id: ENV })
+  assert.ok(!result.sessions.some(item => item.native_session_id === 'session-outside'))
+  const outsideReal = realpathSync(outside)
+  assert.ok(!calls.some(dir => realpathSync(dir) === outsideReal), 'SDK не должен получать каталог наружу')
+  // Каталог с симлинк-файлом наружу не читается целиком (fail-closed).
+  assert.ok(!calls.some(dir => dir.endsWith('--proj--')), 'проект с symlink-файлом наружу не читается')
+  rmSync(root, { recursive: true, force: true })
+  rmSync(outside, { recursive: true, force: true })
 })
