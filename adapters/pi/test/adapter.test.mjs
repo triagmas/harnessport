@@ -264,3 +264,15 @@ test('oversized JSONL не попадает в discovery', async () => {
   assert.ok(!result.sessions.some(item => item.native_session_id === 'huge'))
   rmSync(root, { recursive: true, force: true })
 })
+
+test('watchSession сохраняет INCOMPATIBLE_VERSION для старого файла', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hp-pi-old-watch-'))
+  const project = join(root, '--proj--'); mkdirSync(project)
+  writeFileSync(join(project, 'old.jsonl'), JSON.stringify({ type: 'session', version: 2, id: 'old', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/old' }) + '\n')
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.watchSession({ sessionRef: ref('old') }, { environment_id: ENV }),
+    error => error.code === 'INCOMPATIBLE_VERSION',
+  )
+  rmSync(root, { recursive: true, force: true })
+})

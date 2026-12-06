@@ -201,9 +201,7 @@ export class PiAdapter {
     try {
       data = await source.entries(ref.native_session_id)
     } catch (error) {
-      const code = error.code === 'SESSION_NOT_FOUND' ? 'SESSION_NOT_FOUND'
-        : error.code === 'NOT_INSTALLED' ? 'NOT_INSTALLED' : 'ENGINE_ERROR'
-      fail(code, error.message)
+      fail(error.code ?? 'ENGINE_ERROR', error.message)
     }
     const result = {
       ...normalizeWatch({
