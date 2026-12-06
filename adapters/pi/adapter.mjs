@@ -28,37 +28,62 @@ function requireScope(scope) {
   return environmentId
 }
 
-function requireRef(params, scope, installationId) {
+function requireRef(params, scope, adapter) {
   const ref = params?.sessionRef
   if (!ref || typeof ref !== 'object') fail('ENGINE_ERROR', 'sessionRef обязателен')
-  const environmentId = requireScope(scope)
+  const environmentId = adapter.binding(scope)
   if (ref.installation?.engine_id !== ENGINE_ID) fail('ENGINE_ERROR', 'sessionRef.engine_id должен быть pi')
-  if (ref.installation?.environment_id !== environmentId) {
-    fail('PERMISSION_REQUIRED', 'sessionRef вне scope.environment_id')
-  }
-  if (ref.installation?.installation_id !== installationId) {
-    fail('PERMISSION_REQUIRED', 'sessionRef вне installation scope')
-  }
+  if (ref.installation?.environment_id !== environmentId) fail('PERMISSION_REQUIRED', 'sessionRef вне trusted environment')
+  if (ref.installation?.installation_id !== adapter.installation) fail('PERMISSION_REQUIRED', 'sessionRef вне installation scope')
   if (typeof ref.native_session_id !== 'string' || ref.native_session_id.length === 0) {
     fail('ENGINE_ERROR', 'sessionRef.native_session_id обязателен')
+  }
+  if (scope.session_ref !== undefined) {
+    const scoped = scope.session_ref
+    if (scoped?.native_session_id !== ref.native_session_id
+      || scoped?.installation?.environment_id !== environmentId
+      || scoped?.installation?.installation_id !== adapter.installation
+      || scoped?.installation?.engine_id !== ENGINE_ID) {
+      fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef')
+    }
   }
   return ref
 }
 
 export class PiAdapter {
   #sessionsRoot
+  #environmentId
   #installationId
   #sdkState = null
   #source = null
 
-  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null } = {}) {
+  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null } = {}) {
     if (typeof sessionsRoot !== 'string' || sessionsRoot.length === 0) {
       fail('ENGINE_ERROR', 'sessionsRoot обязателен')
     }
     this.#sessionsRoot = resolve(sessionsRoot)
+    this.#environmentId = environmentId
     this.#installationId = installationId
     this.#sdkState = sdk
   }
+
+  #requireBinding(scope) {
+    if (typeof this.#environmentId !== 'string' || this.#environmentId.length === 0) {
+      fail('NOT_INSTALLED', 'Pi environment binding не сконфигурирован (HARNESSPORT_PI_ENVIRONMENT)')
+    }
+    const environmentId = scope?.environment_id
+    if (environmentId !== this.#environmentId) {
+      fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует trusted Pi binding')
+    }
+    if (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId) {
+      fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует Pi installation')
+    }
+    return environmentId
+  }
+
+  binding(scope) { return this.#requireBinding(scope) }
+
+  get installation() { return this.#installationId }
 
   async #ensureSdk() {
     if (this.#sdkState) {
@@ -95,55 +120,59 @@ export class PiAdapter {
   }
 
   async detect(scope) {
-    const environmentId = requireScope(scope)
-    const capabilities = [
-      { name: 'session.read', supported: false, reason: 'Pi SDK не найден', limits: null },
-      { name: 'session.watch', supported: false, reason: 'Pi SDK не найден', limits: null },
-      { name: 'session.send', supported: false, reason: 'read-only: native prompt не поддержан', limits: null },
-    ]
+    let environmentId
+    try {
+      environmentId = this.#requireBinding(scope)
+    } catch (error) {
+      if (error.code === 'PERMISSION_REQUIRED') throw error
+      return []
+    }
+    const read = { name: 'session.read', supported: false, reason: 'Pi SDK/каталог недоступен', limits: null }
+    const watch = { name: 'session.watch', supported: false, reason: 'Pi SDK/каталог недоступен', limits: null }
     try {
       const source = await this.#ensureSource()
       await source.list()
-      capabilities[0] = { name: 'session.read', supported: true, reason: null, limits: null }
-      capabilities[1] = {
-        name: 'session.watch',
-        supported: true,
-        reason: null,
-        limits: { mode: 'file-snapshot', note: 'read-only JSONL poll, не live bridge' },
-      }
+      read.supported = true
+      read.reason = null
+      watch.supported = true
+      watch.reason = null
+      watch.limits = { mode: 'file-snapshot', note: 'bounded read-only JSONL poll, не live bridge', max_events: 1000 }
     } catch (error) {
-      capabilities[0].reason = error.message
-      capabilities[1].reason = error.message
+      read.reason = error.message
+      watch.reason = error.message
     }
-    return { capabilities, environment_id: environmentId, engine: ENGINE_ID, read_only: true }
+    return [
+      read,
+      watch,
+      { name: 'session.send', supported: false, reason: 'read-only: native prompt не поддержан', limits: null },
+    ]
   }
 
   async listSessions(params, scope) {
-    const environmentId = requireScope(scope)
+    const environmentId = this.binding(scope)
     const source = await this.#ensureSource()
     let raw
     try {
       raw = await source.list()
     } catch (error) {
-      fail(error.code === 'NOT_INSTALLED' ? 'NOT_INSTALLED' : 'ENGINE_ERROR', error.message)
+      fail(error.code ?? 'ENGINE_ERROR', error.message)
     }
     return {
       sessions: normalizeSessions(raw, { environmentId, installationId: this.#installationId }),
+      skipped: source.skipped?.() ?? null,
       source: 'pi',
       mode: 'read-only',
     }
   }
 
   async getHistory(params, scope) {
-    const ref = requireRef(params, scope, this.#installationId)
+    const ref = requireRef(params, scope, this)
     const source = await this.#ensureSource()
     let data
     try {
       data = await source.history(ref.native_session_id, { leafId: params.leafId ?? null })
     } catch (error) {
-      const code = error.code === 'SESSION_NOT_FOUND' ? 'SESSION_NOT_FOUND'
-        : error.code === 'NOT_INSTALLED' ? 'NOT_INSTALLED' : 'ENGINE_ERROR'
-      fail(code, error.message)
+      fail(error.code ?? 'ENGINE_ERROR', error.message)
     }
     return {
       ...buildHistory({
@@ -152,7 +181,7 @@ export class PiAdapter {
         leafId: data.leafId,
         contextMessages: data.contextMessages,
         installationId: this.#installationId,
-        environmentId: scope.environment_id,
+        environmentId: ref.installation.environment_id,
         nativeSessionId: ref.native_session_id,
         cwd: data.info?.cwd ?? null,
       }),
@@ -162,7 +191,7 @@ export class PiAdapter {
   }
 
   async watchSession(params, scope) {
-    const ref = requireRef(params, scope, this.#installationId)
+    const ref = requireRef(params, scope, this)
     const source = await this.#ensureSource()
     const maxEvents = Number.isInteger(params.maxEvents) && params.maxEvents > 0
       ? Math.min(params.maxEvents, 1000)
@@ -176,13 +205,13 @@ export class PiAdapter {
         : error.code === 'NOT_INSTALLED' ? 'NOT_INSTALLED' : 'ENGINE_ERROR'
       fail(code, error.message)
     }
-    return {
+    const result = {
       ...normalizeWatch({
         entries: data.entries,
         cursor,
         maxEvents,
         sessionRef: sessionRef({
-          environmentId: scope.environment_id,
+          environmentId: ref.installation.environment_id,
           installationId: this.#installationId,
           nativeSessionId: ref.native_session_id,
           projectId: data.info?.cwd ?? null,
@@ -192,10 +221,16 @@ export class PiAdapter {
       transport: 'file',
       session_ref: ref,
     }
+    if (result.gap) fail('CURSOR_GAP', 'cursor не найден в сессии: нужен reset/повторный список')
+    return result
   }
 
   async sendMessage() {
     fail('UNSUPPORTED', 'Pi adapter read-only: native prompt не поддержан в R4')
+  }
+
+  async resumeSession() {
+    fail('UNSUPPORTED', 'Pi adapter read-only: native resume не поддержан в R4')
   }
 
   async shutdown() {
@@ -210,6 +245,7 @@ export class PiAdapter {
       case 'getHistory': return this.getHistory(params, scope)
       case 'watchSession': return this.watchSession(params, scope)
       case 'sendMessage': return this.sendMessage(params, scope)
+      case 'resumeSession': return this.resumeSession(params, scope)
       case 'shutdown': return this.shutdown()
       default: fail('UNSUPPORTED', `неизвестный метод ${method}`)
     }

@@ -17,11 +17,13 @@
 | Переменная | Назначение | Default |
 |---|---|---|
 | `HARNESSPORT_PI_SESSIONS` | разрешённый корень сессий | `~/.pi/agent/sessions` |
+| `HARNESSPORT_PI_ENVIRONMENT` | trusted environment binding; без него чтение запрещено | — |
 | `HARNESSPORT_PI_INSTALLATION` | installation id | `pi` |
 | `HARNESSPORT_PI_SDK` | явный путь/пакет SDK | package import → `~/.local/lib/node_modules/.../dist/index.js` (Linux), `%APPDATA%\\npm\\...` (Windows) |
 
-Отсутствие SDK/корня → typed `NOT_INSTALLED`; несовместимый SDK →
-`INCOMPATIBLE_VERSION`; чужой scope → `PERMISSION_REQUIRED`.
+Отсутствие SDK/корня → typed `NOT_INSTALLED`; несовместимый SDK/версия
+сессии → `INCOMPATIBLE_VERSION`; чужой scope → `PERMISSION_REQUIRED`.
+Неизвестный cursor → `CURSOR_GAP`; неизвестный leaf → `SESSION_NOT_FOUND`.
 
 ## История и ветки
 
@@ -30,7 +32,11 @@
 `branches` (узлы с >1 child). Tool/thinking не выдаются за текст.
 
 `watchSession` — bounded read-only snapshot JSONL после `cursor` (entry id),
-не live bridge. `mode=file-snapshot`.
+не live bridge. `mode=file-snapshot`; неизвестный cursor → `CURSOR_GAP`.
+
+Discovery использует собственный bounded preflight (regular files, no symlinks,
+depth 3, 5000 files, 64 MiB/file); SDK `open` вызывается только после повторной
+проверки canonical path/identity/size. Пропуски видны в `skipped`.
 
 ## Ограничения
 

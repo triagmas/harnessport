@@ -111,9 +111,18 @@ export function buildHistory({ entries, tree, leafId, contextMessages, installat
 
 /** Снимок новых message-записей после cursor (read-only poll, не live bridge). */
 export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cwd }) {
-  const start = cursor
-    ? Math.max(0, entries.findIndex(entry => entry.id === cursor) + 1)
-    : 0
+  const index = cursor ? entries.findIndex(entry => entry.id === cursor) : -1
+  if (cursor && index < 0) {
+    return {
+      events: [],
+      cursor,
+      gap: 'CURSOR_GAP',
+      mode: 'file-snapshot',
+      incomplete: true,
+      cwd: cwd ?? null,
+    }
+  }
+  const start = cursor ? index + 1 : 0
   const events = []
   let last = cursor ?? null
   for (const entry of entries.slice(start)) {

@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
+import { LIMITS } from '../sdk.mjs'
 import { sdk } from './fixtures.mjs'
 
 const ENV = 'env-pi'
@@ -48,18 +49,19 @@ function ref(native = 'session-branch', env = ENV, installation = INSTALL) {
 
 test('listSessions нормализует только разрешённый корень', async () => {
   const root = makeRoot()
-  const adapter = createAdapter({ sdk, sessionsRoot: root, installationId: INSTALL })
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
   const result = await adapter.listSessions({}, { environment_id: ENV })
   assert.deepEqual(result.sessions.map(s => s.native_session_id).sort(), ['session-branch', 'session-two'])
   assert.ok(result.sessions.every(s => s.installation.engine_id === 'pi' && s.installation.environment_id === ENV))
   assert.ok(result.sessions.every(s => s.installation.installation_id === INSTALL))
   assert.equal(result.mode, 'read-only')
+  assert.ok(result.skipped.malformed >= 1, 'битый JSONL явно учтён, а не молча пропущен')
   rmSync(root, { recursive: true, force: true })
 })
 
 test('getHistory сохраняет ветки и выбранный leaf', async () => {
   const root = makeRoot()
-  const adapter = createAdapter({ sdk, sessionsRoot: root, installationId: INSTALL })
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
   const full = await adapter.getHistory({ sessionRef: ref() }, { environment_id: ENV })
   assert.equal(full.leaf_id, 'm4')
   assert.deepEqual(full.tree.map(node => node.id), ['mc', 'm1', 'm2', 'm3', 'm4'])
@@ -76,7 +78,7 @@ test('getHistory сохраняет ветки и выбранный leaf', asyn
 
 test('watchSession отдаёт bounded snapshot после cursor', async () => {
   const root = makeRoot()
-  const adapter = createAdapter({ sdk, sessionsRoot: root, installationId: INSTALL })
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
   const first = await adapter.watchSession(
     { sessionRef: ref(), cursor: 'm1', maxEvents: 10 },
     { environment_id: ENV },
@@ -97,7 +99,7 @@ test('watchSession отдаёт bounded snapshot после cursor', async () =>
 
 test('чужой scope и неизвестная сессия отклоняются typed error', async () => {
   const root = makeRoot()
-  const adapter = createAdapter({ sdk, sessionsRoot: root, installationId: INSTALL })
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
   await assert.rejects(
     () => adapter.getHistory({ sessionRef: ref('session-branch', 'env-other') }, { environment_id: ENV }),
     error => error.code === 'PERMISSION_REQUIRED',
@@ -118,9 +120,9 @@ test('чужой scope и неизвестная сессия отклоняют
 })
 
 test('missing root fail-closed с NOT_INSTALLED, detect честный', async () => {
-  const adapter = createAdapter({ sdk, sessionsRoot: join(tmpdir(), 'hp-pi-missing-does-not-exist') })
+  const adapter = createAdapter({ sdk, sessionsRoot: join(tmpdir(), 'hp-pi-missing-does-not-exist'), environmentId: ENV })
   const detect = await adapter.detect({ environment_id: ENV })
-  assert.equal(detect.capabilities.find(c => c.name === 'session.read').supported, false)
+  assert.equal(detect.find(c => c.name === 'session.read').supported, false)
   await assert.rejects(
     () => adapter.listSessions({}, { environment_id: ENV }),
     error => error.code === 'NOT_INSTALLED',
@@ -148,6 +150,7 @@ test('discovery не читает симлинки наружу: canonical path 
   }
   const adapter = createAdapter({
     sessionsRoot: root,
+    environmentId: ENV,
     installationId: INSTALL,
     sdk: { SessionManager: RecordingSessionManager, buildSessionContext: sdk.buildSessionContext },
   })
@@ -159,4 +162,105 @@ test('discovery не читает симлинки наружу: canonical path 
   assert.ok(!calls.some(dir => dir.endsWith('--proj--')), 'проект с symlink-файлом наружу не читается')
   rmSync(root, { recursive: true, force: true })
   rmSync(outside, { recursive: true, force: true })
+})
+
+test('root regular session не читает escaping root symlink', async t => {
+  const root = makeRoot()
+  writeFileSync(join(root, 'root-session.jsonl'),
+    JSON.stringify({ type: 'session', version: 3, id: 'root-ok', timestamp: '2026-01-04T00:00:00.000Z', cwd: '/root' }) + '\n'
+    + JSON.stringify(entry('r1', null, { role: 'user', content: [{ type: 'text', text: 'root' }] })) + '\n')
+  const outside = mkdtempSync(join(tmpdir(), 'hp-pi-outside-root-'))
+  writeFileSync(join(outside, 'outside.jsonl'),
+    JSON.stringify({ type: 'session', version: 3, id: 'outside-root', timestamp: '2026-01-04T00:00:00.000Z', cwd: '/outside' }) + '\n')
+  try {
+    symlinkSync(join(outside, 'outside.jsonl'), join(root, 'escape.jsonl'))
+  } catch (error) {
+    t.skip(`symlink недоступен: ${error.code}`)
+    rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); return
+  }
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const result = await adapter.listSessions({}, { environment_id: ENV })
+  assert.ok(result.sessions.some(item => item.native_session_id === 'root-ok'))
+  assert.ok(!result.sessions.some(item => item.native_session_id === 'outside-root'))
+  rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true })
+})
+
+test('binding проверяется до чтения: env/installation/session_ref', async () => {
+  const root = makeRoot()
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.listSessions({}, { environment_id: 'env-other' }),
+    error => error.code === 'PERMISSION_REQUIRED',
+  )
+  await assert.rejects(
+    () => adapter.listSessions({}, { environment_id: ENV, installation_id: 'other' }),
+    error => error.code === 'PERMISSION_REQUIRED',
+  )
+  await assert.rejects(
+    () => adapter.getHistory(
+      { sessionRef: ref() },
+      { environment_id: ENV, session_ref: ref('session-two') },
+    ),
+    error => error.code === 'PERMISSION_REQUIRED',
+  )
+  await assert.rejects(() => adapter.detect({ environment_id: 'env-other' }), error => error.code === 'PERMISSION_REQUIRED')
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('cursor gap, pagination и append не переигрывают старые события', async () => {
+  const root = makeRoot()
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.watchSession({ sessionRef: ref(), cursor: 'unknown' }, { environment_id: ENV }),
+    error => error.code === 'CURSOR_GAP',
+  )
+  const page = await adapter.watchSession({ sessionRef: ref(), maxEvents: 2 }, { environment_id: ENV })
+  assert.deepEqual(page.events.map(e => e.id), ['m1', 'm2'])
+  const next = await adapter.watchSession({ sessionRef: ref(), cursor: page.cursor, maxEvents: 2 }, { environment_id: ENV })
+  assert.deepEqual(next.events.map(e => e.id), ['m3', 'm4'])
+  const empty = await adapter.watchSession({ sessionRef: ref(), cursor: next.cursor }, { environment_id: ENV })
+  assert.deepEqual(empty.events, [])
+  // append после cursor: только новая запись.
+  const file = join(root, '--proj--', 'session-branch.jsonl')
+  const extra = entry('m5', 'm4', { role: 'user', content: [{ type: 'text', text: 'later' }] })
+  writeFileSync(file, (await import('node:fs')).readFileSync(file, 'utf8') + JSON.stringify(extra) + '\n')
+  const appended = await adapter.watchSession({ sessionRef: ref(), cursor: next.cursor }, { environment_id: ENV })
+  assert.deepEqual(appended.events.map(e => e.id), ['m5'])
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('unknown leaf, duplicate id и unsupported version отклоняются', async () => {
+  const root = makeRoot()
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef: ref(), leafId: 'missing-leaf' }, { environment_id: ENV }),
+    error => error.code === 'SESSION_NOT_FOUND',
+  )
+  // duplicate id в другом проекте.
+  const dup = join(root, '--dup--'); mkdirSync(dup)
+  writeFileSync(join(dup, 'dup.jsonl'), JSON.stringify({ type: 'session', version: 3, id: 'session-branch', timestamp: '2026-01-05T00:00:00.000Z', cwd: '/dup' }) + '\n')
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef: ref() }, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /неоднознач/.test(error.message),
+  )
+  rmSync(root, { recursive: true, force: true })
+  const old = makeRoot()
+  writeFileSync(join(old, '--proj--', 'old.jsonl'), JSON.stringify({ type: 'session', version: 2, id: 'old', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/old' }) + '\n')
+  const oldAdapter = createAdapter({ sdk, sessionsRoot: old, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => oldAdapter.listSessions({}, { environment_id: ENV }),
+    error => error.code === 'INCOMPATIBLE_VERSION',
+  )
+  rmSync(old, { recursive: true, force: true })
+})
+
+test('oversized JSONL не попадает в discovery', async () => {
+  const root = makeRoot()
+  const file = join(root, '--proj--', 'huge.jsonl')
+  writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id: 'huge', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/x' }) + '\n')
+  truncateSync(file, LIMITS.max_file_bytes + 1)
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const result = await adapter.listSessions({}, { environment_id: ENV })
+  assert.ok(!result.sessions.some(item => item.native_session_id === 'huge'))
+  rmSync(root, { recursive: true, force: true })
 })
