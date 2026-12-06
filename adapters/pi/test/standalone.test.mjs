@@ -75,3 +75,31 @@ test('standalone Pi adapter: typed contract, read-only, denied send/resume', asy
   assert.equal(statSync(file).mtimeMs, before.mtime, 'mtime не изменён')
   rmSync(root, { recursive: true, force: true })
 })
+
+test('independent native fake process remains alive after adapter work/denials', async () => {
+  const native = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const alive = () => { try { process.kill(native.pid, 0); return true } catch { return false } }
+  try {
+    assert.equal(alive(), true)
+    const root = mkdtempSync(join(tmpdir(), 'hp-pi-native-'))
+    mkdirSync(join(root, '--proj--'))
+    writeFileSync(join(root, '--proj--', 'session.jsonl'), [
+      JSON.stringify({ type: 'session', version: 3, id: 'session-native', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/work' }),
+    ].join('\n') + '\n')
+    const { code, stdout } = await runAdapter({
+      HARNESSPORT_PI_SDK: join(here, 'sdk-fixture.mjs'),
+      HARNESSPORT_PI_SESSIONS: root,
+      HARNESSPORT_PI_ENVIRONMENT: 'env-pi',
+      HARNESSPORT_PI_INSTALLATION: 'pi-install',
+    }, [
+      { jsonrpc: '2.0', id: 1, method: 'detect', scope: { environment_id: 'env-pi' }, params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'sendMessage', scope: { environment_id: 'env-pi' }, params: { sessionRef: { installation: { environment_id: 'env-pi', engine_id: 'pi', installation_id: 'pi-install' }, native_session_id: 'session-native' }, text: 'x', requestId: 'r' } },
+    ])
+    assert.equal(code, 0)
+    assert.ok(stdout.includes('UNSUPPORTED'))
+    assert.equal(alive(), true, 'независимый native процесс не должен быть затронут')
+    rmSync(root, { recursive: true, force: true })
+  } finally {
+    native.kill()
+  }
+})

@@ -65,7 +65,7 @@ export class SessionManager {
   }
 
   static open(path) {
-    return new SessionManager(parseEntries(readFileSync(path, 'utf8')))
+    return new SessionManager(parseEntries(readFileSync(path, 'utf8')).filter(entry => entry.type !== 'session'))
   }
 
   getEntries() { return this.#entries.slice() }

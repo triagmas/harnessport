@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { loadPiSdk, PiSessionSource, PiSdkError } from './sdk.mjs'
-import { ENGINE_ID, buildHistory, normalizeSessions, normalizeWatch, sessionRef } from './normalize.mjs'
+import { ENGINE_ID, buildHistory, normalizeSessions, normalizeWatch, sessionRef, watchAnchor } from './normalize.mjs'
 
 export const SDK_API = '1'
 export const PLUGIN_ID = 'harnessport-pi'
@@ -17,6 +17,13 @@ export class AdapterError extends Error {
     this.data = data
   }
 }
+
+const SAFE_CODES = new Set([
+  'INCOMPATIBLE_VERSION', 'NOT_INSTALLED', 'UNSUPPORTED',
+  'PERMISSION_REQUIRED', 'SESSION_NOT_FOUND', 'CURSOR_GAP', 'ENGINE_ERROR',
+])
+
+function safeCode(code) { return SAFE_CODES.has(code) ? code : 'ENGINE_ERROR' }
 
 function fail(code, message) { throw new AdapterError(code, message) }
 
@@ -54,10 +61,11 @@ export class PiAdapter {
   #sessionsRoot
   #environmentId
   #installationId
+  #limits = {}
   #sdkState = null
   #source = null
 
-  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null } = {}) {
+  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null, limits = {} } = {}) {
     if (typeof sessionsRoot !== 'string' || sessionsRoot.length === 0) {
       fail('ENGINE_ERROR', 'sessionsRoot обязателен')
     }
@@ -65,6 +73,7 @@ export class PiAdapter {
     this.#environmentId = environmentId
     this.#installationId = installationId
     this.#sdkState = sdk
+    this.#limits = limits
   }
 
   #requireBinding(scope) {
@@ -105,7 +114,7 @@ export class PiAdapter {
   async #ensureSource() {
     const state = await this.#ensureSdk()
     if (this.#source) return this.#source
-    this.#source = new PiSessionSource({ sdk: state.module, sessionsRoot: this.#sessionsRoot })
+    this.#source = new PiSessionSource({ sdk: state.module, sessionsRoot: this.#sessionsRoot, limits: this.#limits })
     return this.#source
   }
 
@@ -155,7 +164,7 @@ export class PiAdapter {
     try {
       raw = await source.list()
     } catch (error) {
-      fail(error.code ?? 'ENGINE_ERROR', error.message)
+      fail(safeCode(error.code), error.message)
     }
     return {
       sessions: normalizeSessions(raw, { environmentId, installationId: this.#installationId }),
@@ -172,7 +181,7 @@ export class PiAdapter {
     try {
       data = await source.history(ref.native_session_id, { leafId: params.leafId ?? null })
     } catch (error) {
-      fail(error.code ?? 'ENGINE_ERROR', error.message)
+      fail(safeCode(error.code), error.message)
     }
     return {
       ...buildHistory({
@@ -184,6 +193,7 @@ export class PiAdapter {
         environmentId: ref.installation.environment_id,
         nativeSessionId: ref.native_session_id,
         cwd: data.info?.cwd ?? null,
+        anchor: watchAnchor(data.info),
       }),
       source: 'pi',
       transport: 'file',
@@ -201,7 +211,7 @@ export class PiAdapter {
     try {
       data = await source.entries(ref.native_session_id)
     } catch (error) {
-      fail(error.code ?? 'ENGINE_ERROR', error.message)
+      fail(safeCode(error.code), error.message)
     }
     const result = {
       ...normalizeWatch({
@@ -215,6 +225,7 @@ export class PiAdapter {
           projectId: data.info?.cwd ?? null,
         }),
         cwd: data.info?.cwd ?? null,
+        anchor: watchAnchor(data.info),
       }),
       transport: 'file',
       session_ref: ref,

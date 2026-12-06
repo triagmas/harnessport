@@ -109,10 +109,29 @@ export function buildHistory({ entries, tree, leafId, contextMessages, installat
   }
 }
 
+/** Opaque snapshot cursor: entry id + file generation anchor. */
+export function watchAnchor(info) {
+  return [info?.dev ?? '', info?.ino ?? '', Math.round(info?.birthtime_ms ?? 0), info?.id ?? ''].join(':')
+}
+
+export function encodeCursor(entryId, anchor) {
+  return Buffer.from(JSON.stringify({ id: entryId, anchor }), 'utf8').toString('base64url')
+}
+
+function decodeCursor(cursor) {
+  try {
+    const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+    return typeof value?.id === 'string' && typeof value?.anchor === 'string' ? value : null
+  } catch {
+    return null
+  }
+}
+
 /** Снимок новых message-записей после cursor (read-only poll, не live bridge). */
-export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cwd }) {
-  const index = cursor ? entries.findIndex(entry => entry.id === cursor) : -1
-  if (cursor && index < 0) {
+export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cwd, anchor = '' }) {
+  const decoded = cursor ? decodeCursor(cursor) : null
+  const index = decoded ? entries.findIndex(entry => entry.id === decoded.id) : -1
+  if (cursor && (!decoded || decoded.anchor !== anchor || index < 0)) {
     return {
       events: [],
       cursor,
@@ -122,9 +141,9 @@ export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cw
       cwd: cwd ?? null,
     }
   }
-  const start = cursor ? index + 1 : 0
+  const start = decoded ? index + 1 : 0
   const events = []
-  let last = cursor ?? null
+  let last = decoded?.id ?? null
   for (const entry of entries.slice(start)) {
     const message = normalizeEntry(entry)
     if (!message) continue
@@ -143,7 +162,7 @@ export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cw
   }
   return {
     events,
-    cursor: last,
+    cursor: last ? encodeCursor(last, anchor) : cursor ?? null,
     bounded: { max_events: maxEvents },
     mode: 'file-snapshot',
     incomplete: false,

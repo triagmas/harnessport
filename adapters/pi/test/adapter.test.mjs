@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync, truncateSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, realpathSync, truncateSync, renameSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
@@ -79,21 +79,21 @@ test('getHistory сохраняет ветки и выбранный leaf', asyn
 test('watchSession отдаёт bounded snapshot после cursor', async () => {
   const root = makeRoot()
   const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
-  const first = await adapter.watchSession(
-    { sessionRef: ref(), cursor: 'm1', maxEvents: 10 },
-    { environment_id: ENV },
-  )
-  assert.deepEqual(first.events.map(event => event.id), ['m2', 'm3', 'm4'])
-  assert.equal(first.cursor, 'm4')
-  assert.equal(first.mode, 'file-snapshot')
-  assert.equal(first.events[0].session_ref.native_session_id, 'session-branch')
-
   const limited = await adapter.watchSession(
     { sessionRef: ref(), maxEvents: 1 },
     { environment_id: ENV },
   )
   assert.equal(limited.events.length, 1)
-  assert.equal(limited.cursor, 'm1')
+  assert.equal(limited.events[0].id, 'm1')
+  assert.notEqual(limited.cursor, 'm1', 'cursor opaque, не raw entry id')
+
+  const first = await adapter.watchSession(
+    { sessionRef: ref(), cursor: limited.cursor, maxEvents: 10 },
+    { environment_id: ENV },
+  )
+  assert.deepEqual(first.events.map(event => event.id), ['m2', 'm3', 'm4'])
+  assert.equal(first.mode, 'file-snapshot')
+  assert.equal(first.events[0].session_ref.native_session_id, 'session-branch')
   rmSync(root, { recursive: true, force: true })
 })
 
@@ -273,6 +273,90 @@ test('watchSession сохраняет INCOMPATIBLE_VERSION для старого
   await assert.rejects(
     () => adapter.watchSession({ sessionRef: ref('old') }, { environment_id: ENV }),
     error => error.code === 'INCOMPATIBLE_VERSION',
+  )
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('unexpected EACCES маппится в ENGINE_ERROR, не в сырой код', async () => {
+  const root = makeRoot()
+  const failing = {
+    SessionManager: { open() { throw Object.assign(new Error('denied'), { code: 'EACCES' }) } },
+    buildSessionContext: sdk.buildSessionContext,
+  }
+  const adapter = createAdapter({ sdk: failing, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef: ref() }, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && !/EACCES/.test(error.code),
+  )
+  await assert.rejects(
+    () => adapter.watchSession({ sessionRef: ref() }, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR',
+  )
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('rotation файла с тем же entry id инвалидирует cursor', async () => {
+  const root = makeRoot()
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const page = await adapter.watchSession({ sessionRef: ref(), maxEvents: 2 }, { environment_id: ENV })
+  const file = join(root, '--proj--', 'session-branch.jsonl')
+  const original = readFileSync(file, 'utf8')
+  // Replacement: новый файл с теми же id, подменяет старый.
+  const replacement = join(root, '--proj--', 'replacement.jsonl')
+  writeFileSync(replacement, original)
+  try { renameSync(replacement, file) } catch {
+    unlinkSync(file); renameSync(replacement, file)
+  }
+  await assert.rejects(
+    () => adapter.watchSession({ sessionRef: ref(), cursor: page.cursor }, { environment_id: ENV }),
+    error => error.code === 'CURSOR_GAP',
+  )
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('truncated body отклоняется до SDK open', async () => {
+  const root = makeRoot()
+  const file = join(root, '--proj--', 'session-branch.jsonl')
+  writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id: 'session-branch', timestamp: '2026-01-01T00:00:00.000Z', cwd: '/work/proj' }) + '\n{"type":"message","id":"t1"')
+  let opened = 0
+  const spy = {
+    SessionManager: { open(...args) { opened += 1; return sdk.SessionManager.open(...args) } },
+    buildSessionContext: sdk.buildSessionContext,
+  }
+  const adapter = createAdapter({ sdk: spy, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef: ref() }, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /поврежд|обрезан/.test(error.message),
+  )
+  assert.equal(opened, 0, 'SDK open не должен вызываться на повреждённом JSONL')
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('injected limits останавливают scan/entries до чтения лишнего', async () => {
+  const root = makeRoot()
+  const broad = createAdapter({
+    sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
+    limits: { max_files: 1 },
+  })
+  await assert.rejects(
+    () => broad.listSessions({}, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /лимит файлов/.test(error.message),
+  )
+  const entriesLimit = createAdapter({
+    sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
+    limits: { max_entries: 3 },
+  })
+  await assert.rejects(
+    () => entriesLimit.getHistory({ sessionRef: ref() }, { environment_id: ENV }),
+    error => error.code === 'UNSUPPORTED' && /лимит записей/.test(error.message),
+  )
+  const dirLimit = createAdapter({
+    sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
+    limits: { max_dirs: 1 },
+  })
+  await assert.rejects(
+    () => dirLimit.listSessions({}, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /лимит каталогов/.test(error.message),
   )
   rmSync(root, { recursive: true, force: true })
 })
