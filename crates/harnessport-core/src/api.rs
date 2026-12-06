@@ -6,6 +6,8 @@
 
 use crate::auth::CoreAuth;
 use crate::events::{EventLog, RequestLedger, request_scope_key};
+use crate::grants::{Grant, GrantScope, GrantStore};
+use crate::ports::plugin::PluginPort;
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
+use harnessport_protocol::capability::CapabilitySet;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::events::{EventEnvelope, EventPayload};
 use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, SessionRef};
@@ -57,6 +60,8 @@ pub struct CoreState {
     _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
     /// Активные Connector-сессии: ровно одна на EnvironmentId.
     pub connectors: ConnectorSessions,
+    /// Манифест адаптера для production watch-пути (задаёт владелец Core).
+    watch_manifest: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -383,6 +388,7 @@ impl CoreState {
             #[cfg(windows)]
             _win_dir_guard: Some(win_dir_guard),
             connectors: ConnectorSessions::default(),
+            watch_manifest: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -536,6 +542,11 @@ impl CoreState {
         Ok(appended)
     }
 
+    /// Production-конфигурация: манифест адаптера для POST /v1/watch.
+    pub fn set_watch_adapter_manifest(&self, path: Option<std::path::PathBuf>) {
+        *self.watch_manifest.lock().expect("watch manifest") = path;
+    }
+
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
@@ -569,6 +580,7 @@ pub fn build_router(state: CoreState) -> Router {
         .route("/v1/runtimes", get(runtimes))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
+        .route("/v1/watch", post(watch))
         .route("/v1/sessions", get(sessions))
         .route("/v1/requests", post(claim_request_endpoint))
         .route(
@@ -857,6 +869,56 @@ async fn request_status(
             Json(PortError::new(ErrorCode::EngineError, error.to_string())),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WatchRequest {
+    session_ref: SessionRef,
+    #[serde(default)]
+    max_events: Option<u32>,
+}
+
+/// Production watch-путь: Core сам запускает сконфигурированный адаптер,
+/// вызывает watchSession и складывает события в EventLog. Подписчик читает их
+/// через GET /v1/events, не вызывая ingest напрямую.
+async fn watch(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Json(request): Json<WatchRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(manifest) = state.watch_manifest.lock().expect("watch manifest").clone() else {
+        return bad_request("watch adapter не сконфигурирован");
+    };
+    let session = request.session_ref;
+    let mut adapter = match state.start_adapter_from_manifest_path(&manifest).await {
+        Ok(adapter) => adapter,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
+    };
+    let grant = Grant {
+        id: format!("watch-{}", session.native_session_id),
+        permission: "session.watch".to_string(),
+        scope: GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        },
+        expires_at: std::time::SystemTime::now() + Duration::from_secs(300),
+    };
+    let capabilities = CapabilitySet::from([Capability::supported("session.watch")]);
+    adapter = adapter.with_policy(capabilities, GrantStore::from([grant]));
+    let result = state
+        .ingest_watch_events(&mut adapter, &session, request.max_events.unwrap_or(100))
+        .await;
+    adapter.shutdown().await;
+    match result {
+        Ok(events) => Json(json!({ "ingested": events.len() })).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
     }
 }
 

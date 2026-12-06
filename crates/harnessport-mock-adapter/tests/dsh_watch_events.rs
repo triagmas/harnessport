@@ -2,9 +2,6 @@
 //! реальный GET /v1/events с изоляцией environment/installation/session.
 
 use harnessport_core::api::{CoreState, build_router};
-use harnessport_core::grants::{Grant, GrantScope, GrantStore};
-use harnessport_core::ports::plugin::PluginPort;
-use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
@@ -87,21 +84,6 @@ fn session(environment: &str, native: &str) -> SessionRef {
     }
 }
 
-fn watch_grant(reference: &SessionRef) -> Grant {
-    Grant {
-        id: format!("watch-{}", reference.native_session_id),
-        permission: "session.watch".to_string(),
-        scope: GrantScope {
-            environment_id: reference.installation.environment_id.clone(),
-            installation_id: Some(reference.installation.installation_id.clone()),
-            engine_id: Some("dsh".to_string()),
-            session_ref: Some(reference.clone()),
-            task_id: None,
-        },
-        expires_at: SystemTime::now() + Duration::from_secs(300),
-    }
-}
-
 async fn spawn_api(state: CoreState, state_dir: &std::path::Path) -> (SocketAddr, String) {
     let token = std::fs::read_to_string(state_dir.join("api-token"))
         .expect("token")
@@ -127,6 +109,19 @@ async fn get(address: SocketAddr, path: &str, token: &str) -> String {
     String::from_utf8_lossy(&buffer).to_string()
 }
 
+async fn post(address: SocketAddr, path: &str, token: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut buffer = Vec::new();
+    let _ =
+        tokio::time::timeout(Duration::from_millis(1500), stream.read_to_end(&mut buffer)).await;
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
 fn events(response: &str) -> Vec<serde_json::Value> {
     response
         .lines()
@@ -137,7 +132,7 @@ fn events(response: &str) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-async fn production_watch_ingestion_is_scoped_through_events_api() {
+async fn production_watch_route_ingests_and_subscriber_receives_scoped_events() {
     let dir = unique_dir("watch-ingest");
     // Windows: CoreState сам создаёт защищённый DACL только в доверенном
     // родителе; Unix: заранее 0700.
@@ -168,37 +163,31 @@ async fn production_watch_ingestion_is_scoped_through_events_api() {
     };
     let state = CoreState::new(&state_dir).expect("core state");
     let manifest = fixture_manifest(&dir.join("adapter"));
-    let a = session("env-dsh", "native-a");
-    let b = session("env-dsh", "native-b");
-    let c = session("env-other", "native-c");
-    let grants = GrantStore::from([watch_grant(&a), watch_grant(&b), watch_grant(&c)]);
-    let mut adapter = state
-        .start_adapter_from_manifest_path(&manifest)
-        .await
-        .expect("manifest adapter")
-        .with_policy(
-            CapabilitySet::from([Capability::supported("session.watch")]),
-            grants,
-        );
-
-    let a_events = state
-        .ingest_watch_events(&mut adapter, &a, 10)
-        .await
-        .expect("ingest a");
-    let b_events = state
-        .ingest_watch_events(&mut adapter, &b, 10)
-        .await
-        .expect("ingest b");
-    let c_events = state
-        .ingest_watch_events(&mut adapter, &c, 10)
-        .await
-        .expect("ingest c");
-    assert_eq!(a_events.len(), 3);
-    assert_eq!(b_events.len(), 2);
-    assert_eq!(c_events.len(), 1);
+    state.set_watch_adapter_manifest(Some(manifest));
 
     let (address, token) = spawn_api(state, &state_dir).await;
 
+    let a = session("env-dsh", "native-a");
+    let b = session("env-dsh", "native-b");
+    let c = session("env-other", "native-c");
+    for (reference, expected) in [(&a, 3), (&b, 2), (&c, 1)] {
+        let body = serde_json::to_string(&serde_json::json!({
+            "session_ref": reference,
+            "max_events": 10
+        }))
+        .expect("body");
+        let response = post(address, "/v1/watch", &token, &body).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "POST /v1/watch: {response}"
+        );
+        assert!(
+            response.contains(&format!("\"ingested\":{expected}")),
+            "ingested {expected}: {response}"
+        );
+    }
+
+    // Подписчик читает /v1/events; тест не вызывает ingest напрямую.
     let all = events(&get(address, "/v1/events?cursor=0", &token).await);
     assert_eq!(all.len(), 6);
     assert!(
@@ -283,6 +272,5 @@ async fn production_watch_ingestion_is_scoped_through_events_api() {
     let raw = get(address, "/v1/events?cursor=0", &token).await;
     assert!(!raw.contains("secret-a") && !raw.contains("secret-b") && !raw.contains("secret-c"));
 
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
