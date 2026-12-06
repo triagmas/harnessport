@@ -86,11 +86,13 @@ export class PiSessionSource {
   #index = null
   #skipped = null
   #limits = LIMITS
+  #opendir = opendirSync
 
-  constructor({ sdk, sessionsRoot, limits = {} }) {
+  constructor({ sdk, sessionsRoot, limits = {}, opendir = opendirSync }) {
     this.#sdk = sdk
     this.#root = resolve(sessionsRoot)
     this.#limits = { ...LIMITS, ...limits }
+    this.#opendir = opendir
   }
 
   get root() { return this.#root }
@@ -153,7 +155,7 @@ export class PiSessionSource {
     }
     state.dirs += 1
     // Инкрементальное перечисление: не материализуем readdir целиком.
-    const handle = opendirSync(dir)
+    const handle = this.#opendir(dir)
     try {
       for (;;) {
         const entry = handle.readSync()

@@ -62,10 +62,11 @@ export class PiAdapter {
   #environmentId
   #installationId
   #limits = {}
+  #opendir = null
   #sdkState = null
   #source = null
 
-  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null, limits = {} } = {}) {
+  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null, limits = {}, opendir = null } = {}) {
     if (typeof sessionsRoot !== 'string' || sessionsRoot.length === 0) {
       fail('ENGINE_ERROR', 'sessionsRoot обязателен')
     }
@@ -74,6 +75,7 @@ export class PiAdapter {
     this.#installationId = installationId
     this.#sdkState = sdk
     this.#limits = limits
+    this.#opendir = opendir
   }
 
   #requireBinding(scope) {
@@ -114,7 +116,8 @@ export class PiAdapter {
   async #ensureSource() {
     const state = await this.#ensureSdk()
     if (this.#source) return this.#source
-    this.#source = new PiSessionSource({ sdk: state.module, sessionsRoot: this.#sessionsRoot, limits: this.#limits })
+    this.#source = new PiSessionSource({ sdk: state.module, sessionsRoot: this.#sessionsRoot, limits: this.#limits,
+      ...(this.#opendir ? { opendir: this.#opendir } : {}) })
     return this.#source
   }
 

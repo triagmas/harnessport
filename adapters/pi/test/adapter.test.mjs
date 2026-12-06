@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, realpathSync, truncateSync, renameSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, realpathSync, truncateSync, renameSync, unlinkSync, opendirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
@@ -367,14 +367,28 @@ test('wide sibling dir: глобальный budget останавливает e
   for (let index = 0; index < 40; index += 1) {
     writeFileSync(join(project, `s${index}.jsonl`), JSON.stringify({ type: 'session', version: 3, id: `s${index}`, timestamp: '2026-01-01T00:00:00.000Z', cwd: '/wide' }) + '\n')
   }
+  let opens = 0
+  let reads = 0
+  const countingOpendir = (dir) => {
+    opens += 1
+    const handle = opendirSync(dir)
+    return {
+      readSync() { reads += 1; return handle.readSync() },
+      closeSync() { handle.closeSync() },
+    }
+  }
   const entriesLimit = createAdapter({
     sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
     limits: { max_entries_scanned: 5 },
+    opendir: countingOpendir,
   })
   await assert.rejects(
     () => entriesLimit.listSessions({}, { environment_id: ENV }),
     error => error.code === 'ENGINE_ERROR' && /лимит записей при обходе/.test(error.message),
   )
+  assert.ok(opens > 0, 'enumeration должна идти через opendirSync, не readdirSync')
+  assert.ok(reads > 0 && reads <= 6, `enumeration остановилась на budget (reads=${reads})`)
+  assert.ok(reads < 40, 'не весь wide directory прочитан')
   const filesLimit = createAdapter({
     sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
     limits: { max_files: 5 },
