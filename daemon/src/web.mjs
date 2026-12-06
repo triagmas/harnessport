@@ -124,14 +124,19 @@ export function openMux(base, cookie) {
     }
 
     ws.on('open', () => resolve(api))
+    const failAll = error => {
+      for (const [streamId, entry] of pending) {
+        pending.delete(streamId)
+        if (entry.streaming) entry.onError(error)
+        else entry.reject(error)
+      }
+    }
     ws.on('error', error => {
-      for (const entry of pending.values()) entry.reject(error)
-      pending.clear()
+      failAll(error)
       reject(error)
     })
     ws.on('close', () => {
-      for (const entry of pending.values()) entry.reject(new Error('mux закрыт'))
-      pending.clear()
+      failAll(new Error('mux закрыт'))
     })
     ws.on('message', data => {
       let message

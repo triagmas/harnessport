@@ -199,3 +199,78 @@ test('malformed jsonrpc gets INCOMPATIBLE_VERSION', async () => {
   const response = await handleRequest(createAdapter({ sdk }), { jsonrpc: '1.0', id: 2, method: 'detect' })
   assert.equal(response.error.code, 'INCOMPATIBLE_VERSION')
 })
+
+test('length-prefixed scoped key has no delimiter collision', async () => {
+  const { sdk, calls } = fakes()
+  const adapter = createAdapter({ sdk })
+  const first = await adapter.sendMessage({ text: 'x', requestId: 'c', sessionId: 'a/b' }, scope)
+  const second = await adapter.sendMessage({ text: 'x', requestId: 'b/c', sessionId: 'a' }, scope)
+  assert.equal(calls.prompts.length, 2)
+  assert.notEqual(first.sessionId, second.sessionId)
+})
+
+test('scope installation/session_ref mismatch is rejected', async () => {
+  const { sdk, calls } = fakes()
+  const adapter = createAdapter({ sdk })
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'x', requestId: 'r', sessionId: 's' }, { ...scope, installation_id: 'other' }),
+    /installation_id/,
+  )
+  await assert.rejects(
+    () => adapter.sendMessage(
+      { text: 'x', requestId: 'r2', sessionRef: ref('sdk-1') },
+      { ...scope, session_ref: ref('other') },
+    ),
+    /scope.session_ref/,
+  )
+  assert.equal(calls.prompts.length, 0)
+})
+
+test('cached requestId with different transport is a conflict', async () => {
+  const { sdk, web, calls } = fakes()
+  const adapter = createAdapter({ sdk, web })
+  const sessionRef = ref()
+  await adapter.sendMessage({ text: 'hi', requestId: 'tr', sessionRef, transport: 'sdk' }, scope)
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'tr', sessionRef, transport: 'web' }, scope),
+    /payload\/transport/,
+  )
+  assert.equal(calls.prompts.length, 1)
+})
+
+test('disconnect after send keeps ambiguous and never repeats prompt', async () => {
+  const { sdk, calls } = fakes()
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    throw new Error('socket reset (EOF)')
+  }
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'eof', sessionRef }, scope), /reset/)
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'eof', sessionRef }, scope),
+    /неизвестен/,
+  )
+  assert.equal(calls.prompts.length, 1)
+})
+
+test('proven pre-send rejection is recoverable', async () => {
+  const { sdk, calls } = fakes()
+  let attempt = 0
+  sdk.prompt = async (target, text, requestId) => {
+    attempt += 1
+    calls.prompts.push({ target, text, requestId })
+    if (attempt === 1) {
+      const error = new Error('dsh не найден')
+      error.beforeSend = true
+      throw error
+    }
+    return { sessionId: target.native_session_id }
+  }
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'pre', sessionRef }, scope), /не найден/)
+  const result = await adapter.sendMessage({ text: 'hi', requestId: 'pre', sessionRef }, scope)
+  assert.equal(result.accepted, true)
+  assert.equal(calls.prompts.length, 2)
+})

@@ -107,7 +107,10 @@ export class DshSdkTransport {
   }
 
   async ensure() {
-    if (this.binError) throw this.binError
+    if (this.binError) {
+      this.binError.beforeSend = true
+      throw this.binError
+    }
     if (this.#process) return this.#process
     const process = new DshProcess({
       bin: this.bin,
@@ -125,8 +128,13 @@ export class DshSdkTransport {
         this.#history.push({ sessionId: params.sessionId, role: 'assistant', text: JSON.stringify(params) })
       }
     })
-    process.start()
-    await process.initialize()
+    try {
+      process.start()
+      await process.initialize()
+    } catch (error) {
+      error.beforeSend = true
+      throw error
+    }
     this.#process = process
     return process
   }
@@ -139,7 +147,12 @@ export class DshSdkTransport {
   async prompt(ref, text) {
     const process = await this.ensure()
     if (ref?.native_session_id) {
-      await process.request('session/resume', { sessionId: ref.native_session_id })
+      try {
+        await process.request('session/resume', { sessionId: ref.native_session_id })
+      } catch (error) {
+        error.beforeSend = true
+        throw error
+      }
     }
     const result = await process.prompt(ref?.native_session_id, text)
     return { sessionId: result?.sessionId ?? ref?.native_session_id ?? null, raw: result }

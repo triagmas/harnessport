@@ -58,7 +58,13 @@ export class DshWebTransport {
   }
 
   async prompt(ref, text, requestId = null) {
-    const cookie = await this.ensure()
+    let cookie
+    try {
+      cookie = await this.ensure()
+    } catch (error) {
+      error.beforeSend = true
+      throw error
+    }
     const result = await this.#deps.rpc(this.base, cookie, 'session/prompt', {
       args: {
         request: {
@@ -78,48 +84,64 @@ export class DshWebTransport {
   }
 
   /**
-   * Bounded session/follow: собирает кадры до turn/end, лимита или таймаута.
-   * Это не R6 live attach: подписка закрывается, reconnects не выполняются.
+   * Bounded session/follow. Deadline покрывает connect + follow; mux и
+   * subscription закрываются на всех выходах; обрыв — typed DISCONNECTED,
+   * не тихий partial success.
    */
   async watch(ref, { maxEvents = 100, timeoutMs = 5000 } = {}) {
     if (typeof ref?.native_session_id !== 'string' || ref.native_session_id.length === 0) {
       throw new AdapterError('ENGINE_ERROR', 'watch требует sessionRef.native_session_id')
     }
-    const cookie = await this.ensure()
-    const mux = await this.#deps.openMux(this.base, cookie)
-    this.#mux = mux
     return new Promise((resolve, reject) => {
-      const frames = []
-      let subscription = null
       let finished = false
-      const finish = () => {
+      let mux = null
+      let subscription = null
+      const frames = []
+      const closeOwned = () => {
+        try { subscription?.close?.() } catch {}
+        try { mux?.close?.() } catch {}
+        this.#mux = null
+      }
+      const finish = (error = null) => {
         if (finished) return
         finished = true
         clearTimeout(timer)
-        subscription?.close?.()
-        resolve(frames)
+        closeOwned()
+        if (error) reject(error)
+        else resolve(frames)
       }
-      const timer = setTimeout(finish, timeoutMs)
-      try {
-        subscription = mux.stream('session/follow', {
-          args: {
-            request: {
-              address: { kind: 'session', sessionId: ref.native_session_id },
-              assistantStream: true,
+      const timer = setTimeout(() => {
+        finish(new AdapterError('DISCONNECTED', `watch: таймаут ${timeoutMs} мс (connect/follow)`))
+      }, timeoutMs)
+      ;(async () => {
+        try {
+          const cookie = await this.ensure()
+          if (finished) return
+          mux = await this.#deps.openMux(this.base, cookie)
+          if (finished) { try { mux.close?.() } catch {} ; return }
+          this.#mux = mux
+          subscription = mux.stream('session/follow', {
+            args: {
+              request: {
+                address: { kind: 'session', sessionId: ref.native_session_id },
+                assistantStream: true,
+              },
             },
-          },
-        }, {
-          onItem: frame => {
-            frames.push(frame)
-            if (frame?.event?.type === 'turn/end' || frames.length >= maxEvents) finish()
-          },
-          onError: () => finish(),
-          onEnd: () => finish(),
-        })
-      } catch (error) {
-        clearTimeout(timer)
-        reject(error)
-      }
+          }, {
+            onItem: frame => {
+              if (finished) return
+              frames.push(frame)
+              if (frame?.event?.type === 'turn/end' || frames.length >= maxEvents) finish()
+            },
+            onError: () => finish(new AdapterError('DISCONNECTED', 'watch: обрыв session/follow')),
+            onEnd: () => finish(),
+          })
+        } catch (error) {
+          finish(error instanceof AdapterError
+            ? error
+            : new AdapterError('DISCONNECTED', `watch: ${error?.message ?? error}`))
+        }
+      })()
     })
   }
 

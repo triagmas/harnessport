@@ -60,8 +60,8 @@ pub struct CoreState {
     _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
     /// Активные Connector-сессии: ровно одна на EnvironmentId.
     pub connectors: ConnectorSessions,
-    /// Манифест адаптера для production watch-пути (задаёт владелец Core).
-    watch_manifest: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Operator-configured binding для production watch-пути.
+    watch_binding: Arc<Mutex<Option<WatchBinding>>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -388,7 +388,7 @@ impl CoreState {
             #[cfg(windows)]
             _win_dir_guard: Some(win_dir_guard),
             connectors: ConnectorSessions::default(),
-            watch_manifest: Arc::new(Mutex::new(None)),
+            watch_binding: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -542,9 +542,9 @@ impl CoreState {
         Ok(appended)
     }
 
-    /// Production-конфигурация: манифест адаптера для POST /v1/watch.
-    pub fn set_watch_adapter_manifest(&self, path: Option<std::path::PathBuf>) {
-        *self.watch_manifest.lock().expect("watch manifest") = path;
+    /// Operator-configured watch binding: манифест + конкретная среда/установка.
+    pub fn set_watch_binding(&self, binding: Option<WatchBinding>) {
+        *self.watch_binding.lock().expect("watch binding") = binding;
     }
 
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
@@ -588,6 +588,20 @@ pub fn build_router(state: CoreState) -> Router {
             get(request_status),
         )
         .with_state(state)
+}
+
+/// Operator-configured watch target: манифест адаптера жёстко привязан к
+/// одной среде/установке/движку. Caller-supplied SessionRef не может их подменить.
+#[derive(Clone, Debug)]
+pub struct WatchBinding {
+    /// Путь к манифесту адаптера.
+    pub manifest: std::path::PathBuf,
+    /// Среда, к которой относится установка.
+    pub environment_id: EnvironmentId,
+    /// Идентификатор установки.
+    pub installation_id: String,
+    /// Движок адаптера.
+    pub engine_id: String,
 }
 
 #[derive(Deserialize)]
@@ -879,9 +893,8 @@ struct WatchRequest {
     max_events: Option<u32>,
 }
 
-/// Production watch-путь: Core сам запускает сконфигурированный адаптер,
-/// вызывает watchSession и складывает события в EventLog. Подписчик читает их
-/// через GET /v1/events, не вызывая ingest напрямую.
+/// Production watch-путь: Core сам запускает operator-configured адаптер,
+/// проверяет capability negotiation и scope, затем пишет события в EventLog.
 async fn watch(
     State(state): State<CoreState>,
     headers: HeaderMap,
@@ -890,34 +903,73 @@ async fn watch(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    let Some(manifest) = state.watch_manifest.lock().expect("watch manifest").clone() else {
+    let Some(binding) = state.watch_binding.lock().expect("watch binding").clone() else {
         return bad_request("watch adapter не сконфигурирован");
     };
     let session = request.session_ref;
-    let mut adapter = match state.start_adapter_from_manifest_path(&manifest).await {
+    if session.installation.engine_id != binding.engine_id
+        || session.installation.environment_id != binding.environment_id
+        || session.installation.installation_id != binding.installation_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(PortError::permission_required(
+                "session_ref не соответствует watch binding (environment/installation/engine)",
+            )),
+        )
+            .into_response();
+    }
+    let mut adapter = match state
+        .start_adapter_from_manifest_path(&binding.manifest)
+        .await
+    {
         Ok(adapter) => adapter,
         Err(error) => return (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
     };
+    let capabilities = match adapter.detect(binding.environment_id.clone()).await {
+        Ok(capabilities) => capabilities,
+        Err(error) => {
+            adapter.shutdown().await;
+            return (StatusCode::BAD_GATEWAY, Json(error)).into_response();
+        }
+    };
+    if !capabilities
+        .iter()
+        .any(|capability| capability.name == "session.watch" && capability.supported)
+    {
+        adapter.shutdown().await;
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(PortError::unsupported("адаптер не заявил session.watch")),
+        )
+            .into_response();
+    }
     let grant = Grant {
         id: format!("watch-{}", session.native_session_id),
         permission: "session.watch".to_string(),
         scope: GrantScope {
-            environment_id: session.installation.environment_id.clone(),
-            installation_id: Some(session.installation.installation_id.clone()),
-            engine_id: Some(session.installation.engine_id.clone()),
+            environment_id: binding.environment_id.clone(),
+            installation_id: Some(binding.installation_id.clone()),
+            engine_id: Some(binding.engine_id.clone()),
             session_ref: Some(session.clone()),
             task_id: None,
         },
         expires_at: std::time::SystemTime::now() + Duration::from_secs(300),
     };
-    let capabilities = CapabilitySet::from([Capability::supported("session.watch")]);
-    adapter = adapter.with_policy(capabilities, GrantStore::from([grant]));
+    adapter = adapter.with_policy(
+        CapabilitySet::from([Capability::supported("session.watch")]),
+        GrantStore::from([grant]),
+    );
     let result = state
         .ingest_watch_events(&mut adapter, &session, request.max_events.unwrap_or(100))
         .await;
     adapter.shutdown().await;
     match result {
-        Ok(events) => Json(json!({ "ingested": events.len() })).into_response(),
+        Ok(events) => Json(json!({
+            "ingested": events.len(),
+            "session_ref": session,
+        }))
+        .into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
     }
 }

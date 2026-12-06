@@ -28,6 +28,11 @@ function requireScope(scope) {
   return environmentId
 }
 
+function scopedKey(parts) {
+  // JSON-массив коллизийно-безопасен для непрозрачных id с '/'.
+  return JSON.stringify(parts)
+}
+
 function requireRef(params, scope, installationId) {
   const ref = params?.sessionRef
   if (!ref || typeof ref !== 'object') fail('ENGINE_ERROR', 'sessionRef обязателен')
@@ -200,18 +205,36 @@ export class DshAdapter {
     if (typeof requestId !== 'string' || requestId.length === 0) {
       fail('ENGINE_ERROR', 'sendMessage требует requestId для идемпотентности')
     }
+    // Полный scope: installation/session в scope не должны расходиться с ref.
+    if (scope.installation_id !== undefined && scope.installation_id !== this.#installationId) {
+      fail('PERMISSION_REQUIRED', 'scope.installation_id не совпадает с установкой адаптера')
+    }
     const ref = params.sessionRef ?? null
     if (ref) requireRef({ sessionRef: ref }, scope, this.#installationId)
     const sessionId = ref?.native_session_id ?? (typeof params.sessionId === 'string' ? params.sessionId : null)
     if (!sessionId) fail('ENGINE_ERROR', 'sendMessage требует sessionRef или sessionId')
+    if (scope.session_ref !== undefined) {
+      const scoped = scope.session_ref
+      if (scoped?.native_session_id !== sessionId
+        || scoped?.installation?.environment_id !== environmentId
+        || scoped?.installation?.installation_id !== this.#installationId) {
+        fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef/sessionId')
+      }
+    }
 
-    // Scope входит в ключ до кэша: чужой запрос не получает чужой результат.
-    const key = [environmentId, this.#installationId, sessionId, requestId].join('/')
-    const payload = JSON.stringify({ text: params.text })
+    // Transport выбирается ДО кэша и входит в fingerprint.
+    const transportName = params.transport
+      ?? this.#sessionTransport.get([environmentId, sessionId].join('/'))
+      ?? (this.#sdk ? 'sdk' : 'web')
+    const transport = this.#transport(transportName)
+    if (typeof transport.prompt !== 'function') fail('UNSUPPORTED', `${transportName} не умеет prompt`)
+
+    const key = scopedKey([environmentId, this.#installationId, sessionId, requestId])
+    const payload = scopedKey([params.text, transportName])
     const existing = this.#requests.get(key)
     if (existing) {
       if (existing.payload !== payload) {
-        fail('ENGINE_ERROR', 'requestId уже использован с другим payload в этом scope')
+        fail('ENGINE_ERROR', 'requestId уже использован с другим payload/transport в этом scope')
       }
       if (existing.state === 'pending') return existing.promise
       if (existing.state === 'ambiguous') {
@@ -220,11 +243,6 @@ export class DshAdapter {
       return existing.value
     }
 
-    const transportName = params.transport
-      ?? this.#sessionTransport.get([environmentId, sessionId].join('/'))
-      ?? (this.#sdk ? 'sdk' : 'web')
-    const transport = this.#transport(transportName)
-    if (typeof transport.prompt !== 'function') fail('UNSUPPORTED', `${transportName} не умеет prompt`)
     const promise = (async () => {
       const result = await transport.prompt(ref ?? { native_session_id: sessionId }, params.text, requestId)
       return {
@@ -241,11 +259,12 @@ export class DshAdapter {
       claim.state = 'done'
       return claim.value
     } catch (error) {
-      if (/timeout|таймаут/i.test(error?.message ?? '')) {
-        // Неоднозначный обрыв: повтор не отправляет второй prompt.
-        claim.state = 'ambiguous'
-      } else {
+      if (error?.beforeSend === true) {
+        // Доказанный отказ до отправки: повтор безопасен.
         this.#requests.delete(key)
+      } else {
+        // Любая ошибка после передачи prompt: результат неизвестен.
+        claim.state = 'ambiguous'
       }
       throw error
     }

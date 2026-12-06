@@ -1,7 +1,7 @@
 //! R3: production-путь watchSession → EventEnvelope → Core EventLog →
 //! реальный GET /v1/events с изоляцией environment/installation/session.
 
-use harnessport_core::api::{CoreState, build_router};
+use harnessport_core::api::{CoreState, WatchBinding, build_router};
 use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
@@ -163,14 +163,19 @@ async fn production_watch_route_ingests_and_subscriber_receives_scoped_events() 
     };
     let state = CoreState::new(&state_dir).expect("core state");
     let manifest = fixture_manifest(&dir.join("adapter"));
-    state.set_watch_adapter_manifest(Some(manifest));
+    state.set_watch_binding(Some(WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-dsh").expect("env"),
+        installation_id: "dsh-install".to_string(),
+        engine_id: "dsh".to_string(),
+    }));
 
     let (address, token) = spawn_api(state, &state_dir).await;
 
     let a = session("env-dsh", "native-a");
     let b = session("env-dsh", "native-b");
     let c = session("env-other", "native-c");
-    for (reference, expected) in [(&a, 3), (&b, 2), (&c, 1)] {
+    for (reference, expected) in [(&a, 3), (&b, 2)] {
         let body = serde_json::to_string(&serde_json::json!({
             "session_ref": reference,
             "max_events": 10
@@ -187,9 +192,23 @@ async fn production_watch_route_ingests_and_subscriber_receives_scoped_events() 
         );
     }
 
+    // Чужой environment не проходит binding и не попадает в EventLog.
+    let foreign = post(
+        address,
+        "/v1/watch",
+        &token,
+        &serde_json::to_string(&serde_json::json!({
+            "session_ref": c,
+            "max_events": 10
+        }))
+        .expect("foreign body"),
+    )
+    .await;
+    assert!(foreign.starts_with("HTTP/1.1 403"), "foreign: {foreign}");
+
     // Подписчик читает /v1/events; тест не вызывает ingest напрямую.
     let all = events(&get(address, "/v1/events?cursor=0", &token).await);
-    assert_eq!(all.len(), 6);
+    assert_eq!(all.len(), 5);
     assert!(
         all.iter()
             .all(|event| event["installation_id"] == "dsh-install")
@@ -228,13 +247,7 @@ async fn production_watch_route_ingests_and_subscriber_receives_scoped_events() 
         )
         .await,
     );
-    assert_eq!(env_other.len(), 1);
-    assert_eq!(
-        env_other[0]
-            .pointer("/session_ref/native_session_id")
-            .and_then(|v| v.as_str()),
-        Some("native-c")
-    );
+    assert!(env_other.is_empty(), "env-other не должен получать события");
 
     let only_a = events(&get(address, "/v1/events?cursor=0&session_id=native-a", &token).await);
     assert_eq!(only_a.len(), 3);
