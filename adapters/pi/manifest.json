@@ -1,0 +1,9 @@
+{
+  "id": "harnessport-pi",
+  "kind": "engine-adapter",
+  "version": "0.1.0",
+  "sdk_api": "1",
+  "engine": "pi",
+  "entry": ["node", "index.mjs"],
+  "permissions": ["session.read", "session.watch"]
+}

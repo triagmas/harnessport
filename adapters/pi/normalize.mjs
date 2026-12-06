@@ -1,0 +1,143 @@
+// Нормализация Pi SessionManager/JSONL в v1 SessionRef/историю.
+// Ветвление сохраняется: entries несут parentId, дерево не схлопывается.
+
+export const ENGINE_ID = 'pi'
+
+export function sessionRef({ environmentId, installationId, nativeSessionId, projectId = null }) {
+  if (typeof environmentId !== 'string' || environmentId.length === 0) {
+    throw new Error('sessionRef: environmentId обязателен')
+  }
+  if (typeof nativeSessionId !== 'string' || nativeSessionId.length === 0) {
+    throw new Error('sessionRef: nativeSessionId обязателен')
+  }
+  return {
+    installation: { environment_id: environmentId, engine_id: ENGINE_ID, installation_id: installationId },
+    native_session_id: nativeSessionId,
+    project_id: projectId ?? null,
+  }
+}
+
+export function normalizeSessions(rawSessions, { environmentId, installationId }) {
+  const seen = new Map()
+  for (const raw of rawSessions ?? []) {
+    const id = raw?.id ?? raw?.native_session_id
+    if (typeof id !== 'string' || id.length === 0) continue
+    const ref = sessionRef({ environmentId, installationId, nativeSessionId: id, projectId: raw.cwd || null })
+    const key = JSON.stringify([ref.installation.environment_id, ref.installation.engine_id,
+      ref.installation.installation_id, ref.native_session_id])
+    if (seen.has(key)) continue
+    seen.set(key, {
+      ...ref,
+      name: typeof raw.name === 'string' ? raw.name : null,
+      cwd: typeof raw.cwd === 'string' ? raw.cwd : null,
+      message_count: Number.isInteger(raw.messageCount) ? raw.messageCount : null,
+      parent_session_path: typeof raw.parentSessionPath === 'string' ? raw.parentSessionPath : null,
+      created: raw.created instanceof Date ? raw.created.toISOString() : raw.created ?? null,
+      modified: raw.modified instanceof Date ? raw.modified.toISOString() : raw.modified ?? null,
+    })
+  }
+  return [...seen.values()]
+}
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+}
+
+/** Сообщение Pi → v1 history message. Tool/thinking не выдаём за текст. */
+export function normalizeEntry(entry) {
+  if (entry?.type !== 'message' || !entry.message) return null
+  const message = entry.message
+  const role = message.role === 'user' ? 'user' : message.role === 'assistant' ? 'assistant' : null
+  if (!role) return null
+  const text = textFromContent(message.content)
+  return {
+    id: entry.id,
+    parent_id: entry.parentId ?? null,
+    role,
+    blocks: text.length > 0 ? [{ type: 'text', text }] : [],
+    timestamp: entry.timestamp ?? null,
+  }
+}
+
+/** Дерево Pi → плоский список с parentId и branch-маркерами. */
+export function normalizeTree(tree) {
+  const nodes = []
+  const walk = (node, depth) => {
+    if (!node?.entry || node.entry.type === 'session') {
+      for (const child of node?.children ?? []) walk(child, depth)
+      return
+    }
+    nodes.push({
+      id: node.entry.id,
+      parent_id: node.entry.parentId ?? null,
+      type: node.entry.type,
+      depth,
+      label: node.label ?? null,
+      children: (node.children ?? []).length,
+    })
+    for (const child of node.children ?? []) walk(child, depth + 1)
+  }
+  for (const root of tree ?? []) walk(root, 0)
+  return nodes
+}
+
+export function buildHistory({ entries, tree, leafId, contextMessages, installationId, environmentId, nativeSessionId, cwd }) {
+  const messages = (contextMessages ?? []).flatMap(raw => {
+    const role = raw?.role === 'user' ? 'user' : raw?.role === 'assistant' ? 'assistant' : null
+    if (!role) return []
+    const text = textFromContent(raw.content)
+    return text.length > 0 ? [{ type: 'message', role, blocks: [{ type: 'text', text }] }] : []
+  })
+  return {
+    session_ref: sessionRef({ environmentId, installationId, nativeSessionId, projectId: cwd ?? null }),
+    leaf_id: leafId ?? null,
+    entries: (entries ?? []).map(entry => ({
+      id: entry.id,
+      parent_id: entry.parentId ?? null,
+      type: entry.type,
+      timestamp: entry.timestamp ?? null,
+      message: entry.type === 'message' ? normalizeEntry(entry) : null,
+    })),
+    tree: normalizeTree(tree),
+    branches: normalizeTree(tree).filter(node => node.children > 1),
+    messages,
+  }
+}
+
+/** Снимок новых message-записей после cursor (read-only poll, не live bridge). */
+export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cwd }) {
+  const start = cursor
+    ? Math.max(0, entries.findIndex(entry => entry.id === cursor) + 1)
+    : 0
+  const events = []
+  let last = cursor ?? null
+  for (const entry of entries.slice(start)) {
+    const message = normalizeEntry(entry)
+    if (!message) continue
+    events.push({
+      type: 'message',
+      session_ref: ref,
+      id: entry.id,
+      parent_id: entry.parentId ?? null,
+      role: message.role,
+      blocks: message.blocks,
+      timestamp: entry.timestamp ?? null,
+      mode: 'file-snapshot',
+    })
+    last = entry.id
+    if (events.length >= maxEvents) break
+  }
+  return {
+    events,
+    cursor: last,
+    bounded: { max_events: maxEvents },
+    mode: 'file-snapshot',
+    incomplete: false,
+    cwd: cwd ?? null,
+  }
+}
