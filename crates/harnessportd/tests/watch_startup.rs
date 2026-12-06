@@ -262,11 +262,23 @@ async fn shipped_daemon_rejects_foreign_scope_from_adapter() {
         response.starts_with("HTTP/1.1 502"),
         "чужой ответ адаптера должен быть отклонён: {response}"
     );
-    let events =
-        data_events(&request(daemon.address, "GET", "/v1/events?cursor=0", &token, "").await);
+    assert!(
+        response.contains("PERMISSION_REQUIRED"),
+        "typed error обязателен: {response}"
+    );
+    let raw = request(daemon.address, "GET", "/v1/events?cursor=0", &token, "").await;
+    assert!(
+        raw.starts_with("HTTP/1.1 200"),
+        "GET /v1/events должен быть успешным: {raw}"
+    );
+    assert!(
+        raw.contains("event: cursor") || raw.contains("\"cursor\":"),
+        "ожидался SSE cursor-кадр: {raw}"
+    );
+    let events = data_events(&raw);
     assert!(
         events.is_empty(),
-        "чужой scope не должен попасть в EventLog"
+        "валидное первое событие не должно записаться при чужом втором (нет частичной записи)"
     );
     drop(daemon);
     let _ = std::fs::remove_dir_all(work);
