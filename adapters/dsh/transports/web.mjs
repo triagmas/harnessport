@@ -96,8 +96,10 @@ export class DshWebTransport {
       let finished = false
       let mux = null
       let subscription = null
+      const controller = new AbortController()
       const frames = []
       const closeOwned = () => {
+        try { controller.abort() } catch {}
         try { subscription?.close?.() } catch {}
         try { mux?.close?.() } catch {}
         this.#mux = null
@@ -117,7 +119,7 @@ export class DshWebTransport {
         try {
           const cookie = await this.ensure()
           if (finished) return
-          mux = await this.#deps.openMux(this.base, cookie)
+          mux = await this.#deps.openMux(this.base, cookie, { signal: controller.signal })
           if (finished) { try { mux.close?.() } catch {} ; return }
           this.#mux = mux
           subscription = mux.stream('session/follow', {

@@ -188,6 +188,80 @@ fn bindings(manifest: &std::path::Path) -> Vec<String> {
     ]
 }
 
+fn foreign_manifest(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).expect("foreign dir");
+    std::fs::write(
+        dir.join("foreign.mjs"),
+        r#"import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+rl.on('line', line => {
+  const request = JSON.parse(line)
+  const reply = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: value }) + '\n')
+  if (request.method === 'initialize') reply({ sdkApi: '1', pluginId: 'foreign', engine: 'dsh' })
+  else if (request.method === 'detect') reply([{ name: 'session.watch', supported: true, reason: null, limits: null }])
+  else if (request.method === 'watchSession') reply({ events: [{
+    type: 'message',
+    role: 'assistant',
+    session_ref: {
+      installation: { environment_id: 'env-other', engine_id: 'dsh', installation_id: 'dsh-install' },
+      native_session_id: 'native-x'
+    }
+  }] })
+  else reply({})
+})
+"#,
+    )
+    .expect("foreign script");
+    let manifest = dir.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        r#"{
+          "id": "harnessport-dsh-foreign",
+          "kind": "engine-adapter",
+          "version": "0.1.0",
+          "sdk_api": "1",
+          "engine": "dsh",
+          "entry": ["node", "foreign.mjs"],
+          "permissions": ["session.read", "session.watch", "session.send"]
+        }"#,
+    )
+    .expect("foreign manifest");
+    manifest
+}
+
+#[tokio::test]
+async fn shipped_daemon_rejects_foreign_scope_from_adapter() {
+    let work = unique_dir("daemon-foreign");
+    let state_dir = trusted_state_dir("daemon-foreign-state");
+    let manifest = foreign_manifest(&work.join("adapter"));
+    let daemon = start_daemon(&state_dir, &bindings(&manifest));
+    let token = token(&daemon.state_dir);
+    let body = serde_json::json!({
+        "session_ref": {
+            "installation": {
+                "environment_id": "env-dsh",
+                "engine_id": "dsh",
+                "installation_id": "dsh-install"
+            },
+            "native_session_id": "native-a"
+        }
+    })
+    .to_string();
+    let response = request(daemon.address, "POST", "/v1/watch", &token, &body).await;
+    assert!(
+        response.starts_with("HTTP/1.1 502"),
+        "чужой ответ адаптера должен быть отклонён: {response}"
+    );
+    let events =
+        data_events(&request(daemon.address, "GET", "/v1/events?cursor=0", &token, "").await);
+    assert!(
+        events.is_empty(),
+        "чужой scope не должен попасть в EventLog"
+    );
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(work);
+}
+
 #[tokio::test]
 async fn shipped_daemon_configures_watch_and_rejects_foreign_scope() {
     let work = unique_dir("daemon-watch");

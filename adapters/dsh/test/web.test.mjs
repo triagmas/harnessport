@@ -79,17 +79,24 @@ test('watch error rejects typed disconnect and closes owned mux', async () => {
   assert.ok(closed.includes('mux'))
 })
 
-test('watch deadline covers stalled openMux', async () => {
+test('watch deadline aborts pending openMux connect', async () => {
+  let aborted = false
   const deps = {
     loadToken: () => 'token',
     login: async () => 'cookie=1',
-    openMux: () => new Promise(() => {}),
+    openMux: (base, cookie, { signal } = {}) => new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => {
+        aborted = true
+        reject(new Error('mux: открытие отменено'))
+      }, { once: true })
+    }),
   }
   const transport = new DshWebTransport({ base: 'http://127.0.0.1:3080', deps })
   await assert.rejects(
     () => transport.watch({ native_session_id: 'web-1' }, { timeoutMs: 50 }),
     error => error.code === 'DISCONNECTED' && /таймаут/.test(error.message),
   )
+  assert.equal(aborted, true, 'connect должен быть отменён')
 })
 
 test('repeated watch closes every mux without leaks', async () => {
@@ -142,6 +149,43 @@ test('legacy openMux routes error to streaming onError instead of TypeError', as
     })
     await new Promise(resolve => setTimeout(resolve, 30))
     assert.deepEqual(errors, ['boom'])
+  } finally {
+    if (previous === undefined) delete process.env.DSH_WS_PATH
+    else process.env.DSH_WS_PATH = previous
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('legacy openMux aborts connecting socket on signal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hp-fake-ws-abort-'))
+  const module = join(dir, 'fake-ws.mjs')
+  writeFileSync(module, `export const instances = []
+export class WebSocket {
+  constructor() {
+    this.handlers = {}
+    this.closed = false
+    this.terminated = false
+    instances.push(this)
+  }
+  on(event, handler) { this.handlers[event] = handler }
+  send() {}
+  close() { this.closed = true }
+  terminate() { this.terminated = true }
+}
+`)
+  const previous = process.env.DSH_WS_PATH
+  process.env.DSH_WS_PATH = module
+  try {
+    const { openMux } = await import('../../../daemon/src/web.mjs')
+    const fake = await import(module)
+    const controller = new AbortController()
+    const pending = openMux('http://127.0.0.1:3080', 'cookie=1', { signal: controller.signal })
+    setTimeout(() => controller.abort(), 10)
+    await assert.rejects(pending, /отменено/)
+    const socket = fake.instances[0]
+    assert.ok(socket.closed || socket.terminated, 'connecting socket закрыт/terminated')
+    // Поздний open после abort не должен ломать teardown.
+    socket.handlers.open?.()
   } finally {
     if (previous === undefined) delete process.env.DSH_WS_PATH
     else process.env.DSH_WS_PATH = previous

@@ -510,9 +510,29 @@ impl CoreState {
         max_events: u32,
     ) -> Result<Vec<EventEnvelope>, PortError> {
         let events = adapter.watch_events(session.clone(), max_events).await?;
-        let mut appended = Vec::new();
-        let mut log = self.events.lock().expect("events");
+        // Сначала полная проверка identity всех событий, потом запись: чужой
+        // scope не должен ни попасть в EventLog, ни вызвать частичную запись.
+        let mut envelopes = Vec::new();
         for (index, event) in events.iter().enumerate() {
+            let returned: SessionRef =
+                serde_json::from_value(event.get("session_ref").cloned().ok_or_else(|| {
+                    PortError::new(ErrorCode::EngineError, "watch-событие без session_ref")
+                })?)
+                .map_err(|error| {
+                    PortError::new(
+                        ErrorCode::EngineError,
+                        format!("watch-событие: некорректный session_ref: {error}"),
+                    )
+                })?;
+            if returned.installation.environment_id != session.installation.environment_id
+                || returned.installation.engine_id != session.installation.engine_id
+                || returned.installation.installation_id != session.installation.installation_id
+                || returned.native_session_id != session.native_session_id
+            {
+                return Err(PortError::permission_required(
+                    "адаптер вернул событие чужого scope: запись отклонена",
+                ));
+            }
             let payload = match event.get("type").and_then(|value| value.as_str()) {
                 Some("message") => EventPayload::Message {
                     session_ref: session.clone(),
@@ -534,12 +554,16 @@ impl CoreState {
                 },
                 _ => continue,
             };
-            let envelope = EventEnvelope::new(session.installation.environment_id.clone(), payload)
-                .with_session(session.clone());
-            log.append(envelope.clone())?;
-            appended.push(envelope);
+            envelopes.push(
+                EventEnvelope::new(session.installation.environment_id.clone(), payload)
+                    .with_session(session.clone()),
+            );
         }
-        Ok(appended)
+        let mut log = self.events.lock().expect("events");
+        for envelope in &envelopes {
+            log.append(envelope.clone())?;
+        }
+        Ok(envelopes)
     }
 
     /// Operator-configured watch binding: манифест + конкретная среда/установка.
