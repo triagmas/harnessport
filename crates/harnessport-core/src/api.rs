@@ -15,8 +15,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::events::EventEnvelope;
-use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId};
+use harnessport_protocol::events::{EventEnvelope, EventPayload};
+use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, SessionRef};
 use harnessport_runtimes::RuntimeInventory;
 use serde::Deserialize;
 use serde_json::json;
@@ -495,6 +495,47 @@ impl CoreState {
         .await
     }
 
+    /// Production ingestion watchSession: adapter events → типизированные
+    /// EventEnvelope → EventLog. Текст истории в payload не попадает.
+    pub async fn ingest_watch_events(
+        &self,
+        adapter: &mut crate::plugin_process::ProcessAdapter,
+        session: &SessionRef,
+        max_events: u32,
+    ) -> Result<Vec<EventEnvelope>, PortError> {
+        let events = adapter.watch_events(session.clone(), max_events).await?;
+        let mut appended = Vec::new();
+        let mut log = self.events.lock().expect("events");
+        for (index, event) in events.iter().enumerate() {
+            let payload = match event.get("type").and_then(|value| value.as_str()) {
+                Some("message") => EventPayload::Message {
+                    session_ref: session.clone(),
+                    message_id: format!("{}:{index}", session.native_session_id),
+                    role: event
+                        .get("role")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("assistant")
+                        .to_string(),
+                },
+                Some("turn") => EventPayload::Session {
+                    session_ref: session.clone(),
+                    state: if event.get("state").and_then(|value| value.as_str()) == Some("started")
+                    {
+                        "running".to_string()
+                    } else {
+                        "idle".to_string()
+                    },
+                },
+                _ => continue,
+            };
+            let envelope = EventEnvelope::new(session.installation.environment_id.clone(), payload)
+                .with_session(session.clone());
+            log.append(envelope.clone())?;
+            appended.push(envelope);
+        }
+        Ok(appended)
+    }
+
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
@@ -543,6 +584,10 @@ struct CursorQuery {
     cursor: u64,
     #[serde(default)]
     environment_id: Option<String>,
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     stream_id: Option<String>,
 }
@@ -851,13 +896,25 @@ async fn events(
         .unwrap_or(query.cursor)
         .max(query.cursor);
     // Область: запрошенное окружение не должно получать события других сред.
-    let replay: Vec<_> = match query.environment_id.as_deref() {
+    let mut replay: Vec<_> = match query.environment_id.as_deref() {
         Some(requested) => replay
             .into_iter()
             .filter(|event| event.environment_id.as_str() == requested)
             .collect(),
         None => replay,
     };
+    if let Some(installation) = query.installation_id.as_deref() {
+        replay.retain(|event| event.installation_id.as_deref() == Some(installation));
+    }
+    if let Some(session) = query.session_id.as_deref() {
+        replay.retain(|event| {
+            event
+                .session_ref
+                .as_ref()
+                .map(|reference| reference.native_session_id == session)
+                .unwrap_or(false)
+        });
+    }
     let cursor = window_cursor;
     drop(log);
 
