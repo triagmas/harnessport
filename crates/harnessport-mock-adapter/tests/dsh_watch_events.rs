@@ -139,14 +139,33 @@ fn events(response: &str) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn production_watch_ingestion_is_scoped_through_events_api() {
     let dir = unique_dir("watch-ingest");
-    let state_dir = dir.join("state");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
+    // Windows: CoreState сам создаёт защищённый DACL только в доверенном
+    // родителе; Unix: заранее 0700.
+    #[cfg(windows)]
+    let state_dir = {
+        let base = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".harnessport-r3-tests");
+        std::fs::create_dir_all(&base).expect("trusted test root");
+        base.join(format!(
+            "state-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("время")
+                .as_nanos()
+        ))
+    };
     #[cfg(unix)]
-    {
+    let state_dir = {
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
             .expect("state perms");
-    }
+        state_dir
+    };
     let state = CoreState::new(&state_dir).expect("core state");
     let manifest = fixture_manifest(&dir.join("adapter"));
     let a = session("env-dsh", "native-a");
