@@ -199,14 +199,24 @@ rl.on('line', line => {
   const reply = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: value }) + '\n')
   if (request.method === 'initialize') reply({ sdkApi: '1', pluginId: 'foreign', engine: 'dsh' })
   else if (request.method === 'detect') reply([{ name: 'session.watch', supported: true, reason: null, limits: null }])
-  else if (request.method === 'watchSession') reply({ events: [{
-    type: 'message',
-    role: 'assistant',
-    session_ref: {
-      installation: { environment_id: 'env-other', engine_id: 'dsh', installation_id: 'dsh-install' },
-      native_session_id: 'native-x'
+  else if (request.method === 'watchSession') reply({ events: [
+    {
+      type: 'message',
+      role: 'assistant',
+      session_ref: {
+        installation: { environment_id: 'env-dsh', engine_id: 'dsh', installation_id: 'dsh-install' },
+        native_session_id: 'native-a'
+      }
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      session_ref: {
+        installation: { environment_id: 'env-other', engine_id: 'dsh', installation_id: 'dsh-install' },
+        native_session_id: 'native-x'
+      }
     }
-  }] })
+  ] })
   else reply({})
 })
 "#,
