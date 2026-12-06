@@ -21,7 +21,7 @@
 | R0: Audit/Design | Ревизия v1, SPEC v2, migration inventory | Владелец проверил и утвердил документы; никакого удаления/изменения runtime | — |
 | R1: Core contracts **DONE (2026-12-02)** | Типы, capabilities, events, ошибки, mock SDK | Независимый mock adapter проходит contract suite и безопасно деградирует при unsupported. Linux/WSL 160 тестов; Windows native 112 переносимых; ACL — R2a; macOS VFS отложен | R0 |
 | R2: Environment discovery **DONE (2026-12-05, squash `8599771`)** | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Linux 228/0; Windows workspace 172/0 + отдельный loopback smoke 1/0 (не дублировать); Windows ACL реализован. Реальные runtime/WSL/engine E2E и macOS — NOT VERIFIED; macOS VFS DEFERRED | R1 |
-| R3: DSH adapter | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят | R1–R2 |
+| R3: DSH adapter **IN PROGRESS** | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят. Реализация: `impl/r3-dsh-adapter`, `adapters/dsh`; реальный DSH/web E2E NOT VERIFIED | R1–R2 |
 | R4: Pi adapter | Обнаружение Pi и native session history | Проекты/диалоги, read-only history, capability-fenced resume/watch, Standalone PASS | R1–R2 |
 | R5: OpenCode + Codex | Отдельные адаптеры тех же контрактов | По каждому: detect, list, history; attach/fallback доказан независимо | R1–R2 |
 | R6: Live Attach/Bridge | Два интерфейса для одной сессии там, где API позволяет | Live events; без двойной записи; отключение Bridge не ломает CLI | R3–R5 |

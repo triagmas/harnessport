@@ -527,6 +527,69 @@ impl ProcessAdapter {
         let mut process = slot.lock().await;
         process.call_scoped(method, params, scope).await
     }
+
+    /// Bounded watch через `watchSession`: capability + scoped grant, затем
+    /// нормализованные события транспорта. Только чтение; session.send не трогает.
+    pub async fn watch_events(
+        &mut self,
+        session: SessionRef,
+        max_events: u32,
+    ) -> Result<Vec<Value>, PortError> {
+        session
+            .validate()
+            .map_err(|error| PortError::new(ErrorCode::SessionNotFound, error.to_string()))?;
+        if let Some(engine) = &self.manifest.engine {
+            if &session.installation.engine_id != engine {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!(
+                        "сессия принадлежит движку {}, адаптер обслуживает {engine}",
+                        session.installation.engine_id
+                    ),
+                ));
+            }
+        }
+        self.capabilities.require("session.watch")?;
+        let scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows("session.watch", &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(
+                "нет grant session.watch для этой среды/установки/сессии",
+            ));
+        }
+        let request_scope = RequestScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: None,
+        };
+        let value = self
+            .call_raw(
+                "watchSession",
+                serde_json::json!({ "sessionRef": session, "maxEvents": max_events }),
+                Some(request_scope),
+            )
+            .await?;
+        value
+            .get("events")
+            .and_then(|events| events.as_array())
+            .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    ErrorCode::EngineError,
+                    "watchSession не вернул массив events",
+                )
+            })
+    }
 }
 
 impl PluginPort for ProcessAdapter {

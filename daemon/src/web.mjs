@@ -80,12 +80,17 @@ export function webLogin(base, token) {
  * @param cookie - cookie из webLogin.
  * @returns { call, close }.
  */
-export function openMux(base, cookie) {
+export function openMux(base, cookie, { signal } = {}) {
   const { WebSocket } = resolveWs()
   const url = new URL(MUX_PATH, base)
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('mux: открытие отменено'))
+      return
+    }
     const ws = new WebSocket(url, { headers: { Cookie: cookie, Origin: url.origin } })
     const pending = new Map()
+    let opened = false
 
     const api = {
       call(endpoint, payload = { args: {} }, timeoutMs = 30000) {
@@ -123,15 +128,44 @@ export function openMux(base, cookie) {
       close() { ws.close() },
     }
 
-    ws.on('open', () => resolve(api))
+    const failAll = error => {
+      for (const [streamId, entry] of pending) {
+        pending.delete(streamId)
+        if (entry.streaming) entry.onError(error)
+        else entry.reject(error)
+      }
+    }
+    const cleanupSignal = () => signal?.removeEventListener?.('abort', onAbort)
+    const onAbort = () => {
+      cleanupSignal()
+      const error = new Error('mux: открытие отменено')
+      if (opened) {
+        try { ws.close() } catch {}
+      } else {
+        try {
+          if (typeof ws.terminate === 'function') ws.terminate()
+          else ws.close()
+        } catch {}
+        failAll(error)
+        reject(error)
+      }
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+
+    ws.on('open', () => {
+      opened = true
+      cleanupSignal()
+      resolve(api)
+    })
     ws.on('error', error => {
-      for (const entry of pending.values()) entry.reject(error)
-      pending.clear()
+      cleanupSignal()
+      failAll(error)
       reject(error)
     })
     ws.on('close', () => {
-      for (const entry of pending.values()) entry.reject(new Error('mux закрыт'))
-      pending.clear()
+      cleanupSignal()
+      failAll(new Error('mux закрыт'))
+      if (!opened) reject(new Error('mux закрыт до open'))
     })
     ws.on('message', data => {
       let message

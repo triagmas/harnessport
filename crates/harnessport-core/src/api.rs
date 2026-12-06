@@ -6,6 +6,8 @@
 
 use crate::auth::CoreAuth;
 use crate::events::{EventLog, RequestLedger, request_scope_key};
+use crate::grants::{Grant, GrantScope, GrantStore};
+use crate::ports::plugin::PluginPort;
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,9 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use harnessport_protocol::capability::Capability;
+use harnessport_protocol::capability::CapabilitySet;
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::events::EventEnvelope;
-use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId};
+use harnessport_protocol::events::{EventEnvelope, EventPayload};
+use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, SessionRef};
 use harnessport_runtimes::RuntimeInventory;
 use serde::Deserialize;
 use serde_json::json;
@@ -57,6 +60,8 @@ pub struct CoreState {
     _win_dir_guard: Option<std::sync::Arc<Vec<crate::win_acl::FileGuard>>>,
     /// Активные Connector-сессии: ровно одна на EnvironmentId.
     pub connectors: ConnectorSessions,
+    /// Operator-configured binding для production watch-пути.
+    watch_binding: Arc<Mutex<Option<WatchBinding>>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -383,6 +388,7 @@ impl CoreState {
             #[cfg(windows)]
             _win_dir_guard: Some(win_dir_guard),
             connectors: ConnectorSessions::default(),
+            watch_binding: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -495,6 +501,76 @@ impl CoreState {
         .await
     }
 
+    /// Production ingestion watchSession: adapter events → типизированные
+    /// EventEnvelope → EventLog. Текст истории в payload не попадает.
+    pub async fn ingest_watch_events(
+        &self,
+        adapter: &mut crate::plugin_process::ProcessAdapter,
+        session: &SessionRef,
+        max_events: u32,
+    ) -> Result<Vec<EventEnvelope>, PortError> {
+        let events = adapter.watch_events(session.clone(), max_events).await?;
+        // Сначала полная проверка identity всех событий, потом запись: чужой
+        // scope не должен ни попасть в EventLog, ни вызвать частичную запись.
+        let mut envelopes = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let returned: SessionRef =
+                serde_json::from_value(event.get("session_ref").cloned().ok_or_else(|| {
+                    PortError::new(ErrorCode::EngineError, "watch-событие без session_ref")
+                })?)
+                .map_err(|error| {
+                    PortError::new(
+                        ErrorCode::EngineError,
+                        format!("watch-событие: некорректный session_ref: {error}"),
+                    )
+                })?;
+            if returned.installation.environment_id != session.installation.environment_id
+                || returned.installation.engine_id != session.installation.engine_id
+                || returned.installation.installation_id != session.installation.installation_id
+                || returned.native_session_id != session.native_session_id
+            {
+                return Err(PortError::permission_required(
+                    "адаптер вернул событие чужого scope: запись отклонена",
+                ));
+            }
+            let payload = match event.get("type").and_then(|value| value.as_str()) {
+                Some("message") => EventPayload::Message {
+                    session_ref: session.clone(),
+                    message_id: format!("{}:{index}", session.native_session_id),
+                    role: event
+                        .get("role")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("assistant")
+                        .to_string(),
+                },
+                Some("turn") => EventPayload::Session {
+                    session_ref: session.clone(),
+                    state: if event.get("state").and_then(|value| value.as_str()) == Some("started")
+                    {
+                        "running".to_string()
+                    } else {
+                        "idle".to_string()
+                    },
+                },
+                _ => continue,
+            };
+            envelopes.push(
+                EventEnvelope::new(session.installation.environment_id.clone(), payload)
+                    .with_session(session.clone()),
+            );
+        }
+        let mut log = self.events.lock().expect("events");
+        for envelope in &envelopes {
+            log.append(envelope.clone())?;
+        }
+        Ok(envelopes)
+    }
+
+    /// Operator-configured watch binding: манифест + конкретная среда/установка.
+    pub fn set_watch_binding(&self, binding: Option<WatchBinding>) {
+        *self.watch_binding.lock().expect("watch binding") = binding;
+    }
+
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
@@ -528,6 +604,7 @@ pub fn build_router(state: CoreState) -> Router {
         .route("/v1/runtimes", get(runtimes))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/events", get(events))
+        .route("/v1/watch", post(watch))
         .route("/v1/sessions", get(sessions))
         .route("/v1/requests", post(claim_request_endpoint))
         .route(
@@ -537,12 +614,30 @@ pub fn build_router(state: CoreState) -> Router {
         .with_state(state)
 }
 
+/// Operator-configured watch target: манифест адаптера жёстко привязан к
+/// одной среде/установке/движку. Caller-supplied SessionRef не может их подменить.
+#[derive(Clone, Debug)]
+pub struct WatchBinding {
+    /// Путь к манифесту адаптера.
+    pub manifest: std::path::PathBuf,
+    /// Среда, к которой относится установка.
+    pub environment_id: EnvironmentId,
+    /// Идентификатор установки.
+    pub installation_id: String,
+    /// Движок адаптера.
+    pub engine_id: String,
+}
+
 #[derive(Deserialize)]
 struct CursorQuery {
     #[serde(default)]
     cursor: u64,
     #[serde(default)]
     environment_id: Option<String>,
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     stream_id: Option<String>,
 }
@@ -815,6 +910,94 @@ async fn request_status(
     }
 }
 
+#[derive(Deserialize)]
+struct WatchRequest {
+    session_ref: SessionRef,
+    #[serde(default)]
+    max_events: Option<u32>,
+}
+
+/// Production watch-путь: Core сам запускает operator-configured адаптер,
+/// проверяет capability negotiation и scope, затем пишет события в EventLog.
+async fn watch(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Json(request): Json<WatchRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(binding) = state.watch_binding.lock().expect("watch binding").clone() else {
+        return bad_request("watch adapter не сконфигурирован");
+    };
+    let session = request.session_ref;
+    if session.installation.engine_id != binding.engine_id
+        || session.installation.environment_id != binding.environment_id
+        || session.installation.installation_id != binding.installation_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(PortError::permission_required(
+                "session_ref не соответствует watch binding (environment/installation/engine)",
+            )),
+        )
+            .into_response();
+    }
+    let mut adapter = match state
+        .start_adapter_from_manifest_path(&binding.manifest)
+        .await
+    {
+        Ok(adapter) => adapter,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
+    };
+    let capabilities = match adapter.detect(binding.environment_id.clone()).await {
+        Ok(capabilities) => capabilities,
+        Err(error) => {
+            adapter.shutdown().await;
+            return (StatusCode::BAD_GATEWAY, Json(error)).into_response();
+        }
+    };
+    if !capabilities
+        .iter()
+        .any(|capability| capability.name == "session.watch" && capability.supported)
+    {
+        adapter.shutdown().await;
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(PortError::unsupported("адаптер не заявил session.watch")),
+        )
+            .into_response();
+    }
+    let grant = Grant {
+        id: format!("watch-{}", session.native_session_id),
+        permission: "session.watch".to_string(),
+        scope: GrantScope {
+            environment_id: binding.environment_id.clone(),
+            installation_id: Some(binding.installation_id.clone()),
+            engine_id: Some(binding.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        },
+        expires_at: std::time::SystemTime::now() + Duration::from_secs(300),
+    };
+    adapter = adapter.with_policy(
+        CapabilitySet::from([Capability::supported("session.watch")]),
+        GrantStore::from([grant]),
+    );
+    let result = state
+        .ingest_watch_events(&mut adapter, &session, request.max_events.unwrap_or(100))
+        .await;
+    adapter.shutdown().await;
+    match result {
+        Ok(events) => Json(json!({
+            "ingested": events.len(),
+            "session_ref": session,
+        }))
+        .into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(error)).into_response(),
+    }
+}
+
 async fn events(
     State(state): State<CoreState>,
     headers: HeaderMap,
@@ -851,13 +1034,25 @@ async fn events(
         .unwrap_or(query.cursor)
         .max(query.cursor);
     // Область: запрошенное окружение не должно получать события других сред.
-    let replay: Vec<_> = match query.environment_id.as_deref() {
+    let mut replay: Vec<_> = match query.environment_id.as_deref() {
         Some(requested) => replay
             .into_iter()
             .filter(|event| event.environment_id.as_str() == requested)
             .collect(),
         None => replay,
     };
+    if let Some(installation) = query.installation_id.as_deref() {
+        replay.retain(|event| event.installation_id.as_deref() == Some(installation));
+    }
+    if let Some(session) = query.session_id.as_deref() {
+        replay.retain(|event| {
+            event
+                .session_ref
+                .as_ref()
+                .map(|reference| reference.native_session_id == session)
+                .unwrap_or(false)
+        });
+    }
     let cursor = window_cursor;
     drop(log);
 

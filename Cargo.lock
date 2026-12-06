@@ -462,6 +462,7 @@ dependencies = [
 name = "harnessport-mock-adapter"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "harnessport-core",
  "harnessport-protocol",
  "rusqlite",

@@ -2,7 +2,7 @@
 
 **Независимая платформа для подключения AI coding agents, их окружений, проектов, нативных сессий и задач.**
 
-> **Проект в переходном состоянии.** Исполняемая версия репозитория — `0.1.0`, локальный Node.js gateway/UI для DeepSeek Harness. Архитектура V2 и документы объединены в `master`. R1 (Rust Core / Plugin SDK contracts) реализован и объединён 2026-12-02. R2 (Environment Layer) реализован и объединён в master 2026-12-05 (squash `8599771`): Linux 228 тестов; Windows native workspace 172 + отдельный loopback smoke 1 (тот же smoke входит в workspace, отдельно не суммируется). Реальные Docker/Podman/WSL/engine E2E не выполнялись — NOT VERIFIED; macOS VFS отложен. Не путайте заявленные цели с доступными функциями.
+> **Проект в переходном состоянии.** Исполняемая версия репозитория — `0.1.0`, локальный Node.js gateway/UI для DeepSeek Harness. Архитектура V2 и документы объединены в `master`. R1 (Rust Core / Plugin SDK contracts) реализован и объединён 2026-12-02. R3 (DSH Engine Adapter) реализуется в ветке `impl/r3-dsh-adapter` (implementation PR, merge не выполнялся). R2 (Environment Layer) реализован и объединён в master 2026-12-05 (squash `8599771`): Linux 228 тестов; Windows native workspace 172 + отдельный loopback smoke 1 (тот же smoke входит в workspace, отдельно не суммируется). Реальные Docker/Podman/WSL/engine E2E не выполнялись — NOT VERIFIED; macOS VFS отложен. Не путайте заявленные цели с доступными функциями.
 
 ## Что работает сейчас (v0.1.0)
 
