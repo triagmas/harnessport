@@ -360,3 +360,28 @@ test('injected limits останавливают scan/entries до чтения 
   )
   rmSync(root, { recursive: true, force: true })
 })
+
+test('wide sibling dir: глобальный budget останавливает enumeration', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hp-pi-wide-'))
+  const project = join(root, '--wide--'); mkdirSync(project)
+  for (let index = 0; index < 40; index += 1) {
+    writeFileSync(join(project, `s${index}.jsonl`), JSON.stringify({ type: 'session', version: 3, id: `s${index}`, timestamp: '2026-01-01T00:00:00.000Z', cwd: '/wide' }) + '\n')
+  }
+  const entriesLimit = createAdapter({
+    sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
+    limits: { max_entries_scanned: 5 },
+  })
+  await assert.rejects(
+    () => entriesLimit.listSessions({}, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /лимит записей при обходе/.test(error.message),
+  )
+  const filesLimit = createAdapter({
+    sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL,
+    limits: { max_files: 5 },
+  })
+  await assert.rejects(
+    () => filesLimit.listSessions({}, { environment_id: ENV }),
+    error => error.code === 'ENGINE_ERROR' && /лимит файлов/.test(error.message),
+  )
+  rmSync(root, { recursive: true, force: true })
+})

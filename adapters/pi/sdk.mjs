@@ -1,7 +1,7 @@
 // Загрузка существующего Pi SDK и bounded read-only чтение JSONL.
 // SDK используется только для open()/buildSessionContext после собственной
 // проверки файла; каталоги SDK не сканирует.
-import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -152,25 +152,33 @@ export class PiSessionSource {
       throw new PiSdkError('ENGINE_ERROR', 'превышен лимит каталогов Pi')
     }
     state.dirs += 1
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      state.entries += 1
-      if (state.entries > this.#limits.max_entries_scanned) {
-        throw new PiSdkError('ENGINE_ERROR', 'превышен лимит записей при обходе Pi')
+    // Инкрементальное перечисление: не материализуем readdir целиком.
+    const handle = opendirSync(dir)
+    try {
+      for (;;) {
+        const entry = handle.readSync()
+        if (!entry) break
+        state.entries += 1
+        if (state.entries > this.#limits.max_entries_scanned) {
+          throw new PiSdkError('ENGINE_ERROR', 'превышен лимит записей при обходе Pi')
+        }
+        if (entry.isSymbolicLink()) { this.#skipped.symlink += 1; continue }
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (depth >= this.#limits.max_depth) { this.#skipped.nested += 1; continue }
+          if (this.#contained(path)) this.#walk(path, depth + 1, state, files)
+          continue
+        }
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+        state.candidates += 1
+        if (state.candidates > this.#limits.max_files) {
+          throw new PiSdkError('ENGINE_ERROR', 'превышен лимит файлов Pi')
+        }
+        const info = this.#scanFile(path)
+        if (info) files.push(info)
       }
-      if (entry.isSymbolicLink()) { this.#skipped.symlink += 1; continue }
-      const path = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        if (depth >= this.#limits.max_depth) { this.#skipped.nested += 1; continue }
-        if (this.#contained(path)) this.#walk(path, depth + 1, state, files)
-        continue
-      }
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-      state.candidates += 1
-      if (state.candidates > this.#limits.max_files) {
-        throw new PiSdkError('ENGINE_ERROR', 'превышен лимит файлов Pi')
-      }
-      const info = this.#scanFile(path)
-      if (info) files.push(info)
+    } finally {
+      handle.closeSync()
     }
   }
 
