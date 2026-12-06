@@ -2,6 +2,7 @@ import test from 'node:test'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
 import { DshWebTransport, validateWebBase } from '../transports/web.mjs'
 
@@ -177,7 +178,7 @@ export class WebSocket {
   process.env.DSH_WS_PATH = module
   try {
     const { openMux } = await import('../../../daemon/src/web.mjs')
-    const fake = await import(module)
+    const fake = await import(pathToFileURL(module).href)
     const controller = new AbortController()
     const pending = openMux('http://127.0.0.1:3080', 'cookie=1', { signal: controller.signal })
     setTimeout(() => controller.abort(), 10)
