@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
+import { CodexSource } from '../sdk.mjs'
 
 const ENV = 'env-codex'
 const INSTALL = 'codex-install'
@@ -62,4 +63,27 @@ test('Codex missing root is NOT_INSTALLED and detect false', async () => {
   const detect = await adapter.detect({ environment_id: ENV })
   assert.equal(detect.find(c => c.name === 'session.read').supported, false)
   await assert.rejects(() => adapter.listSessions({}, { environment_id: ENV }), e => e.code === 'NOT_INSTALLED')
+})
+
+test('Codex discovery не удерживает rollouts и общий byte budget работает', async () => {
+  const { root } = makeRoot('codex-budget-1')
+  const dir = join(root, '2026', '01', '02')
+  mkdirSync(dir, { recursive: true })
+  for (let i = 2; i <= 4; i += 1) {
+    const records = [
+      { type: 'session_meta', ordinal: 0, timestamp: '2026-01-01T00:00:00.000Z', payload: { id: `codex-budget-${i}`, cwd: '/work', cli_version: '0.172.0' } },
+      { type: 'response_item', ordinal: 1, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(80) }] } },
+    ]
+    writeFileSync(join(dir, `rollout-2026-01-02T00-00-0${i}-codex-budget-${i}.jsonl`), records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  }
+  const source = new CodexSource({ sessionsRoot: root })
+  const files = await source.list()
+  assert.ok(files.length >= 4)
+  assert.ok(files.every(file => !('records' in file)), 'discovery хранит только metadata')
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: 200 } })
+  await assert.rejects(
+    () => adapter.listSessions({}, { environment_id: ENV }),
+    e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message),
+  )
+  rmSync(root, { recursive: true, force: true })
 })

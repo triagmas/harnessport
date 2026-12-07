@@ -13,6 +13,8 @@ export const LIMITS = {
   max_entries_scanned: 50000,
   max_file_bytes: 64 * 1024 * 1024,
   max_expanded_bytes: 128 * 1024 * 1024,
+  max_header_bytes: 64 * 1024,
+  max_scan_bytes: 512 * 1024 * 1024,
   max_records: 20000,
   max_line_bytes: 1024 * 1024,
   max_messages: 5000,
@@ -52,7 +54,7 @@ export class CodexSource {
       : real.startsWith(prefix)
   }
 
-  #read(path, stat) {
+  #readRaw(path, stat) {
     const compressed = path.endsWith('.zst')
     if (stat.size > this.#limits.max_file_bytes) {
       this.#skipped.oversized += 1
@@ -87,8 +89,40 @@ export class CodexSource {
     return buffer.toString('utf8')
   }
 
-  #parse(path, stat) {
-    const text = this.#read(path, stat)
+  // Discovery читает только header; полный rollout в памяти не удерживается.
+  #header(path, stat) {
+    if (path.endsWith('.zst')) {
+      const text = this.#readRaw(path, stat)
+      if (text === null) return null
+      const line = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'))
+      return this.#parseHeaderLine(line)
+    }
+    const fd = openSync(path, 'r')
+    try {
+      const before = fstatSync(fd)
+      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino) return null
+      const length = Math.min(before.size, this.#limits.max_header_bytes)
+      const buffer = Buffer.alloc(length)
+      readSync(fd, buffer, 0, length, 0)
+      const newline = buffer.indexOf(10)
+      const line = buffer.subarray(0, newline === -1 ? buffer.length : newline).toString('utf8')
+      return this.#parseHeaderLine(line)
+    } finally { closeSync(fd) }
+  }
+
+  #parseHeaderLine(line) {
+    if (Buffer.byteLength(line, 'utf8') > this.#limits.max_line_bytes) { this.#skipped.unsupported += 1; return null }
+    let header
+    try { header = JSON.parse(line) } catch { this.#skipped.malformed += 1; return null }
+    if (header?.type !== 'session_meta' || typeof header.payload?.id !== 'string') {
+      this.#skipped.malformed += 1
+      return null
+    }
+    return header
+  }
+
+  #parseFull(path, stat) {
+    const text = this.#readRaw(path, stat)
     if (text === null) return null
     const lines = text.split('\n')
     if (lines.length && lines[lines.length - 1] === '') lines.pop()
@@ -119,7 +153,7 @@ export class CodexSource {
     this.#assertReady()
     this.#skipped = { malformed: 0, symlink: 0, oversized: 0, nested: 0, unsupported: 0 }
     const files = []
-    const state = { dirs: 0, entries: 0, candidates: 0 }
+    const state = { dirs: 0, entries: 0, candidates: 0, bytes: 0 }
     const walk = (dir, depth) => {
       if (state.dirs >= this.#limits.max_dirs) throw new CodexError('ENGINE_ERROR', 'превышен лимит каталогов Codex')
       state.dirs += 1
@@ -143,15 +177,18 @@ export class CodexSource {
           const real = realpathSync(path)
           if (!this.#contained(real)) continue
           const stat = statSync(real)
-          const parsed = this.#parse(real, stat)
-          if (!parsed) continue
-          const meta = parsed.header.payload
+          state.bytes += stat.size
+          if (state.bytes > this.#limits.max_scan_bytes) {
+            throw new CodexError('ENGINE_ERROR', 'превышен общий бюджет чтения Codex')
+          }
+          const header = this.#header(real, stat)
+          if (!header) continue
+          const meta = header.payload
           files.push({
             path: real, id: meta.id, cwd: typeof meta.cwd === 'string' ? meta.cwd : '',
-            created: parsed.header.timestamp ?? null, modified: new Date(stat.mtimeMs).toISOString(),
+            created: header.timestamp ?? null, modified: new Date(stat.mtimeMs).toISOString(),
             model: null, cli_version: meta.cli_version ?? null, parent_thread_id: meta.parent_thread_id ?? null,
             size: stat.size, dev: stat.dev, ino: stat.ino, birthtime_ms: stat.birthtimeMs,
-            records: parsed.records,
           })
         }
       } finally { handle.closeSync() }
@@ -168,11 +205,21 @@ export class CodexSource {
     return matches[0]
   }
 
-  async history(id) {
+  async #load(id) {
     const info = await this.#info(id)
+    const stat = statSync(info.path)
+    const parsed = this.#parseFull(info.path, stat)
+    if (!parsed || parsed.header.payload.id !== id) {
+      throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id}: файл изменён/повреждён`)
+    }
+    return { info, records: parsed.records }
+  }
+
+  async history(id) {
+    const { info, records } = await this.#load(id)
     const messages = []
     let model = null
-    for (const record of info.records) {
+    for (const record of records) {
       const payload = record.payload
       if (record.type === 'turn_context' && typeof payload?.model === 'string') model = payload.model
       if (record.type !== 'response_item') continue
@@ -193,7 +240,7 @@ export class CodexSource {
   }
 
   async watch(id, cursor, maxEvents) {
-    const info = await this.#info(id)
+    const { info, records } = await this.#load(id)
     const anchor = `${info.dev}:${info.ino}:${Math.round(info.birthtime_ms)}:${info.id}`
     let decoded = null
     if (cursor) {
@@ -203,10 +250,10 @@ export class CodexSource {
       }
     }
     const start = decoded ? decoded.ordinal + 1 : 0
-    if (start > info.records.length) throw new CodexError('CURSOR_GAP', 'Codex cursor за пределами истории')
+    if (start > records.length) throw new CodexError('CURSOR_GAP', 'Codex cursor за пределами истории')
     const prefixHash = (end) => {
       const hash = createHash('sha256')
-      for (let i = 0; i < end; i += 1) hash.update(JSON.stringify(info.records[i]))
+      for (let i = 0; i < end; i += 1) hash.update(JSON.stringify(records[i]))
       return hash.digest('hex')
     }
     if (decoded && decoded.prefix !== prefixHash(decoded.ordinal + 1)) {
@@ -214,8 +261,8 @@ export class CodexSource {
     }
     const events = []
     let last = decoded ? decoded.ordinal : -1
-    for (let i = start; i < info.records.length; i += 1) {
-      const record = info.records[i]
+    for (let i = start; i < records.length; i += 1) {
+      const record = records[i]
       const payload = record.payload
       if (record.type === 'response_item' && payload?.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
         events.push({
