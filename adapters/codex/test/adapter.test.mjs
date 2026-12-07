@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, renameSync, symlinkSync, truncateSync } from 'node:fs'
 import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -111,5 +111,57 @@ test('zstd discovery читает только header; compressed multi-file bud
   // Общий compressed budget останавливает обход до разворачивания всех файлов.
   const budget = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: sizes[0] + sizes[1] } })
   await assert.rejects(() => budget.listSessions({}, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message))
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex cursor: rewrite, rotation, append, repeat, invalid', async () => {
+  const { root, file } = makeRoot('codex-cursor')
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const page = await adapter.watchSession({ sessionRef: ref('codex-cursor'), maxEvents: 1 }, { environment_id: ENV })
+  assert.deepEqual(page.events.map(e => e.id), ['codex-cursor:1'])
+  const repeat = await adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: page.cursor }, { environment_id: ENV })
+  assert.deepEqual(repeat.events.map(e => e.id), ['codex-cursor:2'], 'repeat того же cursor стабилен')
+  const next = await adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: page.cursor, maxEvents: 1 }, { environment_id: ENV })
+  assert.equal(next.events.length, 1)
+
+  // append сохраняет cursor
+  const before = readFileSync(file, 'utf8')
+  writeFileSync(file, before + JSON.stringify({ type: 'response_item', ordinal: 99, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'later' }] } }) + '\n')
+  const afterAppend = await adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: page.cursor }, { environment_id: ENV })
+  assert.ok(afterAppend.events.length >= 2)
+
+  // in-place rewrite prefix → gap
+  writeFileSync(file, before.replace('hello', 'hello-rewritten'))
+  await assert.rejects(() => adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: page.cursor }, { environment_id: ENV }), e => e.code === 'CURSOR_GAP')
+
+  // rename replacement → gap
+  const page2 = await adapter.watchSession({ sessionRef: ref('codex-cursor'), maxEvents: 1 }, { environment_id: ENV })
+  const replacement = `${file}.new`
+  writeFileSync(replacement, before)
+  renameSync(replacement, file)
+  await assert.rejects(() => adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: page2.cursor }, { environment_id: ENV }), e => e.code === 'CURSOR_GAP')
+
+  // invalid ordinals
+  for (const ordinal of [-1, 1.5, 1e9, '1']) {
+    const raw = JSON.parse(Buffer.from(page2.cursor, 'base64url').toString('utf8'))
+    raw.ordinal = ordinal
+    const bad = Buffer.from(JSON.stringify(raw), 'utf8').toString('base64url')
+    await assert.rejects(() => adapter.watchSession({ sessionRef: ref('codex-cursor'), cursor: bad }, { environment_id: ENV }), e => e.code === 'CURSOR_GAP')
+  }
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex duplicate id, symlink и oversize не выдают неоднозначный SessionRef', async () => {
+  const { root, file } = makeRoot('codex-dup')
+  const dir2 = join(root, '2026', '01', '03'); mkdirSync(dir2, { recursive: true })
+  writeFileSync(join(dir2, 'rollout-2026-01-03T00-00-00-codex-dup.jsonl'), readFileSync(file, 'utf8'))
+  symlinkSync(file, join(dir2, 'rollout-link.jsonl'))
+  const oversize = join(dir2, 'rollout-oversize.jsonl')
+  writeFileSync(oversize, '')
+  truncateSync(oversize, 64 * 1024 * 1024 + 1)
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const listed = await adapter.listSessions({}, { environment_id: ENV })
+  assert.equal(listed.sessions.length, 0, 'duplicate id не выдаётся')
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref('codex-dup') }, { environment_id: ENV }), e => e.code === 'SESSION_NOT_FOUND')
   rmSync(root, { recursive: true, force: true })
 })

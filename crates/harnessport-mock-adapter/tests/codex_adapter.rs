@@ -7,6 +7,8 @@ use harnessport_core::ports::plugin::PluginPort;
 use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::errors::ErrorCode;
 use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
@@ -57,6 +59,42 @@ fn wrapper(
     std::fs::write(&m, format!(r#"{{"id":"harnessport-{engine}-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"{engine}","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}}"#)).unwrap();
     m
 }
+fn opencode_wrapper(
+    dir: &std::path::Path,
+    endpoint: Option<&str>,
+    cli: &str,
+) -> std::path::PathBuf {
+    let index = repo().join("adapters/opencode/index.mjs");
+    let w = dir.join("wrapper.mjs");
+    let endpoint_line = endpoint
+        .map(|value| {
+            format!(
+                "process.env.HARNESSPORT_OPENCODE_ENDPOINT = {};\n",
+                serde_json::to_string(value).unwrap()
+            )
+        })
+        .unwrap_or_default();
+    std::fs::write(&w, format!(
+        "process.env.HARNESSPORT_OPENCODE_ENVIRONMENT = 'env-opencode';\nprocess.env.HARNESSPORT_OPENCODE_INSTALLATION = 'opencode-install';\nprocess.env.HARNESSPORT_OPENCODE_CLI_PATHS = {};\n{endpoint_line}await import({});\n",
+        serde_json::to_string(cli).unwrap(),
+        serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
+    )).unwrap();
+    let m = dir.join("manifest.json");
+    std::fs::write(&m, r#"{"id":"harnessport-opencode-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
+    m
+}
+fn start_mock_server() -> (std::process::Child, String) {
+    let mut child = Command::new("node")
+        .arg(repo().join("adapters/opencode/test/mock-server.mjs"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    (child, format!("http://127.0.0.1:{}", line.trim()))
+}
+
 fn session() -> SessionRef {
     SessionRef {
         installation: EngineInstallationRef {
@@ -186,14 +224,7 @@ async fn codex_denies_foreign_scope_and_unsupported() {
 async fn opencode_manifest_typed_unavailable() {
     let dir = unique("opencode-typed");
     std::fs::create_dir_all(&dir).unwrap();
-    let absent = dir.join("absent-data");
-    let manifest = wrapper(
-        &dir,
-        "opencode",
-        "opencode",
-        "HARNESSPORT_OPENCODE_DATA",
-        &absent,
-    );
+    let manifest = opencode_wrapper(&dir, None, "");
     let ledger = Arc::new(Mutex::new(RequestLedger::new()));
     let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
         .await
@@ -211,6 +242,95 @@ async fn opencode_manifest_typed_unavailable() {
         .list_sessions(EnvironmentId::new("env-opencode").unwrap())
         .await;
     assert!(matches!(listed, Err(e) if e.code == ErrorCode::NotInstalled));
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_mock_http_typed_core_contract() {
+    let (mut server, endpoint) = start_mock_server();
+    let dir = unique("opencode-mock");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(
+        detected
+            .iter()
+            .any(|c| c.name == "session.read" && c.supported)
+    );
+    let listed = adapter.list_sessions(env).await.unwrap();
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = adapter
+        .get_history(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-opencode").unwrap(),
+                engine_id: "opencode".to_string(),
+                installation_id: "opencode-install".to_string(),
+            },
+            native_session_id: "ses_mock".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        2
+    );
+    adapter.shutdown().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_found_but_unconfigured_is_unsupported() {
+    let dir = unique("opencode-found");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join(if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    });
+    std::fs::write(&bin, b"x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let manifest = opencode_wrapper(&dir, None, &bin.display().to_string());
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(detected.iter().all(|c| !c.supported));
+    let listed = adapter.list_sessions(env).await;
+    assert!(matches!(listed, Err(e) if e.code == ErrorCode::Unsupported));
     adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

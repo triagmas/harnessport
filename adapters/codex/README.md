@@ -29,8 +29,10 @@ session. Records are validated before use (JSON, `session_meta`, line/record
 limits); malformed files are skipped and counted.
 History exposes user/assistant text blocks, model from `turn_context`, and
 thread parent id. Tool payloads and developer/system prompts are not exposed.
-Cursor is opaque (record ordinal + inode generation + prefix fingerprint);
-replacement/rewrite → `CURSOR_GAP`, append keeps the cursor.
+Cursor is opaque (file record index + inode generation + prefix fingerprint);
+invalid/negative/fractional/out-of-range values → `CURSOR_GAP`; rewrite or
+replacement → `CURSOR_GAP`; append keeps the cursor. Duplicate native session
+ids are skipped, not exposed. History/watch responses are capped at 8 MiB.
 
 ## Limits
 

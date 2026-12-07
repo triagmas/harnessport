@@ -1,28 +1,39 @@
 # HarnessPort — OpenCode Engine Adapter
 
-Independent adapter package for OpenCode. Current environment has no OpenCode
-installation; this package is fail-closed until a supported native read-only
-API/format is verified.
+Read-only adapter for the documented OpenCode HTTP API. It connects only to an
+operator-configured, existing loopback endpoint. It never starts OpenCode, never
+reads its SQLite/config/auth stores and never sends prompts.
 
 ## Contract
 
 - `sdk_api: "1"`, engine `opencode`, line JSON-RPC over stdio.
-- `detect` → `Vec<Capability>`; all capabilities false with a typed reason.
-- `listSessions` → `NOT_INSTALLED` when no CLI/data root exists; otherwise
-  `UNSUPPORTED` (native read-only API/format not confirmed).
-- `getHistory`, `watchSession`, `sendMessage`, `resumeSession` → typed
-  `UNSUPPORTED`; no native store read, server spawn or prompt.
+- `detect` → `Vec<Capability>`; `session.read` true only when the configured
+  endpoint answers `GET /api/project`. `session.watch` and `session.send` false.
+- `listSessions`: `GET /api/project` + paginated `GET /api/session` (contract
+  `{data:[Session.Info], cursor:{next}}`).
+- `getHistory`: `GET /api/session/{id}` + paginated
+  `GET /api/session/{id}/message` (user text, assistant text/tool metadata).
+- `watchSession`, `sendMessage`, `resumeSession` → typed `UNSUPPORTED`.
+- No auto-start, no redirects, no remote endpoints, no writes, no server shutdown.
 
 ## Configuration
 
-| Variable | Meaning | Default |
-|---|---|---|
-| `HARNESSPORT_OPENCODE_ENVIRONMENT` | trusted environment binding | — |
-| `HARNESSPORT_OPENCODE_INSTALLATION` | installation id | `opencode` |
-| `HARNESSPORT_OPENCODE_DATA` | expected native data root (existence check only) | `~/.local/share/opencode` |
+| Variable | Meaning |
+|---|---|
+| `HARNESSPORT_OPENCODE_ENVIRONMENT` | trusted environment binding; required |
+| `HARNESSPORT_OPENCODE_INSTALLATION` | installation id; default `opencode` |
+| `HARNESSPORT_OPENCODE_ENDPOINT` | existing loopback URL, e.g. `http://127.0.0.1:4096` |
+| `HARNESSPORT_OPENCODE_AUTH` | optional bearer token; never logged |
+| `HARNESSPORT_OPENCODE_CLI_PATHS` | optional explicit executable candidates (delimiter-separated) |
 
-## Status
+Limits: 5 s request timeout, 8 MiB response cap, 10 session pages, 20 message
+pages, 5000 messages. API contract: <https://opencode.ai/docs/api> (OpenAPI
+`/docs/openapi.json`). Native OpenCode live server was NOT available; mock HTTP
+contract tests are the evidence, not a native E2E PASS.
 
-BLOCKED for native PASS: OpenCode not installed in WSL or Windows PATH.
-No native config, auth, database or history is read. Attach/fallback remains
-unimplemented until a documented versioned read-only API is available.
+## Discovery
+
+Executable detection requires a regular executable file (mode `0111` on Unix;
+`.exe`/`.cmd` file on Windows). Directories and non-executables are not counted.
+If an executable/data root exists but no endpoint is configured, operations
+return typed `UNSUPPORTED`; absence returns `NOT_INSTALLED`.

@@ -114,7 +114,7 @@ export class CodexAdapter {
     try {
       const data = await this.#ensureSource().history(ref.native_session_id)
       const info = data.info
-      return {
+      const result = {
         ...sessionRef({ environmentId: ref.installation.environment_id, installationId: this.#installationId, nativeSessionId: info.id, projectId: info.cwd || null }),
         session_ref: ref,
         project_id: info.cwd || null,
@@ -124,6 +124,8 @@ export class CodexAdapter {
         branches: [],
         mode: 'read-only-history',
       }
+      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 8 * 1024 * 1024) fail('UNSUPPORTED', 'Codex history превышает лимит IPC-ответа')
+      return result
     } catch (error) { fail(safeCode(error.code), error.message) }
   }
 
@@ -133,11 +135,13 @@ export class CodexAdapter {
     const maxEvents = Number.isInteger(params?.maxEvents) && params.maxEvents > 0 ? Math.min(params.maxEvents, 1000) : 100
     try {
       const data = await this.#ensureSource().watch(ref.native_session_id, cursor, maxEvents)
-      return {
+      const result = {
         events: data.events.map(event => ({ ...event, type: 'message', session_ref: ref, mode: 'file-snapshot' })),
         cursor: data.cursor, mode: 'file-snapshot', session_ref: ref,
         bounded: { max_events: maxEvents },
       }
+      if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 8 * 1024 * 1024) fail('UNSUPPORTED', 'Codex watch превышает лимит IPC-ответа')
+      return result
     } catch (error) { fail(safeCode(error.code), error.message) }
   }
 

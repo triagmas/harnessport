@@ -64,8 +64,9 @@ export class CodexSource {
     let buffer
     try {
       const before = fstatSync(fd)
-      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino) {
-        throw new CodexError('SESSION_NOT_FOUND', 'файл Codex изменён во время чтения')
+      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino
+        || before.size !== stat.size || before.size > this.#limits.max_file_bytes) {
+        throw new CodexError('SESSION_NOT_FOUND', 'файл Codex изменён/превышает лимит')
       }
       buffer = Buffer.alloc(before.size)
       let offset = 0
@@ -90,40 +91,57 @@ export class CodexSource {
   }
 
   // Discovery читает только header; полный rollout и zstd-body не разворачиваются.
-  async #zstdHeader(path) {
+  async #zstdHeader(path, stat) {
+    const fd = openSync(path, 'r')
+    const before = fstatSync(fd)
+    if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino
+      || before.size !== stat.size || before.size > this.#limits.max_file_bytes) {
+      closeSync(fd)
+      throw new CodexError('SESSION_NOT_FOUND', 'Codex zstd файл изменён/превышает лимит')
+    }
+    closeSync(fd)
     const reader = createReadStream(path)
     const decoder = createZstdDecompress()
     const chunks = []
     let total = 0
-    try {
+    let timer
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new CodexError('ENGINE_ERROR', 'таймаут чтения Codex zstd header')), 5000)
+    })
+    reader.on('error', error => decoder.destroy(error))
+    const consume = (async () => {
       for await (const chunk of reader.pipe(decoder)) {
-        total += chunk.length
+        const newline = chunk.indexOf(10)
+        const usable = newline >= 0 ? chunk.subarray(0, newline) : chunk
+        total += usable.length
         if (total > this.#limits.max_header_bytes) {
           throw new CodexError('UNSUPPORTED', 'Codex header превышает лимит')
         }
-        const newline = chunk.indexOf(10)
-        if (newline >= 0) {
-          chunks.push(chunk.subarray(0, newline))
-          return Buffer.concat(chunks).toString('utf8')
-        }
-        chunks.push(chunk)
+        chunks.push(usable)
+        if (newline >= 0) return Buffer.concat(chunks).toString('utf8')
       }
       return Buffer.concat(chunks).toString('utf8')
+    })()
+    try {
+      return await Promise.race([consume, deadline])
     } finally {
+      clearTimeout(timer)
       reader.destroy()
       decoder.destroy()
     }
   }
 
+
   async #header(path, stat) {
     if (path.endsWith('.zst')) {
-      const line = await this.#zstdHeader(path)
+      const line = await this.#zstdHeader(path, stat)
       return this.#parseHeaderLine(line)
     }
     const fd = openSync(path, 'r')
     try {
       const before = fstatSync(fd)
-      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino) return null
+      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino
+        || before.size !== stat.size || before.size > this.#limits.max_file_bytes) return null
       const length = Math.min(before.size, this.#limits.max_header_bytes)
       const buffer = Buffer.alloc(length)
       readSync(fd, buffer, 0, length, 0)
@@ -217,7 +235,16 @@ export class CodexSource {
       } finally { handle.closeSync() }
     }
     await walk(this.#realRoot, 0)
-    return files
+    const seen = new Map()
+    for (const file of files) {
+      if (!file.id || !file.id.trim()) { this.#skipped.malformed += 1; continue }
+      if (seen.has(file.id)) {
+        this.#skipped.unsupported += 1
+        seen.get(file.id).duplicate = true
+        file.duplicate = true
+      } else seen.set(file.id, file)
+    }
+    return [...seen.values()].filter(file => !file.duplicate)
   }
 
   async #info(id) {
@@ -230,8 +257,15 @@ export class CodexSource {
 
   async #load(id) {
     const info = await this.#info(id)
-    const stat = statSync(info.path)
-    const parsed = this.#parseFull(info.path, stat)
+    const real = realpathSync(info.path)
+    if (real !== info.path || !this.#contained(real)) {
+      throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id}: путь изменён`)
+    }
+    const stat = statSync(real)
+    if (stat.dev !== info.dev || stat.ino !== info.ino || stat.size !== info.size) {
+      throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id}: identity изменена`)
+    }
+    const parsed = this.#parseFull(real, stat)
     if (!parsed || parsed.header.payload.id !== id) {
       throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id}: файл изменён/повреждён`)
     }
@@ -268,7 +302,9 @@ export class CodexSource {
     let decoded = null
     if (cursor) {
       try { decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { decoded = null }
-      if (!decoded || decoded.anchor !== anchor || typeof decoded.ordinal !== 'number') {
+      if (!decoded || decoded.anchor !== anchor || typeof decoded.prefix !== 'string'
+        || !Number.isSafeInteger(decoded.ordinal) || decoded.ordinal < 0
+        || decoded.ordinal >= records.length || cursor.length > 4096) {
         throw new CodexError('CURSOR_GAP', 'Codex cursor не найден: нужен reset')
       }
     }
@@ -288,11 +324,16 @@ export class CodexSource {
       const record = records[i]
       const payload = record.payload
       if (record.type === 'response_item' && payload?.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+        if (!Array.isArray(payload.content)) throw new CodexError('ENGINE_ERROR', 'Codex message.content не массив')
+        const blocks = []
+        for (const block of payload.content) {
+          if (!['text', 'input_text', 'output_text'].includes(block?.type)) continue
+          if (typeof block.text !== 'string') throw new CodexError('ENGINE_ERROR', 'Codex text block некорректен')
+          blocks.push({ type: 'text', text: block.text })
+        }
         events.push({
-          type: 'message', id: `${info.id}:${record.ordinal ?? i}`, ordinal: i,
-          role: payload.role,
-          blocks: (payload.content ?? []).filter(b => ['text', 'input_text', 'output_text'].includes(b?.type)).map(b => ({ type: 'text', text: String(b.text ?? '') })),
-          timestamp: record.timestamp ?? null,
+          type: 'message', id: `${info.id}:${i}`, ordinal: i,
+          role: payload.role, blocks, timestamp: record.timestamp ?? null,
         })
       }
       last = i
