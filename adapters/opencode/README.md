@@ -26,8 +26,11 @@ reads its SQLite/config/auth stores and never sends prompts.
 | `HARNESSPORT_OPENCODE_AUTH` | optional bearer token; never logged |
 | `HARNESSPORT_OPENCODE_CLI_PATHS` | optional explicit executable candidates (delimiter-separated) |
 
-Limits: 5 s request timeout, 8 MiB response cap, 10 session pages, 20 message
-pages, 5000 messages. API contract: <https://opencode.ai/docs/api> (OpenAPI
+Limits: 5 s deadline spans body consumption, incremental body cap 8 MiB, aggregate
+operation budget 32 MiB, 10 session pages, 20 message pages, 5000 messages.
+Incomplete/repeated pagination is a typed `UNSUPPORTED`, never a silent
+continuation. Response schema is pinned (`opencode-http-2026-12`) and validated;
+mismatch fails closed. API contract: <https://opencode.ai/docs/api> (OpenAPI
 `/docs/openapi.json`). Native OpenCode live server was NOT available; mock HTTP
 contract tests are the evidence, not a native E2E PASS.
 

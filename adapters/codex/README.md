@@ -27,8 +27,10 @@ Discovery stores metadata only; for `.jsonl.zst` it streams only the first line
 instead of expanding the rollout. Full rollout is parsed only for the selected
 session. Records are validated before use (JSON, `session_meta`, line/record
 limits); malformed files are skipped and counted.
-History exposes user/assistant text blocks, model from `turn_context`, and
-thread parent id. Tool payloads and developer/system prompts are not exposed.
+History/watch use one strict projection: user/assistant text blocks, stable
+file-index event IDs, model from `turn_context`, parent thread id. Malformed
+content is a typed error; tool payloads and developer/system prompts are not
+exposed. Responses above the Core 1 MiB IPC frame produce typed `UNSUPPORTED`.
 Cursor is opaque (file record index + inode generation + prefix fingerprint);
 invalid/negative/fractional/out-of-range values → `CURSOR_GAP`; rewrite or
 replacement → `CURSOR_GAP`; append keeps the cursor. Duplicate native session

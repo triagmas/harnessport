@@ -4,7 +4,16 @@ import { createAdapter } from './adapter.mjs'
 
 const adapter = createAdapter()
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-function write(value) { process.stdout.write(`${JSON.stringify(value)}\n`) }
+const MAX_FRAME_BYTES = 1048576
+function write(value) {
+  const line = JSON.stringify(value)
+  if (Buffer.byteLength(line, 'utf8') + 1 > MAX_FRAME_BYTES) {
+    const error = { jsonrpc: '2.0', id: value.id ?? null, error: { code: 'UNSUPPORTED', message: 'IPC frame превышает 1 MiB' } }
+    process.stdout.write(`${JSON.stringify(error)}\n`)
+    return
+  }
+  process.stdout.write(`${line}\n`)
+}
 
 lines.on('line', async line => {
   if (!line.trim()) return

@@ -1,9 +1,10 @@
 import { createServer } from 'node:http'
 
 const sessions = [{ id: 'ses_mock', projectID: 'prj_mock', title: 'Mock', time: { created: 1, updated: 2 } }]
+const large = process.env.MOCK_LARGE === '1' ? 'x'.repeat(1200000) : 'hi'
 const messages = [
   { id: 'm1', type: 'user', text: 'hello', time: { created: 3 } },
-  { id: 'm2', type: 'assistant', agent: 'build', model: { providerID: 'p', modelID: 'm' }, time: { created: 4 }, content: [{ type: 'text', text: 'hi' }] },
+  { id: 'm2', type: 'assistant', agent: 'build', model: { providerID: 'p', modelID: 'm' }, time: { created: 4 }, content: [{ type: 'text', text: large }] },
 ]
 const server = createServer((req, res) => {
   res.setHeader('content-type', 'application/json')

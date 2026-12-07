@@ -4,7 +4,10 @@ import { delimiter, join, resolve } from 'node:path'
 
 const ENGINE_ID = 'opencode'
 const SAFE = new Set(['INCOMPATIBLE_VERSION', 'NOT_INSTALLED', 'UNSUPPORTED', 'PERMISSION_REQUIRED', 'SESSION_NOT_FOUND', 'ENGINE_ERROR'])
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost'])
+const LOOPBACK = new Set(['127.0.0.1', '[::1]'])
+const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
+const MAX_AGGREGATE_BYTES = 32 * 1024 * 1024
+const API_CONTRACT = 'opencode-http-2026-12'
 
 export class AdapterError extends Error {
   constructor(code, message) { super(message); this.name = 'AdapterError'; this.code = code; this.data = null }
@@ -24,7 +27,9 @@ function isExecutableFile(path) {
   try {
     const stat = statSync(path)
     if (!stat.isFile()) return false
-    return process.platform === 'win32' ? true : (stat.mode & 0o111) !== 0
+    return process.platform === 'win32'
+      ? /\.(exe|cmd|bat)$/i.test(path)
+      : (stat.mode & 0o111) !== 0
   } catch { return false }
 }
 
@@ -62,12 +67,19 @@ export class OpenCodeAdapter {
     this.#installationId = installationId
     this.#endpoint = endpoint ? validateEndpoint(endpoint) : null
     this.#auth = typeof auth === 'string' && auth.length > 0 ? auth : null
-    this.#cliPaths = cliPaths ?? (process.env.HARNESSPORT_OPENCODE_CLI_PATHS
-      ? process.env.HARNESSPORT_OPENCODE_CLI_PATHS.split(delimiter).filter(Boolean)
-      : [
-          ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map(dir => join(dir, process.platform === 'win32' ? 'opencode.exe' : 'opencode')),
-          ...(process.platform === 'win32' ? [resolve(homedir(), 'AppData/Roaming/npm/opencode.cmd')] : [resolve(homedir(), '.opencode/bin/opencode')]),
-        ])
+    if (cliPaths !== null) this.#cliPaths = cliPaths
+    else if (process.env.HARNESSPORT_OPENCODE_CLI_PATHS !== undefined) {
+      this.#cliPaths = process.env.HARNESSPORT_OPENCODE_CLI_PATHS.split(delimiter).filter(Boolean)
+    } else {
+      this.#cliPaths = [
+        ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).flatMap(dir => process.platform === 'win32'
+          ? [join(dir, 'opencode.exe'), join(dir, 'opencode.cmd')]
+          : [join(dir, 'opencode')]),
+        ...(process.platform === 'win32'
+          ? [resolve(homedir(), 'AppData/Roaming/npm/opencode.cmd')]
+          : [resolve(homedir(), '.opencode/bin/opencode')]),
+      ]
+    }
     this.#timeoutMs = timeoutMs
     this.#maxBytes = maxBytes
     this.#fetchImpl = fetchImpl
@@ -87,28 +99,72 @@ export class OpenCodeAdapter {
     return { cli, data: existsSync(this.#dataRoot), endpoint: this.#endpoint?.toString() ?? null }
   }
 
-  async #get(pathname) {
+  async #get(pathname, budget = { used: 0 }) {
     if (!this.#endpoint) fail('NOT_INSTALLED', 'OpenCode endpoint не сконфигурирован')
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs)
     const headers = { accept: 'application/json' }
     if (this.#auth) headers.authorization = `Bearer ${this.#auth}`
-    let response
     try {
-      response = await this.#fetchImpl(new URL(pathname, this.#endpoint), {
-        method: 'GET', headers, redirect: 'error', signal: controller.signal,
-      })
-    } catch (error) {
-      fail(error?.name === 'AbortError' ? 'ENGINE_ERROR' : 'NOT_INSTALLED', 'OpenCode endpoint недоступен')
+      let response
+      try {
+        response = await this.#fetchImpl(new URL(pathname, this.#endpoint), {
+          method: 'GET', headers, redirect: 'error', signal: controller.signal,
+        })
+      } catch (error) {
+        fail(error?.name === 'AbortError' ? 'ENGINE_ERROR' : 'NOT_INSTALLED', 'OpenCode endpoint недоступен')
+      }
+      if (response.status === 401) { await response.body?.cancel?.().catch(() => {}); fail('PERMISSION_REQUIRED', 'OpenCode endpoint требует авторизацию') }
+      if (response.status === 404) { await response.body?.cancel?.().catch(() => {}); fail('SESSION_NOT_FOUND', 'OpenCode объект не найден') }
+      if (!response.ok) { await response.body?.cancel?.().catch(() => {}); fail('ENGINE_ERROR', `OpenCode HTTP ${response.status}`) }
+      const length = Number(response.headers?.get?.('content-length') ?? 0)
+      if (length > this.#maxBytes) { await response.body?.cancel?.().catch(() => {}); fail('UNSUPPORTED', 'OpenCode response превышает лимит') }
+      if (!response.body?.getReader) fail('ENGINE_ERROR', 'OpenCode endpoint не вернул body')
+      const reader = response.body.getReader()
+      const chunks = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+          budget.used += value.byteLength
+          if (total > this.#maxBytes || budget.used > MAX_AGGREGATE_BYTES) {
+            await reader.cancel().catch(() => {})
+            fail('UNSUPPORTED', 'OpenCode response превышает лимит/бюджет')
+          }
+          chunks.push(Buffer.from(value))
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => {})
+        if (error instanceof AdapterError) throw error
+        fail(error?.name === 'AbortError' ? 'ENGINE_ERROR' : 'NOT_INSTALLED', 'OpenCode body недоступен/таймаут')
+      }
+      const text = Buffer.concat(chunks).toString('utf8')
+      try { return JSON.parse(text) } catch { fail('ENGINE_ERROR', 'OpenCode response не JSON') }
     } finally { clearTimeout(timer) }
-    if (response.status === 401) fail('PERMISSION_REQUIRED', 'OpenCode endpoint требует авторизацию')
-    if (response.status === 404) fail('SESSION_NOT_FOUND', 'OpenCode объект не найден')
-    if (!response.ok) fail('ENGINE_ERROR', `OpenCode HTTP ${response.status}`)
-    const length = Number(response.headers?.get?.('content-length') ?? 0)
-    if (length > this.#maxBytes) fail('UNSUPPORTED', 'OpenCode response превышает лимит')
-    const text = await response.text()
-    if (Buffer.byteLength(text, 'utf8') > this.#maxBytes) fail('UNSUPPORTED', 'OpenCode response превышает лимит')
-    try { return JSON.parse(text) } catch { fail('ENGINE_ERROR', 'OpenCode response не JSON') }
+  }
+
+  #validateProjects(projects) {
+    if (!Array.isArray(projects)) fail('INCOMPATIBLE_VERSION', 'OpenCode /api/project: ожидается Project[]')
+    const result = []
+    for (const project of projects) {
+      if (!project || typeof project !== 'object' || typeof project.id !== 'string' || project.id.length === 0) {
+        fail('INCOMPATIBLE_VERSION', 'OpenCode Project.id некорректен')
+      }
+      if (project.canonical !== undefined && typeof project.canonical !== 'string') fail('INCOMPATIBLE_VERSION', 'OpenCode Project.canonical некорректен')
+      result.push({ id: project.id, path: project.canonical ?? null, name: typeof project.name === 'string' ? project.name : null })
+    }
+    return result
+  }
+
+  #validatePage(body, what) {
+    if (!body || typeof body !== 'object' || !Array.isArray(body.data) || !body.cursor || typeof body.cursor !== 'object') {
+      fail('INCOMPATIBLE_VERSION', `OpenCode ${what}: ожидается {data[],cursor{}}`)
+    }
+    const next = body.cursor.next ?? null
+    if (next !== null && typeof next !== 'string') fail('INCOMPATIBLE_VERSION', `OpenCode ${what}: cursor.next некорректен`)
+    return { data: body.data, next }
   }
 
   async initialize() {
@@ -126,7 +182,7 @@ export class OpenCodeAdapter {
       ? (available.cli ? 'OpenCode найден, но endpoint не сконфигурирован' : 'OpenCode не установлен в проверенных путях, endpoint не задан')
       : null
     if (available.endpoint) {
-      try { await this.#get('/api/project'); supported = true } catch (error) {
+      try { this.#validateProjects(await this.#get('/api/project', { used: 0 })); supported = true } catch (error) {
         reason = error.message
         if (error.code === 'PERMISSION_REQUIRED') throw error
       }
@@ -145,29 +201,32 @@ export class OpenCodeAdapter {
       if (available.cli || available.data) fail('UNSUPPORTED', 'OpenCode найден, но endpoint не сконфигурирован')
       fail('NOT_INSTALLED', 'OpenCode не установлен в проверенных путях, endpoint не задан')
     }
-    const projects = await this.#get('/api/project')
-    if (!Array.isArray(projects)) fail('ENGINE_ERROR', 'OpenCode /api/project вернул не массив')
+    const budget = { used: 0 }
+    const projects = this.#validateProjects(await this.#get('/api/project', budget))
     const sessions = []
+    const seen = new Set()
     let cursor = null
     for (let page = 0; page < 10; page += 1) {
       const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '?limit=100'
-      const body = await this.#get(`/api/session${query}`)
-      if (!body || !Array.isArray(body.data)) fail('ENGINE_ERROR', 'OpenCode /api/session формат не подтверждён')
-      for (const item of body.data) {
-        if (!item || typeof item.id !== 'string' || item.id.length === 0) fail('ENGINE_ERROR', 'OpenCode session id некорректен')
-        if (sessions.some(session => session.native_session_id === item.id)) fail('ENGINE_ERROR', 'OpenCode duplicate session id')
+      const { data, next } = this.#validatePage(await this.#get(`/api/session${query}`, budget), '/api/session')
+      for (const item of data) {
+        if (!item || typeof item.id !== 'string' || !SESSION_ID.test(item.id)) fail('INCOMPATIBLE_VERSION', 'OpenCode session id некорректен')
+        if (seen.has(item.id)) fail('UNSUPPORTED', 'OpenCode duplicate session id в pagination')
+        seen.add(item.id)
+        if (item.projectID !== undefined && item.projectID !== null && typeof item.projectID !== 'string') fail('INCOMPATIBLE_VERSION', 'OpenCode projectID некорректен')
         sessions.push(sessionRef({
           environmentId, installationId: this.#installationId, nativeSessionId: item.id,
-          projectId: typeof item.projectID === 'string' ? item.projectID : (typeof item.directory === 'string' ? item.directory : null),
+          projectId: typeof item.projectID === 'string' ? item.projectID : null,
         }))
       }
-      cursor = body.cursor?.next ?? null
+      if (next && next === cursor) fail('UNSUPPORTED', 'OpenCode pagination cursor повторяется')
+      cursor = next
       if (!cursor) break
     }
+    if (cursor) fail('UNSUPPORTED', 'OpenCode pagination не завершена в пределах лимита')
     return {
-      sessions, mode: 'read-only-http',
-      projects: projects.map(project => ({ id: project?.id ?? null, path: project?.canonical ?? null, name: project?.name ?? null })),
-      source: 'opencode', endpoint: this.#endpoint.toString(),
+      sessions, mode: 'read-only-http', api_contract: API_CONTRACT,
+      projects, source: 'opencode', endpoint: this.#endpoint.toString(),
     }
   }
 
@@ -185,24 +244,43 @@ export class OpenCodeAdapter {
       || typeof ref.native_session_id !== 'string' || ref.native_session_id.length === 0) {
       fail('PERMISSION_REQUIRED', 'OpenCode sessionRef вне trusted scope')
     }
-    const info = await this.#get(`/api/session/${encodeURIComponent(ref.native_session_id)}`)
+    if (!SESSION_ID.test(ref.native_session_id)) fail('INCOMPATIBLE_VERSION', 'OpenCode native_session_id некорректен')
+    if (scope.session_ref !== undefined) {
+      const scoped = scope.session_ref
+      if (scoped?.native_session_id !== ref.native_session_id
+        || scoped?.installation?.environment_id !== environmentId
+        || scoped?.installation?.installation_id !== this.#installationId
+        || scoped?.installation?.engine_id !== ENGINE_ID) fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef')
+    }
+    const budget = { used: 0 }
+    const info = await this.#get(`/api/session/${encodeURIComponent(ref.native_session_id)}`, budget)
+    if (!info || typeof info !== 'object' || info.id !== ref.native_session_id) {
+      fail('INCOMPATIBLE_VERSION', 'OpenCode session metadata не совпадает с запрошенной')
+    }
     const messages = []
+    const seenMessages = new Set()
     let cursor = null
     for (let page = 0; page < 20; page += 1) {
       const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '?limit=200&order=asc'
-      const body = await this.#get(`/api/session/${encodeURIComponent(ref.native_session_id)}/message${query}`)
-      if (!body || !Array.isArray(body.data)) fail('ENGINE_ERROR', 'OpenCode message формат не подтверждён')
-      for (const item of body.data) {
+      const { data, next } = this.#validatePage(await this.#get(`/api/session/${encodeURIComponent(ref.native_session_id)}/message${query}`, budget), 'message')
+      for (const item of data) {
+        if (item?.sessionID !== undefined && item.sessionID !== ref.native_session_id) fail('PERMISSION_REQUIRED', 'OpenCode message относится к другой сессии')
         const normalized = normalizeMessage(item)
-        if (normalized) messages.push({ ...normalized, session_ref: ref })
+        if (normalized) {
+          if (seenMessages.has(normalized.id)) fail('UNSUPPORTED', 'OpenCode duplicate message id')
+          seenMessages.add(normalized.id)
+          messages.push({ ...normalized, session_ref: ref })
+        }
         if (messages.length > 5000) fail('UNSUPPORTED', 'OpenCode history превышает лимит сообщений')
       }
-      cursor = body.cursor?.next ?? null
+      if (next && next === cursor) fail('UNSUPPORTED', 'OpenCode pagination cursor повторяется')
+      cursor = next
       if (!cursor) break
     }
+    if (cursor) fail('UNSUPPORTED', 'OpenCode pagination не завершена в пределах лимита')
     return {
-      session_ref: ref, project_id: info?.projectID ?? null, parent_session_id: info?.parentID ?? null,
-      model: info?.model ?? null, messages, mode: 'read-only-http',
+      session_ref: ref, project_id: info.projectID ?? null, parent_session_id: info.parentID ?? null,
+      model: info.model ?? null, messages, mode: 'read-only-http', api_contract: API_CONTRACT,
     }
   }
 

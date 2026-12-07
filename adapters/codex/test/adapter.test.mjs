@@ -165,3 +165,33 @@ test('Codex duplicate id, symlink и oversize не выдают неоднозн
   await assert.rejects(() => adapter.getHistory({ sessionRef: ref('codex-dup') }, { environment_id: ENV }), e => e.code === 'SESSION_NOT_FOUND')
   rmSync(root, { recursive: true, force: true })
 })
+
+test('Codex shared projection: duplicate ordinal, invalid content, oversized zstd skip', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hp-codex-norm-'))
+  const dir = join(root, '2026', '04', '01'); mkdirSync(dir, { recursive: true })
+  const id = 'codex-norm'
+  const records = [
+    { type: 'session_meta', ordinal: 0, timestamp: '2026-04-01T00:00:00.000Z', payload: { id, cwd: '/n' } },
+    { type: 'response_item', ordinal: 7, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a' }] } },
+    { type: 'response_item', ordinal: 7, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'b' }] } },
+  ]
+  const file = join(dir, `rollout-2026-04-01T00-00-00-${id}.jsonl`)
+  writeFileSync(file, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const history = await adapter.getHistory({ sessionRef: ref(id) }, { environment_id: ENV })
+  assert.deepEqual(history.messages.map(m => m.id), [`${id}:1`, `${id}:2`])
+  assert.equal(new Set(history.messages.map(m => m.id)).size, 2)
+  const page = await adapter.watchSession({ sessionRef: ref(id) }, { environment_id: ENV })
+  assert.deepEqual(page.events.map(e => e.id), [`${id}:1`, `${id}:2`])
+
+  writeFileSync(file, [records[0], { type: 'response_item', ordinal: 1, payload: { type: 'message', role: 'user', content: 'bad' } }].map(r => JSON.stringify(r)).join('\n') + '\n')
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref(id) }, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
+  await assert.rejects(() => adapter.watchSession({ sessionRef: ref(id) }, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
+
+  const zst = join(dir, 'rollout-2026-04-01T00-01-00-codex-zst-big.jsonl.zst')
+  writeFileSync(zst, zstdCompressSync(Buffer.from(JSON.stringify(records[0]) + '\n')))
+  const limited = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_file_bytes: 10 } })
+  const listed = await limited.listSessions({}, { environment_id: ENV })
+  assert.equal(listed.sessions.length, 0)
+  rmSync(root, { recursive: true, force: true })
+})

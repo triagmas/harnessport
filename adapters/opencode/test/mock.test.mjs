@@ -76,3 +76,66 @@ test('OpenCode executable discovery counts files, not directories', async () => 
   assert.match(missingDetect.find(c => c.name === 'session.read').reason, /не установлен/)
   rmSync(root, { recursive: true, force: true })
 })
+
+async function routeServer(handler) {
+  const server = createServer(handler)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  return { server, endpoint: `http://127.0.0.1:${server.address().port}` }
+}
+const projectsBody = JSON.stringify([{ id: 'prj_1', canonical: '/w' }])
+
+test('OpenCode slow body, chunked oversize, repeated cursor', async () => {
+  const slow = await routeServer((req, res) => {
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"data":[')
+    setTimeout(() => res.end(']}'), 500)
+  })
+  const slowAdapter = createAdapter({ environmentId: ENV, endpoint: slow.endpoint, cliPaths: [], timeoutMs: 50 })
+  await assert.rejects(() => slowAdapter.listSessions({}, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
+  await new Promise(resolve => slow.server.close(resolve))
+
+  const big = await routeServer((req, res) => {
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"data":[')
+    res.write('{"id":"ses_big","projectID":"p","title":"' + 'x'.repeat(2000) + '"}')
+    res.end('],"cursor":{"next":null}}')
+  })
+  const bigAdapter = createAdapter({ environmentId: ENV, endpoint: big.endpoint, cliPaths: [], maxBytes: 500 })
+  await assert.rejects(() => bigAdapter.listSessions({}, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  await new Promise(resolve => big.server.close(resolve))
+
+  let calls = 0
+  const repeat = await routeServer((req, res) => {
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    calls += 1
+    res.end(JSON.stringify({ data: [{ id: `ses_${calls}`, projectID: 'p' }], cursor: { next: 'same' } }))
+  })
+  const repeatAdapter = createAdapter({ environmentId: ENV, endpoint: repeat.endpoint, cliPaths: [] })
+  await assert.rejects(() => repeatAdapter.listSessions({}, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  await new Promise(resolve => repeat.server.close(resolve))
+})
+
+test('OpenCode malformed schema, foreign session id, scope mismatch zero requests', async () => {
+  const malformed = await routeServer((req, res) => res.end('{}'))
+  const bad = createAdapter({ environmentId: ENV, endpoint: malformed.endpoint, cliPaths: [] })
+  const detect = await bad.detect({ environment_id: ENV })
+  assert.equal(detect.find(c => c.name === 'session.read').supported, false)
+  await assert.rejects(() => bad.listSessions({}, { environment_id: ENV }), e => e.code === 'INCOMPATIBLE_VERSION')
+  await new Promise(resolve => malformed.server.close(resolve))
+
+  let calls = 0
+  const foreign = await routeServer((req, res) => {
+    calls += 1
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    res.end(JSON.stringify({ id: 'other', projectID: 'p' }))
+  })
+  const adapter = createAdapter({ environmentId: ENV, installationId: 'opencode-install', endpoint: foreign.endpoint, cliPaths: [] })
+  const ref = { installation: { environment_id: ENV, engine_id: 'opencode', installation_id: 'opencode-install' }, native_session_id: 'ses_req' }
+  const before = calls
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref }, { environment_id: ENV, session_ref: { ...ref, native_session_id: 'ses_other' } }), e => e.code === 'PERMISSION_REQUIRED')
+  assert.equal(calls, before, 'scope mismatch не должен делать I/O')
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref }, { environment_id: ENV }), e => e.code === 'INCOMPATIBLE_VERSION')
+  await new Promise(resolve => foreign.server.close(resolve))
+})

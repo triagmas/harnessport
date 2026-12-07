@@ -49,9 +49,7 @@ export class CodexSource {
   #contained(path) {
     const real = realpathSync(path)
     const prefix = this.#realRoot.endsWith(sep) ? this.#realRoot : this.#realRoot + sep
-    return process.platform === 'win32'
-      ? real.toLowerCase().startsWith(prefix.toLowerCase())
-      : real.startsWith(prefix)
+    return real.startsWith(prefix)
   }
 
   #readRaw(path, stat) {
@@ -99,8 +97,7 @@ export class CodexSource {
       closeSync(fd)
       throw new CodexError('SESSION_NOT_FOUND', 'Codex zstd файл изменён/превышает лимит')
     }
-    closeSync(fd)
-    const reader = createReadStream(path)
+    const reader = createReadStream(path, { fd, start: 0, end: before.size - 1, autoClose: true })
     const decoder = createZstdDecompress()
     const chunks = []
     let total = 0
@@ -222,6 +219,10 @@ export class CodexSource {
           if (state.bytes > this.#limits.max_scan_bytes) {
             throw new CodexError('ENGINE_ERROR', 'превышен общий бюджет чтения Codex')
           }
+          if (!stat.isFile() || stat.size > this.#limits.max_file_bytes) {
+            this.#skipped.oversized += 1
+            continue
+          }
           const header = await this.#header(real, stat)
           if (!header) continue
           const meta = header.payload
@@ -272,25 +273,29 @@ export class CodexSource {
     return { info, records: parsed.records }
   }
 
+  #project(sessionId, record, index) {
+    const payload = record?.payload
+    if (record?.type !== 'response_item' || payload?.type !== 'message') return null
+    if (payload.role !== 'user' && payload.role !== 'assistant') return null
+    if (!Array.isArray(payload.content)) throw new CodexError('ENGINE_ERROR', 'Codex message.content не массив')
+    const blocks = []
+    for (const block of payload.content) {
+      if (!['text', 'input_text', 'output_text'].includes(block?.type)) continue
+      if (typeof block.text !== 'string') throw new CodexError('ENGINE_ERROR', 'Codex text block некорректен')
+      blocks.push({ type: 'text', text: block.text })
+    }
+    return { id: `${sessionId}:${index}`, ordinal: index, role: payload.role, blocks, timestamp: record.timestamp ?? null }
+  }
+
   async history(id) {
     const { info, records } = await this.#load(id)
     const messages = []
     let model = null
-    for (const record of records) {
-      const payload = record.payload
-      if (record.type === 'turn_context' && typeof payload?.model === 'string') model = payload.model
-      if (record.type !== 'response_item') continue
-      if (payload?.type === 'message') {
-        const role = payload.role
-        if (role !== 'user' && role !== 'assistant') continue
-        const blocks = (payload.content ?? [])
-          .filter(block => block?.type === 'input_text' || block?.type === 'output_text' || block?.type === 'text')
-          .map(block => ({ type: 'text', text: String(block.text ?? '') }))
-        messages.push({ id: String(record.ordinal ?? messages.length), role, blocks, timestamp: record.timestamp ?? null })
-      }
-    }
-    for (const message of messages) {
-      if (!['user', 'assistant'].includes(message.role)) throw new CodexError('ENGINE_ERROR', 'неподдерживаемая роль Codex')
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]
+      if (record.type === 'turn_context' && typeof record.payload?.model === 'string') model = record.payload.model
+      const projected = this.#project(info.id, record, i)
+      if (projected) messages.push(projected)
     }
     if (messages.length > this.#limits.max_messages) throw new CodexError('UNSUPPORTED', 'превышен лимит сообщений Codex')
     return { info, messages, model, parent_thread_id: info.parent_thread_id, cli_version: info.cli_version }
@@ -300,11 +305,12 @@ export class CodexSource {
     const { info, records } = await this.#load(id)
     const anchor = `${info.dev}:${info.ino}:${Math.round(info.birthtime_ms)}:${info.id}`
     let decoded = null
+    if (cursor && cursor.length > 4096) throw new CodexError('CURSOR_GAP', 'Codex cursor превышает лимит')
     if (cursor) {
       try { decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { decoded = null }
       if (!decoded || decoded.anchor !== anchor || typeof decoded.prefix !== 'string'
         || !Number.isSafeInteger(decoded.ordinal) || decoded.ordinal < 0
-        || decoded.ordinal >= records.length || cursor.length > 4096) {
+        || decoded.ordinal >= records.length) {
         throw new CodexError('CURSOR_GAP', 'Codex cursor не найден: нужен reset')
       }
     }
@@ -321,21 +327,8 @@ export class CodexSource {
     const events = []
     let last = decoded ? decoded.ordinal : -1
     for (let i = start; i < records.length; i += 1) {
-      const record = records[i]
-      const payload = record.payload
-      if (record.type === 'response_item' && payload?.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
-        if (!Array.isArray(payload.content)) throw new CodexError('ENGINE_ERROR', 'Codex message.content не массив')
-        const blocks = []
-        for (const block of payload.content) {
-          if (!['text', 'input_text', 'output_text'].includes(block?.type)) continue
-          if (typeof block.text !== 'string') throw new CodexError('ENGINE_ERROR', 'Codex text block некорректен')
-          blocks.push({ type: 'text', text: block.text })
-        }
-        events.push({
-          type: 'message', id: `${info.id}:${i}`, ordinal: i,
-          role: payload.role, blocks, timestamp: record.timestamp ?? null,
-        })
-      }
+      const projected = this.#project(info.id, records[i], i)
+      if (projected) events.push({ type: 'message', ...projected })
       last = i
       if (events.length >= maxEvents) break
     }
