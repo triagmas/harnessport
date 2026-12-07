@@ -66,7 +66,7 @@ test('OpenCode rejects remote endpoint, redirects and auth errors', async () => 
 test('OpenCode executable discovery counts files, not directories', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hp-oc-bin-'))
   const dir = join(root, 'opencode-dir'); writeFileSync(dir, 'x'); // directory later
-  const file = join(root, 'opencode'); writeFileSync(file, '#!/bin/sh\nexit 0\n')
+  const file = join(root, process.platform === 'win32' ? 'opencode.exe' : 'opencode'); writeFileSync(file, '#!/bin/sh\nexit 0\n')
   try { chmodSync(file, 0o755) } catch {}
   const adapter = createAdapter({ environmentId: ENV, endpoint: null, cliPaths: [root, file] })
   const detect = await adapter.detect({ environment_id: ENV })
