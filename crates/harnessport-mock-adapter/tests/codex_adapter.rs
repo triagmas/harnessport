@@ -75,8 +75,9 @@ fn opencode_wrapper(
         })
         .unwrap_or_default();
     std::fs::write(&w, format!(
-        "process.env.HARNESSPORT_OPENCODE_ENVIRONMENT = 'env-opencode';\nprocess.env.HARNESSPORT_OPENCODE_INSTALLATION = 'opencode-install';\nprocess.env.HARNESSPORT_OPENCODE_CLI_PATHS = {};\n{endpoint_line}await import({});\n",
+        "process.env.HARNESSPORT_OPENCODE_ENVIRONMENT = 'env-opencode';\nprocess.env.HARNESSPORT_OPENCODE_INSTALLATION = 'opencode-install';\nprocess.env.HARNESSPORT_OPENCODE_CLI_PATHS = {};\nprocess.env.HARNESSPORT_OPENCODE_DATA = {};\n{endpoint_line}await import({});\n",
         serde_json::to_string(cli).unwrap(),
+        serde_json::to_string(&dir.join("absent-data").display().to_string()).unwrap(),
         serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
     )).unwrap();
     let m = dir.join("manifest.json");

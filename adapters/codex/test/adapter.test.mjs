@@ -155,7 +155,7 @@ test('Codex duplicate id, symlink и oversize не выдают неоднозн
   const { root, file } = makeRoot('codex-dup')
   const dir2 = join(root, '2026', '01', '03'); mkdirSync(dir2, { recursive: true })
   writeFileSync(join(dir2, 'rollout-2026-01-03T00-00-00-codex-dup.jsonl'), readFileSync(file, 'utf8'))
-  symlinkSync(file, join(dir2, 'rollout-link.jsonl'))
+  if (process.platform !== 'win32') symlinkSync(file, join(dir2, 'rollout-link.jsonl'))
   const oversize = join(dir2, 'rollout-oversize.jsonl')
   writeFileSync(oversize, '')
   truncateSync(oversize, 64 * 1024 * 1024 + 1)
