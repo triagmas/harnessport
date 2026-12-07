@@ -1,0 +1,65 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createAdapter } from '../adapter.mjs'
+
+const ENV = 'env-codex'
+const INSTALL = 'codex-install'
+
+function makeRoot(id = 'codex-1') {
+  const root = mkdtempSync(join(tmpdir(), 'hp-codex-'))
+  mkdirSync(join(root, '2026', '01', '01'), { recursive: true })
+  const file = join(root, '2026', '01', '01', `rollout-2026-01-01T00-00-00-${id}.jsonl`)
+  const records = [
+    { type: 'session_meta', ordinal: 0, timestamp: '2026-01-01T00:00:00.000Z', payload: { id, cwd: '/work', cli_version: '0.172.0', model_provider: 'openai' } },
+    { type: 'response_item', ordinal: 1, timestamp: '2026-01-01T00:00:01.000Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] } },
+    { type: 'response_item', ordinal: 2, timestamp: '2026-01-01T00:00:02.000Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] } },
+    { type: 'turn_context', ordinal: 3, timestamp: '2026-01-01T00:00:03.000Z', payload: { model: 'gpt-5.2-codex' } },
+  ]
+  writeFileSync(file, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  return { root, file }
+}
+function ref(id, environment = ENV) {
+  return { installation: { environment_id: environment, engine_id: 'codex', installation_id: INSTALL }, native_session_id: id }
+}
+
+test('Codex list/history/watch read-only with binding', async () => {
+  const { root } = makeRoot()
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const detect = await adapter.detect({ environment_id: ENV })
+  assert.ok(Array.isArray(detect))
+  assert.equal(detect.find(c => c.name === 'session.read').supported, true)
+  const listed = await adapter.listSessions({}, { environment_id: ENV })
+  assert.equal(listed.sessions.length, 1)
+  assert.equal(listed.sessions[0].installation.engine_id, 'codex')
+  const history = await adapter.getHistory({ sessionRef: ref('codex-1') }, { environment_id: ENV })
+  assert.equal(history.messages.length, 2)
+  assert.equal(history.messages[0].role, 'user')
+  assert.equal(history.model, 'gpt-5.2-codex')
+  const page = await adapter.watchSession({ sessionRef: ref('codex-1'), maxEvents: 1 }, { environment_id: ENV })
+  assert.equal(page.events.length, 1)
+  const next = await adapter.watchSession({ sessionRef: ref('codex-1'), cursor: page.cursor }, { environment_id: ENV })
+  assert.equal(next.events.length, 1)
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex foreign scope, malformed session и unsupported send/resume', async () => {
+  const { root, file } = makeRoot()
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  await assert.rejects(() => adapter.listSessions({}, { environment_id: 'env-other' }), e => e.code === 'PERMISSION_REQUIRED')
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref('codex-1', 'env-other') }, { environment_id: ENV }), e => e.code === 'PERMISSION_REQUIRED')
+  await assert.rejects(() => adapter.sendMessage({ sessionRef: ref('codex-1') }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  await assert.rejects(() => adapter.resumeSession({ sessionRef: ref('codex-1') }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  writeFileSync(file, readFileSync(file, 'utf8').split('\n').slice(0, -2).join('\n') + '\n{"broken"')
+  await assert.rejects(() => adapter.getHistory({ sessionRef: ref('codex-1') }, { environment_id: ENV }), e => e.code === 'SESSION_NOT_FOUND' || e.code === 'ENGINE_ERROR')
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex missing root is NOT_INSTALLED and detect false', async () => {
+  const adapter = createAdapter({ sessionsRoot: join(tmpdir(), 'hp-codex-missing'), environmentId: ENV, installationId: INSTALL })
+  const detect = await adapter.detect({ environment_id: ENV })
+  assert.equal(detect.find(c => c.name === 'session.read').supported, false)
+  await assert.rejects(() => adapter.listSessions({}, { environment_id: ENV }), e => e.code === 'NOT_INSTALLED')
+})

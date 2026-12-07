@@ -1,0 +1,9 @@
+{
+  "id": "harnessport-opencode",
+  "kind": "engine-adapter",
+  "version": "0.1.0",
+  "sdk_api": "1",
+  "engine": "opencode",
+  "entry": ["node", "index.mjs"],
+  "permissions": []
+}

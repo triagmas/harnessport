@@ -1,0 +1,234 @@
+// Codex read-only bounded native history. Codex CLI sessions are JSONL/JSONL.zst
+// rollout files under ~/.codex/sessions/YYYY/MM/DD/.
+import { closeSync, existsSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
+import { createHash } from 'node:crypto'
+
+export const LIMITS = {
+  max_files: 5000,
+  max_dirs: 2000,
+  max_depth: 6,
+  max_entries_scanned: 50000,
+  max_file_bytes: 64 * 1024 * 1024,
+  max_expanded_bytes: 128 * 1024 * 1024,
+  max_records: 20000,
+  max_line_bytes: 1024 * 1024,
+  max_messages: 5000,
+  max_cursor_events: 1000,
+}
+
+export class CodexError extends Error {
+  constructor(code, message) { super(message); this.name = 'CodexError'; this.code = code }
+}
+
+export class CodexSource {
+  #root
+  #realRoot = null
+  #limits
+  #opendir
+  #skipped
+
+  constructor({ sessionsRoot, limits = {}, opendir = opendirSync }) {
+    this.#root = resolve(sessionsRoot)
+    this.#limits = { ...LIMITS, ...limits }
+    this.#opendir = opendir
+    this.#skipped = { malformed: 0, symlink: 0, oversized: 0, nested: 0, unsupported: 0 }
+  }
+
+  skipped() { return { ...this.#skipped } }
+
+  #assertReady() {
+    if (!existsSync(this.#root)) throw new CodexError('NOT_INSTALLED', `каталог Codex sessions не найден: ${this.#root}`)
+    this.#realRoot ??= realpathSync(this.#root)
+  }
+
+  #contained(path) {
+    const real = realpathSync(path)
+    const prefix = this.#realRoot.endsWith(sep) ? this.#realRoot : this.#realRoot + sep
+    return process.platform === 'win32'
+      ? real.toLowerCase().startsWith(prefix.toLowerCase())
+      : real.startsWith(prefix)
+  }
+
+  #read(path, stat) {
+    const compressed = path.endsWith('.zst')
+    if (stat.size > this.#limits.max_file_bytes) {
+      this.#skipped.oversized += 1
+      return null
+    }
+    const fd = openSync(path, 'r')
+    let buffer
+    try {
+      const before = fstatSync(fd)
+      if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino) {
+        throw new CodexError('SESSION_NOT_FOUND', 'файл Codex изменён во время чтения')
+      }
+      buffer = Buffer.alloc(before.size)
+      let offset = 0
+      while (offset < buffer.length) {
+        const read = readSync(fd, buffer, offset, buffer.length - offset, offset)
+        if (read <= 0) break
+        offset += read
+      }
+      const after = fstatSync(fd)
+      if (offset !== buffer.length || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+        throw new CodexError('SESSION_NOT_FOUND', 'файл Codex изменён во время чтения')
+      }
+    } finally { closeSync(fd) }
+    if (compressed) {
+      try {
+        buffer = zstdDecompressSync(buffer, { maxOutputLength: this.#limits.max_expanded_bytes })
+      } catch {
+        throw new CodexError('ENGINE_ERROR', 'не удалось распаковать Codex JSONL.zst (лимит/повреждение)')
+      }
+    }
+    return buffer.toString('utf8')
+  }
+
+  #parse(path, stat) {
+    const text = this.#read(path, stat)
+    if (text === null) return null
+    const lines = text.split('\n')
+    if (lines.length && lines[lines.length - 1] === '') lines.pop()
+    if (lines.length === 0 || lines.length > this.#limits.max_records) {
+      this.#skipped.unsupported += 1
+      return null
+    }
+    const records = []
+    for (const line of lines) {
+      if (Buffer.byteLength(line, 'utf8') > this.#limits.max_line_bytes) {
+        this.#skipped.unsupported += 1
+        return null
+      }
+      try { records.push(JSON.parse(line)) } catch {
+        this.#skipped.malformed += 1
+        return null
+      }
+    }
+    const header = records[0]
+    if (header?.type !== 'session_meta' || typeof header.payload?.id !== 'string') {
+      this.#skipped.malformed += 1
+      return null
+    }
+    return { records, header }
+  }
+
+  async list() {
+    this.#assertReady()
+    this.#skipped = { malformed: 0, symlink: 0, oversized: 0, nested: 0, unsupported: 0 }
+    const files = []
+    const state = { dirs: 0, entries: 0, candidates: 0 }
+    const walk = (dir, depth) => {
+      if (state.dirs >= this.#limits.max_dirs) throw new CodexError('ENGINE_ERROR', 'превышен лимит каталогов Codex')
+      state.dirs += 1
+      const handle = this.#opendir(dir)
+      try {
+        for (;;) {
+          const entry = handle.readSync()
+          if (!entry) break
+          state.entries += 1
+          if (state.entries > this.#limits.max_entries_scanned) throw new CodexError('ENGINE_ERROR', 'превышен лимит записей Codex')
+          if (entry.isSymbolicLink()) { this.#skipped.symlink += 1; continue }
+          const path = join(dir, entry.name)
+          if (entry.isDirectory()) {
+            if (depth >= this.#limits.max_depth) { this.#skipped.nested += 1; continue }
+            if (this.#contained(path)) walk(path, depth + 1)
+            continue
+          }
+          if (!entry.isFile() || !/^rollout-.*\.jsonl(\.zst)?$/.test(entry.name)) continue
+          state.candidates += 1
+          if (state.candidates > this.#limits.max_files) throw new CodexError('ENGINE_ERROR', 'превышен лимит файлов Codex')
+          const real = realpathSync(path)
+          if (!this.#contained(real)) continue
+          const stat = statSync(real)
+          const parsed = this.#parse(real, stat)
+          if (!parsed) continue
+          const meta = parsed.header.payload
+          files.push({
+            path: real, id: meta.id, cwd: typeof meta.cwd === 'string' ? meta.cwd : '',
+            created: parsed.header.timestamp ?? null, modified: new Date(stat.mtimeMs).toISOString(),
+            model: null, cli_version: meta.cli_version ?? null, parent_thread_id: meta.parent_thread_id ?? null,
+            size: stat.size, dev: stat.dev, ino: stat.ino, birthtime_ms: stat.birthtimeMs,
+            records: parsed.records,
+          })
+        }
+      } finally { handle.closeSync() }
+    }
+    walk(this.#realRoot, 0)
+    return files
+  }
+
+  async #info(id) {
+    const files = await this.list()
+    const matches = files.filter(file => file.id === id)
+    if (matches.length === 0) throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id} не найдена`)
+    if (matches.length > 1) throw new CodexError('ENGINE_ERROR', `Codex session ${id} неоднозначна: несколько файлов`)
+    return matches[0]
+  }
+
+  async history(id) {
+    const info = await this.#info(id)
+    const messages = []
+    let model = null
+    for (const record of info.records) {
+      const payload = record.payload
+      if (record.type === 'turn_context' && typeof payload?.model === 'string') model = payload.model
+      if (record.type !== 'response_item') continue
+      if (payload?.type === 'message') {
+        const role = payload.role
+        if (role !== 'user' && role !== 'assistant') continue
+        const blocks = (payload.content ?? [])
+          .filter(block => block?.type === 'input_text' || block?.type === 'output_text' || block?.type === 'text')
+          .map(block => ({ type: 'text', text: String(block.text ?? '') }))
+        messages.push({ id: String(record.ordinal ?? messages.length), role, blocks, timestamp: record.timestamp ?? null })
+      }
+    }
+    for (const message of messages) {
+      if (!['user', 'assistant'].includes(message.role)) throw new CodexError('ENGINE_ERROR', 'неподдерживаемая роль Codex')
+    }
+    if (messages.length > this.#limits.max_messages) throw new CodexError('UNSUPPORTED', 'превышен лимит сообщений Codex')
+    return { info, messages, model, parent_thread_id: info.parent_thread_id, cli_version: info.cli_version }
+  }
+
+  async watch(id, cursor, maxEvents) {
+    const info = await this.#info(id)
+    const anchor = `${info.dev}:${info.ino}:${Math.round(info.birthtime_ms)}:${info.id}`
+    let decoded = null
+    if (cursor) {
+      try { decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) } catch { decoded = null }
+      if (!decoded || decoded.anchor !== anchor || typeof decoded.ordinal !== 'number') {
+        throw new CodexError('CURSOR_GAP', 'Codex cursor не найден: нужен reset')
+      }
+    }
+    const start = decoded ? decoded.ordinal + 1 : 0
+    if (start > info.records.length) throw new CodexError('CURSOR_GAP', 'Codex cursor за пределами истории')
+    const prefixHash = (end) => {
+      const hash = createHash('sha256')
+      for (let i = 0; i < end; i += 1) hash.update(JSON.stringify(info.records[i]))
+      return hash.digest('hex')
+    }
+    if (decoded && decoded.prefix !== prefixHash(decoded.ordinal + 1)) {
+      throw new CodexError('CURSOR_GAP', 'Codex prefix изменён')
+    }
+    const events = []
+    let last = decoded ? decoded.ordinal : -1
+    for (let i = start; i < info.records.length; i += 1) {
+      const record = info.records[i]
+      const payload = record.payload
+      if (record.type === 'response_item' && payload?.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+        events.push({
+          type: 'message', id: `${info.id}:${record.ordinal ?? i}`, ordinal: i,
+          role: payload.role,
+          blocks: (payload.content ?? []).filter(b => ['text', 'input_text', 'output_text'].includes(b?.type)).map(b => ({ type: 'text', text: String(b.text ?? '') })),
+          timestamp: record.timestamp ?? null,
+        })
+      }
+      last = i
+      if (events.length >= maxEvents) break
+    }
+    const next = last >= 0 ? Buffer.from(JSON.stringify({ ordinal: last, anchor, prefix: prefixHash(last + 1) }), 'utf8').toString('base64url') : null
+    return { events, cursor: next, anchor, crc: prefixHash(last + 1) }
+  }
+}

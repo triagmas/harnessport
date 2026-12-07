@@ -1,0 +1,36 @@
+# HarnessPort — Codex Engine Adapter
+
+Read-only adapter for native Codex CLI sessions.
+
+## Contract
+
+- `sdk_api: "1"`, engine `codex`, line JSON-RPC over stdio.
+- `detect` → `Vec<Capability>` (`session.read`, `session.watch` true when a bounded
+  native session root is readable; `session.send` false).
+- `listSessions`, `getHistory`, `watchSession` (bounded file snapshot).
+- `sendMessage` / `resumeSession` → `UNSUPPORTED`; no native turn, login or setup.
+
+## Configuration
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `HARNESSPORT_CODEX_SESSIONS` | allowed native sessions root | `~/.codex/sessions` |
+| `HARNESSPORT_CODEX_ENVIRONMENT` | trusted environment binding; required for reads | — |
+| `HARNESSPORT_CODEX_INSTALLATION` | installation id | `codex` |
+
+## Native format / limits
+
+Codex rollout files `rollout-*.jsonl` / `.jsonl.zst` under `YYYY/MM/DD`.
+Discovery is incremental (`opendirSync`), skips symlinks, caps dirs/entries/files,
+file size 64 MiB and expanded zstd 128 MiB. Records are validated before use
+(JSON, `session_meta`, line/record limits); malformed files are skipped and counted.
+History exposes user/assistant text blocks, model from `turn_context`, and
+thread parent id. Tool payloads and developer/system prompts are not exposed.
+Cursor is opaque (record ordinal + inode generation + prefix fingerprint);
+replacement/rewrite → `CURSOR_GAP`, append keeps the cursor.
+
+## Limits
+
+Native Codex CLI version 0.172.0 was inventoried on Windows; native probe was
+NOT executed. No attach/resume; no app-server spawn. Windows native E2E and
+macOS are NOT VERIFIED.
