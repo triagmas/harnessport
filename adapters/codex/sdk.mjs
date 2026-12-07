@@ -1,9 +1,9 @@
 // Codex read-only bounded native history. Codex CLI sessions are JSONL/JSONL.zst
 // rollout files under ~/.codex/sessions/YYYY/MM/DD/.
-import { closeSync, existsSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, fstatSync, opendirSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { createHash } from 'node:crypto'
 
 export const LIMITS = {
@@ -89,12 +89,35 @@ export class CodexSource {
     return buffer.toString('utf8')
   }
 
-  // Discovery читает только header; полный rollout в памяти не удерживается.
-  #header(path, stat) {
+  // Discovery читает только header; полный rollout и zstd-body не разворачиваются.
+  async #zstdHeader(path) {
+    const reader = createReadStream(path)
+    const decoder = createZstdDecompress()
+    const chunks = []
+    let total = 0
+    try {
+      for await (const chunk of reader.pipe(decoder)) {
+        total += chunk.length
+        if (total > this.#limits.max_header_bytes) {
+          throw new CodexError('UNSUPPORTED', 'Codex header превышает лимит')
+        }
+        const newline = chunk.indexOf(10)
+        if (newline >= 0) {
+          chunks.push(chunk.subarray(0, newline))
+          return Buffer.concat(chunks).toString('utf8')
+        }
+        chunks.push(chunk)
+      }
+      return Buffer.concat(chunks).toString('utf8')
+    } finally {
+      reader.destroy()
+      decoder.destroy()
+    }
+  }
+
+  async #header(path, stat) {
     if (path.endsWith('.zst')) {
-      const text = this.#readRaw(path, stat)
-      if (text === null) return null
-      const line = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'))
+      const line = await this.#zstdHeader(path)
       return this.#parseHeaderLine(line)
     }
     const fd = openSync(path, 'r')
@@ -154,7 +177,7 @@ export class CodexSource {
     this.#skipped = { malformed: 0, symlink: 0, oversized: 0, nested: 0, unsupported: 0 }
     const files = []
     const state = { dirs: 0, entries: 0, candidates: 0, bytes: 0 }
-    const walk = (dir, depth) => {
+    const walk = async (dir, depth) => {
       if (state.dirs >= this.#limits.max_dirs) throw new CodexError('ENGINE_ERROR', 'превышен лимит каталогов Codex')
       state.dirs += 1
       const handle = this.#opendir(dir)
@@ -168,7 +191,7 @@ export class CodexSource {
           const path = join(dir, entry.name)
           if (entry.isDirectory()) {
             if (depth >= this.#limits.max_depth) { this.#skipped.nested += 1; continue }
-            if (this.#contained(path)) walk(path, depth + 1)
+            if (this.#contained(path)) await walk(path, depth + 1)
             continue
           }
           if (!entry.isFile() || !/^rollout-.*\.jsonl(\.zst)?$/.test(entry.name)) continue
@@ -181,7 +204,7 @@ export class CodexSource {
           if (state.bytes > this.#limits.max_scan_bytes) {
             throw new CodexError('ENGINE_ERROR', 'превышен общий бюджет чтения Codex')
           }
-          const header = this.#header(real, stat)
+          const header = await this.#header(real, stat)
           if (!header) continue
           const meta = header.payload
           files.push({
@@ -193,7 +216,7 @@ export class CodexSource {
         }
       } finally { handle.closeSync() }
     }
-    walk(this.#realRoot, 0)
+    await walk(this.#realRoot, 0)
     return files
   }
 

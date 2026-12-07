@@ -23,7 +23,8 @@ Read-only adapter for native Codex CLI sessions.
 Codex rollout files `rollout-*.jsonl` / `.jsonl.zst` under `YYYY/MM/DD`.
 Discovery is incremental (`opendirSync`), skips symlinks, caps dirs/entries/files,
 file size 64 MiB, expanded zstd 128 MiB and aggregate scan bytes 512 MiB.
-Discovery stores metadata only; full rollout is parsed only for the selected
+Discovery stores metadata only; for `.jsonl.zst` it streams only the first line
+instead of expanding the rollout. Full rollout is parsed only for the selected
 session. Records are validated before use (JSON, `session_meta`, line/record
 limits); malformed files are skipped and counted.
 History exposes user/assistant text blocks, model from `turn_context`, and

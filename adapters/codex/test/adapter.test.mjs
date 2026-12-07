@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
@@ -85,5 +86,30 @@ test('Codex discovery не удерживает rollouts и общий byte budg
     () => adapter.listSessions({}, { environment_id: ENV }),
     e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message),
   )
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('zstd discovery читает только header; compressed multi-file budget', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hp-codex-zst-'))
+  const dir = join(root, '2026', '02', '01'); mkdirSync(dir, { recursive: true })
+  const sizes = []
+  for (let i = 1; i <= 4; i += 1) {
+    const id = `codex-zst-${i}`
+    const records = [
+      { type: 'session_meta', ordinal: 0, timestamp: '2026-02-01T00:00:00.000Z', payload: { id, cwd: '/z', cli_version: '0.172.0' } },
+      { type: 'response_item', ordinal: 1, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(4 * 1024 * 1024) }] } },
+    ]
+    const file = join(dir, `rollout-2026-02-01T00-00-0${i}-${id}.jsonl.zst`)
+    writeFileSync(file, zstdCompressSync(Buffer.from(records.map(r => JSON.stringify(r)).join('\n') + '\n')))
+    sizes.push(statSync(file).size)
+  }
+  // Полный rollout (4 MiB) не должен разворачиваться при discovery.
+  const ok = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_expanded_bytes: 1024 } })
+  const listed = await ok.listSessions({}, { environment_id: ENV })
+  assert.equal(listed.sessions.length, 4)
+  await assert.rejects(() => ok.getHistory({ sessionRef: listed.sessions[0] }, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
+  // Общий compressed budget останавливает обход до разворачивания всех файлов.
+  const budget = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: sizes[0] + sizes[1] } })
+  await assert.rejects(() => budget.listSessions({}, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message))
   rmSync(root, { recursive: true, force: true })
 })
