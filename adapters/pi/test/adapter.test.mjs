@@ -399,3 +399,81 @@ test('wide sibling dir: глобальный budget останавливает e
   )
   rmSync(root, { recursive: true, force: true })
 })
+
+function graphRoot(id, entries) {
+  const root = mkdtempSync(join(tmpdir(), 'hp-pi-graph-'))
+  const project = join(root, '--g--'); mkdirSync(project)
+  const header = { type: 'session', version: 3, id, timestamp: '2026-01-01T00:00:00.000Z', cwd: '/g' }
+  writeFileSync(join(project, 'g.jsonl'), [header, ...entries].map(item => JSON.stringify(item)).join('\n') + '\n')
+  return root
+}
+
+function spySdk() {
+  let opened = 0
+  return {
+    sdk: {
+      SessionManager: { open(...args) { opened += 1; return sdk.SessionManager.open(...args) } },
+      buildSessionContext: sdk.buildSessionContext,
+    },
+    opened: () => opened,
+  }
+}
+
+test('self-parent, cycle и over-depth отклоняются до SDK open', async () => {
+  const cases = [
+    { id: 'g-self', root: graphRoot('g-self', [entry('a', 'a', { role: 'user', content: [{ type: 'text', text: 'x' }] })]) },
+    { id: 'g-cycle', root: graphRoot('g-cycle', [
+      entry('a', 'b', { role: 'user', content: [{ type: 'text', text: 'a' }] }),
+      entry('b', 'a', { role: 'user', content: [{ type: 'text', text: 'b' }] }),
+    ]) },
+  ]
+  for (const item of cases) {
+    const spy = spySdk()
+    const adapter = createAdapter({ sdk: spy.sdk, sessionsRoot: item.root, environmentId: ENV, installationId: INSTALL })
+    await assert.rejects(
+      () => adapter.getHistory({ sessionRef: ref(item.id) }, { environment_id: ENV }),
+      error => error.code === 'ENGINE_ERROR' && /self-parent|циклический/.test(error.message),
+    )
+    assert.equal(spy.opened(), 0, 'SDK open не должен вызываться')
+    rmSync(item.root, { recursive: true, force: true })
+  }
+
+  const deep = graphRoot('g-deep', [
+    entry('a', null, { role: 'user', content: [{ type: 'text', text: '0' }] }),
+    entry('b', 'a', { role: 'user', content: [{ type: 'text', text: '1' }] }),
+    entry('c', 'b', { role: 'user', content: [{ type: 'text', text: '2' }] }),
+    entry('d', 'c', { role: 'user', content: [{ type: 'text', text: '3' }] }),
+    entry('e', 'd', { role: 'user', content: [{ type: 'text', text: '4' }] }),
+  ])
+  const spy = spySdk()
+  const adapter = createAdapter({ sdk: spy.sdk, sessionsRoot: deep, environmentId: ENV, installationId: INSTALL, limits: { max_tree_depth: 3 } })
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef: ref('g-deep') }, { environment_id: ENV }),
+    error => error.code === 'UNSUPPORTED' && /глубина parent graph/.test(error.message),
+  )
+  assert.equal(spy.opened(), 0)
+  rmSync(deep, { recursive: true, force: true })
+})
+
+test('in-place rewrite того же inode ломает cursor; append — нет', async () => {
+  const root = makeRoot()
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const page = await adapter.watchSession({ sessionRef: ref(), maxEvents: 2 }, { environment_id: ENV })
+  assert.deepEqual(page.events.map(e => e.id), ['m1', 'm2'])
+
+  const file = join(root, '--proj--', 'session-branch.jsonl')
+  const before = readFileSync(file, 'utf8')
+  // Append: cursor должен остаться валидным.
+  const appended = before + JSON.stringify(entry('m5', 'm4', { role: 'user', content: [{ type: 'text', text: 'later' }] })) + '\n'
+  writeFileSync(file, appended)
+  const next = await adapter.watchSession({ sessionRef: ref(), cursor: page.cursor }, { environment_id: ENV })
+  assert.deepEqual(next.events.map(e => e.id), ['m3', 'm4', 'm5'])
+
+  // In-place rewrite того же файла: prefix до cursor изменён.
+  writeFileSync(file, appended.replace('"text":"q1"', '"text":"q1-rewritten"'))
+  await assert.rejects(
+    () => adapter.watchSession({ sessionRef: ref(), cursor: page.cursor }, { environment_id: ENV }),
+    error => error.code === 'CURSOR_GAP',
+  )
+  rmSync(root, { recursive: true, force: true })
+})

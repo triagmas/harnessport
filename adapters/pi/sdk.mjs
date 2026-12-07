@@ -262,9 +262,31 @@ export class PiSessionSource {
         }
         ids.add(record.id)
       }
+      const parentById = new Map()
       for (const record of records.slice(1)) {
         if (record.parentId !== null && !ids.has(record.parentId)) {
           throw new PiSdkError('ENGINE_ERROR', `сессия ${info.id}: parentId не существует`)
+        }
+        if (record.parentId === record.id) {
+          throw new PiSdkError('ENGINE_ERROR', `сессия ${info.id}: self-parent запрещён`)
+        }
+        parentById.set(record.id, record.parentId)
+      }
+      // Bounded ancestry: цикл или превышение глубины запрещены до SDK open.
+      for (const id of parentById.keys()) {
+        const seen = new Set()
+        let current = id
+        let depth = 0
+        while (current !== null && current !== undefined) {
+          if (seen.has(current)) {
+            throw new PiSdkError('ENGINE_ERROR', `сессия ${info.id}: циклический parent graph`)
+          }
+          seen.add(current)
+          depth += 1
+          if (depth > this.#limits.max_tree_depth) {
+            throw new PiSdkError('UNSUPPORTED', `сессия ${info.id}: превышена глубина parent graph`)
+          }
+          current = parentById.get(current) ?? null
         }
       }
       return { records: records.length, session_entries: records.length - 1 }

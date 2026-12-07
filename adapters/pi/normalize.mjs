@@ -1,6 +1,8 @@
 // Нормализация Pi SessionManager/JSONL в v1 SessionRef/историю.
 // Ветвление сохраняется: entries несут parentId, дерево не схлопывается.
 
+import { createHash } from 'node:crypto'
+
 export const ENGINE_ID = 'pi'
 
 export function sessionRef({ environmentId, installationId, nativeSessionId, projectId = null }) {
@@ -114,14 +116,21 @@ export function watchAnchor(info) {
   return [info?.dev ?? '', info?.ino ?? '', Math.round(info?.birthtime_ms ?? 0), info?.id ?? ''].join(':')
 }
 
-export function encodeCursor(entryId, anchor) {
-  return Buffer.from(JSON.stringify({ id: entryId, anchor }), 'utf8').toString('base64url')
+export function encodeCursor(entryId, anchor, prefix) {
+  return Buffer.from(JSON.stringify({ id: entryId, anchor, prefix }), 'utf8').toString('base64url')
+}
+
+function prefixFingerprint(entries, index) {
+  const hash = createHash('sha256')
+  for (let i = 0; i <= index; i += 1) hash.update(JSON.stringify(entries[i]))
+  return hash.digest('hex')
 }
 
 function decodeCursor(cursor) {
   try {
     const value = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
-    return typeof value?.id === 'string' && typeof value?.anchor === 'string' ? value : null
+    return typeof value?.id === 'string' && typeof value?.anchor === 'string'
+      && typeof value?.prefix === 'string' ? value : null
   } catch {
     return null
   }
@@ -131,7 +140,8 @@ function decodeCursor(cursor) {
 export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cwd, anchor = '' }) {
   const decoded = cursor ? decodeCursor(cursor) : null
   const index = decoded ? entries.findIndex(entry => entry.id === decoded.id) : -1
-  if (cursor && (!decoded || decoded.anchor !== anchor || index < 0)) {
+  const prefix = index >= 0 ? prefixFingerprint(entries, index) : null
+  if (cursor && (!decoded || decoded.anchor !== anchor || index < 0 || decoded.prefix !== prefix)) {
     return {
       events: [],
       cursor,
@@ -144,7 +154,9 @@ export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cw
   const start = decoded ? index + 1 : 0
   const events = []
   let last = decoded?.id ?? null
-  for (const entry of entries.slice(start)) {
+  let lastIndex = decoded ? index : -1
+  for (let i = start; i < entries.length; i += 1) {
+    const entry = entries[i]
     const message = normalizeEntry(entry)
     if (!message) continue
     events.push({
@@ -158,11 +170,12 @@ export function normalizeWatch({ entries, cursor, maxEvents, sessionRef: ref, cw
       mode: 'file-snapshot',
     })
     last = entry.id
+    lastIndex = i
     if (events.length >= maxEvents) break
   }
   return {
     events,
-    cursor: last ? encodeCursor(last, anchor) : cursor ?? null,
+    cursor: last ? encodeCursor(last, anchor, prefixFingerprint(entries, lastIndex)) : cursor ?? null,
     bounded: { max_events: maxEvents },
     mode: 'file-snapshot',
     incomplete: false,
