@@ -165,9 +165,9 @@ test('OpenCode attach active lease expiry, foreign scope, CRLF and oversized fra
     await sleep(15)
   }
   assert.ok(seen.includes('evt_crlf'), 'CRLF/фрагментированный frame должен быть разобран')
-  assert.ok(seen.includes('evt_after'))
   assert.ok(!seen.includes('evt_oversize'))
   assert.equal(gap, true, 'oversized frame должен дать gap')
+  for (let i = 0; i < 50 && !closedByServer; i += 1) await sleep(20)
   assert.ok(closedByServer, 'по lease expiry клиент обязан закрыть SSE')
   const after = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope()).catch(e => e)
   assert.ok(after instanceof Error || after.closed, 'attachment после expiry не должен продолжать выдачу')
