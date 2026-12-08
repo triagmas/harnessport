@@ -90,15 +90,26 @@ export class CodexSource {
 
   // Discovery читает только header; полный rollout и zstd-body не разворачиваются.
   async #zstdHeader(path, stat) {
-    const fd = openSync(path, 'r')
-    const before = fstatSync(fd)
+    let fd
+    try { fd = openSync(path, 'r') } catch { throw new CodexError('SESSION_NOT_FOUND', 'Codex zstd не открывается') }
+    let before
+    try { before = fstatSync(fd) } catch (error) { closeSync(fd); throw new CodexError('SESSION_NOT_FOUND', 'Codex zstd fstat не удался') }
     if (!before.isFile() || before.dev !== stat.dev || before.ino !== stat.ino
       || before.size !== stat.size || before.size > this.#limits.max_file_bytes) {
       closeSync(fd)
       throw new CodexError('SESSION_NOT_FOUND', 'Codex zstd файл изменён/превышает лимит')
     }
-    const reader = createReadStream(path, { fd, start: 0, end: before.size - 1, autoClose: true })
-    const decoder = createZstdDecompress()
+    if (before.size === 0) { closeSync(fd); return null }
+    let reader = null
+    let decoder = null
+    try {
+      reader = createReadStream(path, { fd, start: 0, end: before.size - 1, autoClose: true })
+      decoder = createZstdDecompress()
+    } catch (error) {
+      if (reader) reader.destroy()
+      else { try { closeSync(fd) } catch {} }
+      throw new CodexError('ENGINE_ERROR', 'Codex zstd stream не создан')
+    }
     const chunks = []
     let total = 0
     let timer
@@ -128,11 +139,10 @@ export class CodexSource {
     }
   }
 
-
   async #header(path, stat) {
     if (path.endsWith('.zst')) {
       const line = await this.#zstdHeader(path, stat)
-      return this.#parseHeaderLine(line)
+      return line === null ? null : this.#parseHeaderLine(line)
     }
     const fd = openSync(path, 'r')
     try {

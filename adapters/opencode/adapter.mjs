@@ -49,6 +49,7 @@ export class OpenCodeAdapter {
   #auth
   #cliPaths
   #timeoutMs
+  #operationBudgetMs
   #maxBytes
   #fetchImpl
 
@@ -60,6 +61,7 @@ export class OpenCodeAdapter {
     dataRoot = process.env.HARNESSPORT_OPENCODE_DATA ?? resolve(homedir(), '.local/share/opencode'),
     cliPaths = null,
     timeoutMs = 5000,
+    operationBudgetMs = 8000,
     maxBytes = 8 * 1024 * 1024,
     fetchImpl = globalThis.fetch,
   } = {}) {
@@ -81,6 +83,7 @@ export class OpenCodeAdapter {
       ]
     }
     this.#timeoutMs = timeoutMs
+    this.#operationBudgetMs = operationBudgetMs
     this.#maxBytes = maxBytes
     this.#fetchImpl = fetchImpl
     this.#dataRoot = resolve(dataRoot)
@@ -99,10 +102,14 @@ export class OpenCodeAdapter {
     return { cli, data: existsSync(this.#dataRoot), endpoint: this.#endpoint?.toString() ?? null }
   }
 
-  async #get(pathname, budget = { used: 0 }) {
+  #operationBudget() { return { used: 0, deadline: Date.now() + this.#operationBudgetMs } }
+
+  async #get(pathname, budget = this.#operationBudget()) {
     if (!this.#endpoint) fail('NOT_INSTALLED', 'OpenCode endpoint не сконфигурирован')
+    const remaining = budget.deadline - Date.now()
+    if (remaining <= 0) fail('ENGINE_ERROR', 'OpenCode deadline операции исчерпан')
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs)
+    const timer = setTimeout(() => controller.abort(), Math.min(this.#timeoutMs, remaining))
     const headers = { accept: 'application/json' }
     if (this.#auth) headers.authorization = `Bearer ${this.#auth}`
     try {
@@ -182,7 +189,15 @@ export class OpenCodeAdapter {
       ? (available.cli ? 'OpenCode найден, но endpoint не сконфигурирован' : 'OpenCode не установлен в проверенных путях, endpoint не задан')
       : null
     if (available.endpoint) {
-      try { this.#validateProjects(await this.#get('/api/project', { used: 0 })); supported = true } catch (error) {
+      const budget = this.#operationBudget()
+      try {
+        this.#validateProjects(await this.#get('/api/project', budget))
+        const first = this.#validatePage(await this.#get('/api/session?limit=1', budget), '/api/session')
+        for (const item of first.data) {
+          if (!item || typeof item.id !== 'string' || !SESSION_ID.test(item.id)) fail('INCOMPATIBLE_VERSION', 'OpenCode session id некорректен в detect')
+        }
+        supported = true
+      } catch (error) {
         reason = error.message
         if (error.code === 'PERMISSION_REQUIRED') throw error
       }
@@ -201,7 +216,7 @@ export class OpenCodeAdapter {
       if (available.cli || available.data) fail('UNSUPPORTED', 'OpenCode найден, но endpoint не сконфигурирован')
       fail('NOT_INSTALLED', 'OpenCode не установлен в проверенных путях, endpoint не задан')
     }
-    const budget = { used: 0 }
+    const budget = this.#operationBudget()
     const projects = this.#validateProjects(await this.#get('/api/project', budget))
     const sessions = []
     const seen = new Set()
@@ -252,7 +267,7 @@ export class OpenCodeAdapter {
         || scoped?.installation?.installation_id !== this.#installationId
         || scoped?.installation?.engine_id !== ENGINE_ID) fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef')
     }
-    const budget = { used: 0 }
+    const budget = this.#operationBudget()
     const info = await this.#get(`/api/session/${encodeURIComponent(ref.native_session_id)}`, budget)
     if (!info || typeof info !== 'object' || info.id !== ref.native_session_id) {
       fail('INCOMPATIBLE_VERSION', 'OpenCode session metadata не совпадает с запрошенной')

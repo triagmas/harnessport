@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, statSync, renameSync, symlinkSync, truncateSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, statSync, renameSync, symlinkSync, truncateSync } from 'node:fs'
 import { zstdCompressSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -193,5 +193,19 @@ test('Codex shared projection: duplicate ordinal, invalid content, oversized zst
   const limited = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_file_bytes: 10 } })
   const listed = await limited.listSessions({}, { environment_id: ENV })
   assert.equal(listed.sessions.length, 0)
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex empty zstd не течёт fd и не скрывает валидную сессию', async () => {
+  const { root, file } = makeRoot('codex-empty-zst')
+  const dir = join(root, '2026', '06', '01'); mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'rollout-empty.jsonl.zst'), Buffer.alloc(0))
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const before = process.platform === 'linux' ? readdirSync('/proc/self/fd').length : null
+  for (let i = 0; i < 25; i += 1) {
+    const listed = await adapter.listSessions({}, { environment_id: ENV })
+    assert.equal(listed.sessions.length, 1)
+  }
+  if (before !== null) assert.ok(readdirSync('/proc/self/fd').length - before <= 2, 'fd не должны накапливаться')
   rmSync(root, { recursive: true, force: true })
 })

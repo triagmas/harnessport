@@ -139,3 +139,35 @@ test('OpenCode malformed schema, foreign session id, scope mismatch zero request
   await assert.rejects(() => adapter.getHistory({ sessionRef: ref }, { environment_id: ENV }), e => e.code === 'INCOMPATIBLE_VERSION')
   await new Promise(resolve => foreign.server.close(resolve))
 })
+
+test('OpenCode shared operation deadline and detect session capability probe', async () => {
+  let slow = true
+  let page = 0
+  const server = createServer((req, res) => {
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    if (req.url.startsWith('/api/session?')) {
+      page += 1
+      const delay = slow ? 60 : 0
+      setTimeout(() => res.end(JSON.stringify({ data: [{ id: `ses_deadline_${page}`, projectID: 'p' }], cursor: { next: slow ? 'next' : null } })), delay)
+      return
+    }
+    res.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const endpoint = `http://127.0.0.1:${server.address().port}`
+  const adapter = createAdapter({ environmentId: ENV, endpoint, cliPaths: [], operationBudgetMs: 100 })
+  await assert.rejects(() => adapter.listSessions({}, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
+  slow = false
+  const ok = await adapter.listSessions({}, { environment_id: ENV })
+  assert.equal(ok.sessions.length, 1)
+  await new Promise(resolve => server.close(resolve))
+
+  const incompatible = await routeServer((req, res) => {
+    if (req.url === '/api/project') { res.end(projectsBody); return }
+    res.end('{}')
+  })
+  const detectAdapter = createAdapter({ environmentId: ENV, endpoint: incompatible.endpoint, cliPaths: [] })
+  const detect = await detectAdapter.detect({ environment_id: ENV })
+  assert.equal(detect.find(c => c.name === 'session.read').supported, false)
+  await new Promise(resolve => incompatible.server.close(resolve))
+})

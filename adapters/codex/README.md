@@ -21,7 +21,9 @@ Read-only adapter for native Codex CLI sessions.
 ## Native format / limits
 
 Codex rollout files `rollout-*.jsonl` / `.jsonl.zst` under `YYYY/MM/DD`.
-Discovery is incremental (`opendirSync`), skips symlinks, caps dirs/entries/files,
+Empty/corrupt `.jsonl.zst` is skipped before stream setup; fd ownership transfers
+to the reader only after successful creation. Discovery is incremental
+(`opendirSync`), skips symlinks, caps dirs/entries/files,
 file size 64 MiB, expanded zstd 128 MiB and aggregate scan bytes 512 MiB.
 Discovery stores metadata only; for `.jsonl.zst` it streams only the first line
 instead of expanding the rollout. Full rollout is parsed only for the selected
