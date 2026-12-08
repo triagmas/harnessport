@@ -1,0 +1,445 @@
+//! R5: Core ↔ Codex/OpenCode adapters через production ProcessAdapter.
+
+use harnessport_core::events::RequestLedger;
+use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+use harnessport_core::plugin_process::ProcessAdapter;
+use harnessport_core::ports::plugin::PluginPort;
+use harnessport_protocol::capability::{Capability, CapabilitySet};
+use harnessport_protocol::errors::ErrorCode;
+use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
+
+fn repo() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+fn unique(tag: &str) -> std::path::PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("harnessport-{tag}-{}-{stamp}", std::process::id()))
+}
+fn codex_root() -> std::path::PathBuf {
+    let root = unique("codex-sessions");
+    let dir = root.join("2026/01/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let records = [
+        r#"{"type":"session_meta","ordinal":0,"timestamp":"2026-01-01T00:00:00.000Z","payload":{"id":"codex-1","cwd":"/work","cli_version":"0.172.0","model_provider":"openai"}}"#,
+        r#"{"type":"response_item","ordinal":1,"timestamp":"2026-01-01T00:00:01.000Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
+        r#"{"type":"response_item","ordinal":2,"timestamp":"2026-01-01T00:00:02.000Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}"#,
+    ];
+    std::fs::write(
+        dir.join("rollout-2026-01-01T00-00-00-codex-1.jsonl"),
+        records.join("\n") + "\n",
+    )
+    .unwrap();
+    root
+}
+fn wrapper(
+    dir: &std::path::Path,
+    engine: &str,
+    env: &str,
+    root_env: &str,
+    root: &std::path::Path,
+) -> std::path::PathBuf {
+    let index = repo().join(format!("adapters/{engine}/index.mjs"));
+    let w = dir.join("wrapper.mjs");
+    std::fs::write(&w, format!(
+        "process.env.{root_env} = {};\nprocess.env.HARNESSPORT_{}_ENVIRONMENT = 'env-{}';\nprocess.env.HARNESSPORT_{}_INSTALLATION = '{}-install';\nawait import({});\n",
+        serde_json::to_string(&root.display().to_string()).unwrap(), engine.to_uppercase(), env, engine.to_uppercase(), engine,
+        serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
+    )).unwrap();
+    let m = dir.join("manifest.json");
+    std::fs::write(&m, format!(r#"{{"id":"harnessport-{engine}-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"{engine}","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}}"#)).unwrap();
+    m
+}
+fn opencode_wrapper(
+    dir: &std::path::Path,
+    endpoint: Option<&str>,
+    cli: &str,
+) -> std::path::PathBuf {
+    let index = repo().join("adapters/opencode/index.mjs");
+    let w = dir.join("wrapper.mjs");
+    let endpoint_line = endpoint
+        .map(|value| {
+            format!(
+                "process.env.HARNESSPORT_OPENCODE_ENDPOINT = {};\n",
+                serde_json::to_string(value).unwrap()
+            )
+        })
+        .unwrap_or_default();
+    std::fs::write(&w, format!(
+        "process.env.HARNESSPORT_OPENCODE_ENVIRONMENT = 'env-opencode';\nprocess.env.HARNESSPORT_OPENCODE_INSTALLATION = 'opencode-install';\nprocess.env.HARNESSPORT_OPENCODE_CLI_PATHS = {};\nprocess.env.HARNESSPORT_OPENCODE_DATA = {};\n{endpoint_line}await import({});\n",
+        serde_json::to_string(cli).unwrap(),
+        serde_json::to_string(&dir.join("absent-data").display().to_string()).unwrap(),
+        serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
+    )).unwrap();
+    let m = dir.join("manifest.json");
+    std::fs::write(&m, r#"{"id":"harnessport-opencode-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
+    m
+}
+fn start_mock_server(large: bool) -> (std::process::Child, String) {
+    let mut command = Command::new("node");
+    command
+        .arg(repo().join("adapters/opencode/test/mock-server.mjs"))
+        .stdout(Stdio::piped());
+    if large {
+        command.env("MOCK_LARGE", "1");
+    }
+    let mut child = command.spawn().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    (child, format!("http://127.0.0.1:{}", line.trim()))
+}
+
+fn session() -> SessionRef {
+    SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-codex").unwrap(),
+            engine_id: "codex".to_string(),
+            installation_id: "codex-install".to_string(),
+        },
+        native_session_id: "codex-1".to_string(),
+        project_id: None,
+    }
+}
+fn grant_env(permission: &str, env: &str) -> Grant {
+    Grant {
+        id: format!("g-env-{permission}"),
+        permission: permission.to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new(env).unwrap(),
+            installation_id: None,
+            engine_id: None,
+            session_ref: None,
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(300),
+    }
+}
+fn grant(permission: &str) -> Grant {
+    Grant {
+        id: format!("g-{permission}"),
+        permission: permission.to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new("env-codex").unwrap(),
+            installation_id: Some("codex-install".to_string()),
+            engine_id: Some("codex".to_string()),
+            session_ref: Some(session()),
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(300),
+    }
+}
+fn caps(names: &[&str]) -> CapabilitySet {
+    CapabilitySet::from(
+        names
+            .iter()
+            .map(|n| Capability::supported(*n))
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[tokio::test]
+async fn codex_typed_contract_detect_list_history_watch() {
+    let root = codex_root();
+    let dir = unique("codex-typed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = wrapper(&dir, "codex", "codex", "HARNESSPORT_CODEX_SESSIONS", &root);
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![
+                grant_env("session.read", "env-codex"),
+                grant("session.read"),
+                grant("session.watch"),
+            ]),
+        );
+    let env = EnvironmentId::new("env-codex").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(
+        detected
+            .iter()
+            .any(|c| c.name == "session.read" && c.supported)
+    );
+    let listed = adapter.list_sessions(env).await.unwrap();
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = adapter.get_history(session()).await.unwrap();
+    assert_eq!(
+        history
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        2
+    );
+    let events = adapter.watch_events(session(), 10).await.unwrap();
+    assert_eq!(events.len(), 2);
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_denies_foreign_scope_and_unsupported() {
+    let root = codex_root();
+    let dir = unique("codex-deny");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = wrapper(&dir, "codex", "codex", "HARNESSPORT_CODEX_SESSIONS", &root);
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-codex")]),
+        );
+    let foreign = adapter
+        .list_sessions(EnvironmentId::new("env-other").unwrap())
+        .await;
+    assert!(matches!(foreign, Err(e) if e.code == ErrorCode::PermissionRequired));
+    let send = adapter
+        .send_message(session(), "x".into(), "r".into())
+        .await;
+    assert!(matches!(send, Err(e) if e.code == ErrorCode::Unsupported));
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_manifest_typed_unavailable() {
+    let dir = unique("opencode-typed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, None, "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let detected = adapter
+        .detect(EnvironmentId::new("env-opencode").unwrap())
+        .await
+        .unwrap();
+    assert!(detected.iter().all(|c| !c.supported));
+    let listed = adapter
+        .list_sessions(EnvironmentId::new("env-opencode").unwrap())
+        .await;
+    assert!(matches!(listed, Err(e) if e.code == ErrorCode::NotInstalled));
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_mock_http_typed_core_contract() {
+    let (mut server, endpoint) = start_mock_server(false);
+    let dir = unique("opencode-mock");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(
+        detected
+            .iter()
+            .any(|c| c.name == "session.read" && c.supported)
+    );
+    let listed = adapter.list_sessions(env).await.unwrap();
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = adapter
+        .get_history(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-opencode").unwrap(),
+                engine_id: "opencode".to_string(),
+                installation_id: "opencode-install".to_string(),
+            },
+            native_session_id: "ses_mock".to_string(),
+            project_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        2
+    );
+    adapter.shutdown().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_found_but_unconfigured_is_unsupported() {
+    let dir = unique("opencode-found");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join(if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    });
+    std::fs::write(&bin, b"x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let manifest = opencode_wrapper(&dir, None, &bin.display().to_string());
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(detected.iter().all(|c| !c.supported));
+    let listed = adapter.list_sessions(env).await;
+    assert!(matches!(listed, Err(e) if e.code == ErrorCode::Unsupported));
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_oversized_history_is_typed_and_next_request_survives() {
+    let root = unique("codex-frame");
+    let dir = root.join("2026/05/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "x".repeat(90_000);
+    let mut records = vec![
+        r#"{"type":"session_meta","ordinal":0,"timestamp":"2026-05-01T00:00:00.000Z","payload":{"id":"codex-frame","cwd":"/f","cli_version":"0.172.0"}}"#.to_string(),
+    ];
+    for i in 0..15 {
+        records.push(format!(r#"{{"type":"response_item","ordinal":{i},"payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#));
+    }
+    std::fs::write(
+        dir.join("rollout-2026-05-01T00-00-00-codex-frame.jsonl"),
+        records.join("\n") + "\n",
+    )
+    .unwrap();
+    let wdir = unique("codex-frame-w");
+    std::fs::create_dir_all(&wdir).unwrap();
+    let manifest = wrapper(&wdir, "codex", "codex", "HARNESSPORT_CODEX_SESSIONS", &root);
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![
+                grant_env("session.read", "env-codex"),
+                grant("session.read"),
+            ]),
+        );
+    let history = adapter
+        .get_history(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-codex").unwrap(),
+                engine_id: "codex".to_string(),
+                installation_id: "codex-install".to_string(),
+            },
+            native_session_id: "codex-frame".to_string(),
+            project_id: None,
+        })
+        .await;
+    assert!(
+        matches!(&history, Err(e) if e.code == ErrorCode::Unsupported),
+        "unexpected: {history:?}"
+    );
+    let listed = adapter
+        .list_sessions(EnvironmentId::new("env-codex").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        1
+    );
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(wdir);
+}
+
+#[tokio::test]
+async fn opencode_oversized_history_is_typed_and_next_request_survives() {
+    let (mut server, endpoint) = start_mock_server(true);
+    let dir = unique("opencode-frame");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let history = adapter
+        .get_history(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-opencode").unwrap(),
+                engine_id: "opencode".to_string(),
+                installation_id: "opencode-install".to_string(),
+            },
+            native_session_id: "ses_mock".to_string(),
+            project_id: None,
+        })
+        .await;
+    assert!(matches!(history, Err(e) if e.code == ErrorCode::Unsupported));
+    let listed = adapter.list_sessions(env).await.unwrap();
+    assert_eq!(
+        listed
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .len(),
+        1
+    );
+    adapter.shutdown().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}

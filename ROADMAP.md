@@ -23,7 +23,7 @@
 | R2: Environment discovery **DONE (2026-12-05, squash `8599771`)** | Windows/Linux/macOS Connectors, WSL transport, local Docker/Podman + existing container discovery | Linux 228/0; Windows workspace 172/0 + отдельный loopback smoke 1/0 (не дублировать); Windows ACL реализован. Реальные runtime/WSL/engine E2E и macOS — NOT VERIFIED; macOS VFS DEFERRED | R1 |
 | R3: DSH adapter **MERGED `cb17f12`** | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят. `adapters/dsh`, bounded watch, scoped idempotency; реальный DSH/web E2E NOT VERIFIED | R1–R2 |
 | R4: Pi adapter **MERGED** (`00ebf47`) | Обнаружение Pi и native session history | Read-only history, ветвящаяся история, snapshot watch, bounded JSONL; native prompt/resume NOT VERIFIED | R1–R2 |
-| R5: OpenCode + Codex | Отдельные адаптеры тех же контрактов | По каждому: detect, list, history; attach/fallback доказан независимо | R1–R2 |
+| R5: OpenCode + Codex **IN PROGRESS** | Отдельные адаптеры тех же контрактов | Codex read-only fixture; OpenCode BLOCKED/NOT_INSTALLED; attach/fallback не подтверждён | R1–R2 |
 | R6: Live Attach/Bridge | Два интерфейса для одной сессии там, где API позволяет | Live events; без двойной записи; отключение Bridge не ломает CLI | R3–R5 |
 | R7: Task/Tools API | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
 | R8a: Local Containers (v2 gate) | Docker/Podman Providers, attach существующих агентских контейнеров, sandbox новых задач и контейнерный Core | External attach без takeover/stop/remove; sandbox mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
@@ -147,4 +147,4 @@ SPEC V2 и ROADMAP V2 приняты владельцем **для планир�
 
 **R1 реализован и объединён 2026-12-02** (PR #3): Linux/WSL — 160 тестов, fmt/clippy 0; Windows native — 112 переносимых тестов, Windows-only fail-closed ok; 49 Unix-only тестов не применимы на Windows. Windows ACL и native Windows readiness — R2a. macOS VFS/TOCTOU остаётся отложенной задачей. Доказательства — `docs/reviews/2026-11-30-r1-evidence.md`.
 
-**R2, R3 и R4 реализованы и объединены** (`8599771`, `cb17f12`, `00ebf47`); R4 — read-only Pi adapter с документированными ограничениями native resume/Standalone. Windows ACL (R2a) — fail-closed blocker, macOS — NOT VERIFIED. Следующий этап R5 не начат; нужно отдельное решение владельца.
+**R2, R3 и R4 реализованы и объединены** (`8599771`, `cb17f12`, `00ebf47`); R4 — read-only Pi adapter с документированными ограничениями native resume/Standalone. R5 (OpenCode + Codex) — IN PROGRESS: Codex fixture contract, OpenCode BLOCKED/NOT_INSTALLED; merge не выполнялся. Windows ACL (R2a) — fail-closed blocker, macOS — NOT VERIFIED.
