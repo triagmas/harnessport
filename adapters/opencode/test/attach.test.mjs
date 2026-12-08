@@ -17,6 +17,7 @@ function ref() {
   return { installation: { environment_id: ENV, engine_id: 'opencode', installation_id: INSTALL }, native_session_id: SESSION }
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const scope = () => ({ environment_id: ENV, session_ref: ref() })
 
 test('OpenCode SSE attach: two observers, reconnect/replay/dedup, foreign filter, detach', async () => {
   let connection = 0
@@ -49,26 +50,29 @@ test('OpenCode SSE attach: two observers, reconnect/replay/dedup, foreign filter
   assert.equal(a.transport, 'sse')
   const b = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
   const collect = async (attachment) => {
-    const seen = new Map()
+    const ids = []
+    const events = []
     let gap = false
     for (let i = 0; i < 100; i += 1) {
-      const batch = await adapter.nextAttachEvents({ attachmentId: attachment.attachment_id, maxEvents: 10 }, {})
+      const batch = await adapter.nextAttachEvents({ attachmentId: attachment.attachment_id, maxEvents: 10 }, scope())
       gap ||= batch.gap
-      for (const ev of batch.events) seen.set(ev.id, ev)
-      if (seen.has('evt_4') || batch.closed) break
+      for (const ev of batch.events) { ids.push(ev.id); events.push(ev) }
+      if (ids.includes('evt_4') || batch.closed) break
       await sleep(20)
     }
-    return { seen, gap }
+    return { ids, events, gap }
   }
   const ra = await collect(a)
   const rb = await collect(b)
-  assert.deepEqual([...ra.seen.keys()], ['evt_1', 'evt_2', 'evt_3', 'evt_4'])
-  assert.ok(!ra.seen.has('evt_foreign'))
-  assert.equal(ra.seen.get('evt_3').kind, 'approval.asked')
-  assert.equal(ra.seen.get('evt_2').kind, 'tool.called')
-  assert.deepEqual([...rb.seen.keys()], ['evt_1', 'evt_2', 'evt_3', 'evt_4'], 'второй observer получает свой поток без смешения')
-  await adapter.detachAttachment({ attachmentId: a.attachment_id }, {})
-  await adapter.detachAttachment({ attachmentId: b.attachment_id }, {})
+  assert.deepEqual(ra.ids, ['evt_1', 'evt_2', 'evt_3', 'evt_4'])
+  assert.equal(new Set(ra.ids).size, ra.ids.length, 'replay не должен дублировать доставку')
+  assert.ok(!ra.ids.includes('evt_foreign'))
+  assert.equal(ra.events.find(e => e.id === 'evt_3').kind, 'approval.asked')
+  assert.equal(ra.events.find(e => e.id === 'evt_2').kind, 'tool.called')
+  assert.equal(new Set(rb.ids).size, rb.ids.length)
+  assert.deepEqual(rb.ids, ['evt_1', 'evt_2', 'evt_3', 'evt_4'], 'второй observer получает свой поток без смешения')
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope())
+  await adapter.detachAttachment({ attachmentId: b.attachment_id }, scope())
   assert.equal(server.listening, true, 'detach не останавливает внешний сервер')
   await new Promise(resolve => server.close(resolve))
 })
@@ -90,16 +94,16 @@ test('OpenCode attach cursor, closed drain, oversized frame gap, attach limit', 
   await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
   let first = null
   for (let i = 0; i < 50 && !first?.events.length; i += 1) {
-    first = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, {})
+    first = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, scope())
     await sleep(10)
   }
   assert.deepEqual(first.events.map(e => e.id), ['evt_a'])
   assert.equal(first.cursor, 'evt_a', 'delivery cursor указывает на выданное событие')
   assert.equal(first.transport_cursor, 'evt_b', 'transport cursor independent')
-  const second = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, {})
+  const second = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, scope())
   assert.deepEqual(second.events.map(e => e.id), ['evt_b'])
   assert.equal(second.cursor, 'evt_b')
-  await adapter.detachAttachment({ attachmentId: a.attachment_id }, {}).catch(() => {})
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope()).catch(() => {})
   await new Promise(resolve => server.close(resolve))
 })
 
@@ -116,7 +120,7 @@ test('OpenCode attach immediate EOF retry bound, non-SSE and 401 terminal status
   const terminal = async (expected) => {
     const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
     for (let i = 0; i < 100; i += 1) {
-      const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, {})
+      const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
       if (batch.closed) return batch
       await sleep(20)
     }
@@ -132,5 +136,62 @@ test('OpenCode attach immediate EOF retry bound, non-SSE and 401 terminal status
   const unauthorized = await terminal('PERMISSION_REQUIRED')
   assert.ok(unauthorized)
   assert.equal(unauthorized.error, 'PERMISSION_REQUIRED')
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode attach active lease expiry, foreign scope, CRLF and oversized frame', async () => {
+  let closedByServer = false
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    req.on('close', () => { closedByServer = true })
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    // CRLF framing + split chunks
+    const frame = `id: evt_crlf\r\nevent: session.text.delta\r\ndata: ${JSON.stringify(event('evt_crlf', 'session.text.delta', { assistantMessageID: 'm', ordinal: 0, delta: 'x' }, 1))}\r\n\r\n`
+    res.write(frame.slice(0, 20)); setTimeout(() => res.write(frame.slice(20)), 10)
+    // oversized unterminated frame, затем валидный
+    setTimeout(() => res.write('id: evt_oversize\ndata: ' + 'z'.repeat(200 * 1024)), 20)
+    setTimeout(() => res.write(`\n\nid: evt_after\nevent: session.text.delta\ndata: ${JSON.stringify(event('evt_after', 'session.text.delta', { assistantMessageID: 'm', ordinal: 1, delta: 'y' }, 2))}\n\n`), 40)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachFrameBytes: 1024, attachMaxLifetimeMs: 80 })
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  const seen = []
+  let gap = false
+  for (let i = 0; i < 30; i += 1) {
+    const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
+    gap ||= batch.gap
+    for (const ev of batch.events) seen.push(ev.id)
+    if (batch.closed) break
+    await sleep(15)
+  }
+  assert.ok(seen.includes('evt_crlf'), 'CRLF/фрагментированный frame должен быть разобран')
+  assert.ok(seen.includes('evt_after'))
+  assert.ok(!seen.includes('evt_oversize'))
+  assert.equal(gap, true, 'oversized frame должен дать gap')
+  assert.ok(closedByServer, 'по lease expiry клиент обязан закрыть SSE')
+  const after = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope()).catch(e => e)
+  assert.ok(after instanceof Error || after.closed, 'attachment после expiry не должен продолжать выдачу')
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode attach foreign scope rejected without consuming events', async () => {
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    sse(res, event('evt_scope', 'session.text.delta', { assistantMessageID: 'm', ordinal: 0, delta: 's' }, 1), 'evt_scope')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [] })
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  const foreign = { environment_id: ENV, session_ref: { ...ref(), native_session_id: 'ses_other' } }
+  await assert.rejects(() => adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, foreign), e => e.code === 'PERMISSION_REQUIRED')
+  let batch
+  for (let i = 0; i < 20; i += 1) {
+    batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
+    if (batch.events.length) break
+    await sleep(10)
+  }
+  assert.deepEqual(batch.events.map(e => e.id), ['evt_scope'])
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope())
   await new Promise(resolve => server.close(resolve))
 })

@@ -138,6 +138,24 @@ impl GrantStore {
         self.grants.iter()
     }
 
+    /// Самое раннее истечение действующего покрывающего grant-а.
+    pub fn expiry_for(
+        &self,
+        permission: &str,
+        requested: &GrantScope,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        self.grants
+            .iter()
+            .filter(|grant| {
+                grant.permission == permission
+                    && grant.expires_at > now
+                    && grant.scope.covers(requested)
+            })
+            .map(|grant| grant.expires_at)
+            .min()
+    }
+
     /// Разрешено ли действие: точное разрешение, покрывающий scope, не истёк.
     pub fn allows(&self, permission: &str, requested: &GrantScope, now: SystemTime) -> bool {
         self.grants.iter().any(|grant| {

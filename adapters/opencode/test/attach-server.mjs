@@ -9,6 +9,7 @@ const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
     res.write(frame('evt_core_1', 'session.tool.called', { id: 'call_core', input: {}, executed: true }))
     res.write(frame('evt_core_2', 'permission.asked', { id: 'perm_core', action: 'bash', resources: ['x'] }))
+    if (process.env.MOCK_TERMINAL === '1') res.end()
     return
   }
   if (req.url === '/api/project') { res.end('[]'); return }

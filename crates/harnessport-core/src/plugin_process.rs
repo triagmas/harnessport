@@ -628,6 +628,19 @@ impl ProcessAdapter {
         Ok(())
     }
 
+    async fn discard_attachment(&mut self, attachment_id: &str) {
+        if let Some(binding) = self.attachments.remove(attachment_id) {
+            let scope = RequestScope::for_session(&binding.session);
+            let _ = self
+                .call_raw(
+                    "detachAttachment",
+                    serde_json::json!({ "attachmentId": attachment_id }),
+                    Some(scope),
+                )
+                .await;
+        }
+    }
+
     fn bound_attachment(&self, attachment_id: &str) -> Result<&AttachmentBinding, PortError> {
         let binding = self.attachments.get(attachment_id).ok_or_else(|| {
             PortError::permission_required("attachment не принадлежит этому Core-процессу")
@@ -671,11 +684,35 @@ impl ProcessAdapter {
             }
         }
         self.attach_allowed(&session, mode)?;
+        let grant_scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        let now = std::time::SystemTime::now();
+        let grant_expiry = self
+            .grants
+            .expiry_for("session.watch", &grant_scope, now)
+            .ok_or_else(|| {
+                PortError::permission_required("нет действующего grant session.watch")
+            })?;
+        let ttl = Duration::from_secs(600);
+        let expiry = std::time::SystemTime::now() + ttl;
+        let expires_at = Instant::now()
+            + expiry
+                .duration_since(now)
+                .unwrap_or(ttl)
+                .min(grant_expiry.duration_since(now).unwrap_or_default());
+        let lease_ms = expires_at
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
         let request_scope = RequestScope::for_session(&session);
         let value = self
             .call_raw(
                 "attachSession",
-                serde_json::json!({ "sessionRef": session, "mode": mode }),
+                serde_json::json!({ "sessionRef": session, "mode": mode, "leaseMs": lease_ms }),
                 Some(request_scope),
             )
             .await?;
@@ -734,35 +771,52 @@ impl ProcessAdapter {
             return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
         }
         let binding = self.bound_attachment(attachment_id)?.clone();
-        self.capabilities.require("session.attach")?;
-        self.attach_allowed(&binding.session, &binding.mode)?;
+        if let Err(error) = self.capabilities.require("session.attach") {
+            self.discard_attachment(attachment_id).await;
+            return Err(error);
+        }
+        if let Err(error) = self.attach_allowed(&binding.session, &binding.mode) {
+            self.discard_attachment(attachment_id).await;
+            return Err(error);
+        }
         let scope = RequestScope::for_session(&binding.session);
-        let value = self
+        let value = match self
             .call_raw(
                 "nextAttachEvents",
                 serde_json::json!({ "attachmentId": attachment_id, "maxEvents": max_events }),
                 Some(scope),
             )
-            .await?;
-        if let Some(events) = value.get("events").and_then(|v| v.as_array()) {
-            for event in events {
-                let ok = event
-                    .get("session_id")
-                    .and_then(|v| v.as_str())
-                    .map(|id| id == binding.session.native_session_id)
-                    .unwrap_or(false);
-                if !ok {
-                    self.attachments.remove(attachment_id);
-                    return Err(PortError::new(
-                        ErrorCode::EngineError,
-                        "attach-событие чужой сессии",
-                    ));
-                }
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                self.discard_attachment(attachment_id).await;
+                return Err(error);
+            }
+        };
+        let Some(events) = value.get("events").and_then(|v| v.as_array()) else {
+            self.discard_attachment(attachment_id).await;
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "attach batch без events[]",
+            ));
+        };
+        for event in events {
+            let session_ok = event
+                .get("session_ref")
+                .and_then(|v| serde_json::from_value::<SessionRef>(v.clone()).ok())
+                .map(|event_ref| event_ref.identity_key() == binding.session.identity_key())
+                .unwrap_or(false);
+            if !session_ok {
+                self.discard_attachment(attachment_id).await;
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "attach-событие чужой/неполной identity",
+                ));
             }
         }
-        if value.get("error").and_then(|v| v.as_str()).is_some()
-            || value.get("closed").and_then(|v| v.as_bool()) == Some(true)
-        {
+        let closed = value.get("closed").and_then(|v| v.as_bool()) == Some(true);
+        if closed {
             self.attachments.remove(attachment_id);
         }
         Ok(value)
