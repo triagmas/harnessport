@@ -590,6 +590,96 @@ impl ProcessAdapter {
                 )
             })
     }
+
+    /// R6 observe attach: native live stream, session.watch grant + session.attach
+    /// capability. Controller только при явной capability session.control и
+    /// доказанной native fencing; адаптер вправе ответить typed UNSUPPORTED.
+    pub async fn attach_session(
+        &mut self,
+        session: SessionRef,
+        mode: &str,
+    ) -> Result<Value, PortError> {
+        session
+            .validate()
+            .map_err(|error| PortError::new(ErrorCode::SessionNotFound, error.to_string()))?;
+        if mode != "observe" && mode != "control" {
+            return Err(PortError::unsupported(
+                "attach mode должен быть observe|control",
+            ));
+        }
+        if let Some(engine) = &self.manifest.engine {
+            if &session.installation.engine_id != engine {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    format!(
+                        "сессия движка {} обслуживается адаптером {engine}",
+                        session.installation.engine_id
+                    ),
+                ));
+            }
+        }
+        self.capabilities.require("session.attach")?;
+        let (permission, extra_cap) = if mode == "control" {
+            self.capabilities.require("session.control")?;
+            ("session.send", "session.control")
+        } else {
+            ("session.watch", "session.attach")
+        };
+        let _ = extra_cap;
+        let scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows(permission, &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(format!(
+                "нет grant {permission} для attach этой сессии"
+            )));
+        }
+        let request_scope = RequestScope::for_session(&session);
+        self.call_raw(
+            "attachSession",
+            serde_json::json!({ "sessionRef": session, "mode": mode }),
+            Some(request_scope),
+        )
+        .await
+    }
+
+    /// Читает следующую порцию attach-событий. Attachment id выпущен адаптером
+    /// в рамках этого процесса; повторного grant не требуется.
+    pub async fn next_attach_events(
+        &mut self,
+        attachment_id: &str,
+        max_events: u32,
+    ) -> Result<Value, PortError> {
+        if attachment_id.is_empty() {
+            return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
+        }
+        self.call_raw(
+            "nextAttachEvents",
+            serde_json::json!({ "attachmentId": attachment_id, "maxEvents": max_events }),
+            None,
+        )
+        .await
+    }
+
+    /// Закрывает собственный attach; не останавливает native процесс/сервер.
+    pub async fn detach_attachment(&mut self, attachment_id: &str) -> Result<Value, PortError> {
+        if attachment_id.is_empty() {
+            return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
+        }
+        self.call_raw(
+            "detachAttachment",
+            serde_json::json!({ "attachmentId": attachment_id }),
+            None,
+        )
+        .await
+    }
 }
 
 impl PluginPort for ProcessAdapter {

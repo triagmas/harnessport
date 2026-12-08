@@ -24,7 +24,7 @@
 | R3: DSH adapter **MERGED `cb17f12`** | Выделить SDK и web как транспорты одной интеграции | Те же v1 события/сессии, нет смешения моделей, reconnection без дублей; legacy tests проходят. `adapters/dsh`, bounded watch, scoped idempotency; реальный DSH/web E2E NOT VERIFIED | R1–R2 |
 | R4: Pi adapter **MERGED** (`00ebf47`) | Обнаружение Pi и native session history | Read-only history, ветвящаяся история, snapshot watch, bounded JSONL; native prompt/resume NOT VERIFIED | R1–R2 |
 | R5: OpenCode + Codex **MERGED** (`ce9b01a`) | Отдельные адаптеры тех же контрактов | Read-only Codex JSONL/ZSTD; OpenCode documented HTTP mock; attach/fallback/native E2E NOT VERIFIED | R1–R2 |
-| R6: Live Attach/Bridge | Два интерфейса для одной сессии там, где API позволяет | Live events; без двойной записи; отключение Bridge не ломает CLI | R3–R5 |
+| R6: Live Attach/Bridge **IN PROGRESS** | Два интерфейса для одной сессии там, где API позволяет | Observer-only OpenCode SSE fixture; controller/Bridge UNSUPPORTED; native live NOT VERIFIED | R3–R5 |
 | R7: Task/Tools API | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
 | R8a: Local Containers (v2 gate) | Docker/Podman Providers, attach существующих агентских контейнеров, sandbox новых задач и контейнерный Core | External attach без takeover/stop/remove; sandbox mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
 | R8b: Remote (later) | SSH/remote hosts, remote containers, relay | Auth, identity, isolation, reconnection, no public exposure by default | R8a |

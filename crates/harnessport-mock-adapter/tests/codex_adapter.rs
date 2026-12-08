@@ -84,6 +84,19 @@ fn opencode_wrapper(
     std::fs::write(&m, r#"{"id":"harnessport-opencode-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
     m
 }
+
+fn start_attach_server() -> (std::process::Child, String) {
+    let mut child = Command::new("node")
+        .arg(repo().join("adapters/opencode/test/attach-server.mjs"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    (child, format!("http://127.0.0.1:{}", line.trim()))
+}
+
 fn start_mock_server(large: bool) -> (std::process::Child, String) {
     let mut command = Command::new("node");
     command
@@ -439,6 +452,79 @@ async fn opencode_oversized_history_is_typed_and_next_request_survives() {
         1
     );
     adapter.shutdown().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_observe_attach_live_events_and_controller_denied() {
+    let (mut server, endpoint) = start_attach_server();
+    let dir = unique("opencode-attach");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.attach", "session.control"]),
+            GrantStore::from(vec![
+                grant_env("session.watch", "env-opencode"),
+                grant_env("session.send", "env-opencode"),
+            ]),
+        );
+    let session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-opencode").unwrap(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    let attachment = adapter
+        .attach_session(session.clone(), "observe")
+        .await
+        .unwrap();
+    let id = attachment
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        attachment.get("mode").and_then(|v| v.as_str()),
+        Some("observe")
+    );
+    let mut events = Vec::new();
+    for _ in 0..50 {
+        let batch = adapter.next_attach_events(&id, 10).await.unwrap();
+        events.extend(
+            batch
+                .get("events")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        );
+        if events.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kinds: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.get("kind").and_then(|v| v.as_str()))
+        .collect();
+    assert!(kinds.contains(&"tool.called"));
+    assert!(kinds.contains(&"approval.asked"));
+    let control = adapter.attach_session(session, "control").await;
+    assert!(matches!(control, Err(e) if e.code == ErrorCode::Unsupported));
+    adapter.detach_attachment(&id).await.unwrap();
+    adapter.shutdown().await;
+    assert!(
+        server.try_wait().unwrap().is_none(),
+        "external attach server не должен быть остановлен"
+    );
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(dir);
