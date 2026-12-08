@@ -14,13 +14,14 @@ use harnessport_protocol::ipc::{
     MAX_FRAME_BYTES, PluginKind, PluginManifest, Request, RequestScope, Response, SDK_API_VERSION,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 /// Таймаут одного вызова плагина по умолчанию.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -357,6 +358,16 @@ pub struct ProcessAdapter {
     ledger: Arc<AsyncMutex<RequestLedger>>,
     /// Постоянный журнал (SQLite): переживает перезапуск всего Core.
     durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
+    attachments: HashMap<String, AttachmentBinding>,
+}
+
+/// Core-owned R6 observe attachment: точная сессия, режим и дедлайн grant-а.
+/// Adapter attachment id нельзя использовать из чужого scope или после истечения.
+#[derive(Debug, Clone)]
+struct AttachmentBinding {
+    session: SessionRef,
+    mode: String,
+    expires_at: Instant,
 }
 
 impl ProcessAdapter {
@@ -472,6 +483,7 @@ impl ProcessAdapter {
             grants: GrantStore::new(),
             ledger,
             durable,
+            attachments: HashMap::new(),
         })
     }
 
@@ -591,6 +603,41 @@ impl ProcessAdapter {
             })
     }
 
+    fn attach_allowed(&self, session: &SessionRef, mode: &str) -> Result<(), PortError> {
+        if mode == "control" {
+            return Err(PortError::unsupported(
+                "controller UNSUPPORTED: native fencing не доказан",
+            ));
+        }
+        self.capabilities.require("session.attach")?;
+        let scope = GrantScope {
+            environment_id: session.installation.environment_id.clone(),
+            installation_id: Some(session.installation.installation_id.clone()),
+            engine_id: Some(session.installation.engine_id.clone()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        };
+        if !self
+            .grants
+            .allows("session.watch", &scope, std::time::SystemTime::now())
+        {
+            return Err(PortError::permission_required(
+                "нет действующего grant session.watch для attach",
+            ));
+        }
+        Ok(())
+    }
+
+    fn bound_attachment(&self, attachment_id: &str) -> Result<&AttachmentBinding, PortError> {
+        let binding = self.attachments.get(attachment_id).ok_or_else(|| {
+            PortError::permission_required("attachment не принадлежит этому Core-процессу")
+        })?;
+        if Instant::now() >= binding.expires_at {
+            return Err(PortError::permission_required("attach истёк"));
+        }
+        Ok(binding)
+    }
+
     /// R6 observe attach: native live stream, session.watch grant + session.attach
     /// capability. Controller только при явной capability session.control и
     /// доказанной native fencing; адаптер вправе ответить typed UNSUPPORTED.
@@ -607,6 +654,11 @@ impl ProcessAdapter {
                 "attach mode должен быть observe|control",
             ));
         }
+        if mode == "control" {
+            return Err(PortError::unsupported(
+                "controller UNSUPPORTED: native fencing не доказан",
+            ));
+        }
         if let Some(engine) = &self.manifest.engine {
             if &session.installation.engine_id != engine {
                 return Err(PortError::new(
@@ -618,40 +670,61 @@ impl ProcessAdapter {
                 ));
             }
         }
-        self.capabilities.require("session.attach")?;
-        let (permission, extra_cap) = if mode == "control" {
-            self.capabilities.require("session.control")?;
-            ("session.send", "session.control")
-        } else {
-            ("session.watch", "session.attach")
-        };
-        let _ = extra_cap;
-        let scope = GrantScope {
-            environment_id: session.installation.environment_id.clone(),
-            installation_id: Some(session.installation.installation_id.clone()),
-            engine_id: Some(session.installation.engine_id.clone()),
-            session_ref: Some(session.clone()),
-            task_id: None,
-        };
-        if !self
-            .grants
-            .allows(permission, &scope, std::time::SystemTime::now())
-        {
-            return Err(PortError::permission_required(format!(
-                "нет grant {permission} для attach этой сессии"
-            )));
-        }
+        self.attach_allowed(&session, mode)?;
         let request_scope = RequestScope::for_session(&session);
-        self.call_raw(
-            "attachSession",
-            serde_json::json!({ "sessionRef": session, "mode": mode }),
-            Some(request_scope),
-        )
-        .await
+        let value = self
+            .call_raw(
+                "attachSession",
+                serde_json::json!({ "sessionRef": session, "mode": mode }),
+                Some(request_scope),
+            )
+            .await?;
+        let id = value
+            .get("attachment_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if id.is_empty() || id.len() > 200 {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "attachSession вернул некорректный attachment_id",
+            ));
+        }
+        if self.attachments.contains_key(id) {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "attachSession вернул duplicate attachment_id",
+            ));
+        }
+        if value.get("mode").and_then(|v| v.as_str()) != Some("observe") {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "attachSession вернул неверный mode",
+            ));
+        }
+        let returned = value.get("session_ref");
+        let identity_ok = returned
+            .and_then(|v| serde_json::from_value::<SessionRef>(v.clone()).ok())
+            .map(|returned| returned.identity_key() == session.identity_key())
+            .unwrap_or(false);
+        if !identity_ok {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                "attachSession вернул чужой session_ref",
+            ));
+        }
+        self.attachments.insert(
+            id.to_string(),
+            AttachmentBinding {
+                session,
+                mode: mode.to_string(),
+                expires_at: Instant::now() + Duration::from_secs(600),
+            },
+        );
+        Ok(value)
     }
 
-    /// Читает следующую порцию attach-событий. Attachment id выпущен адаптером
-    /// в рамках этого процесса; повторного grant не требуется.
+    /// Читает следующую порцию attach-событий. Core заново проверяет
+    /// capability, ownership, срок и действующий grant до каждого poll.
     pub async fn next_attach_events(
         &mut self,
         attachment_id: &str,
@@ -660,23 +733,55 @@ impl ProcessAdapter {
         if attachment_id.is_empty() {
             return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
         }
-        self.call_raw(
-            "nextAttachEvents",
-            serde_json::json!({ "attachmentId": attachment_id, "maxEvents": max_events }),
-            None,
-        )
-        .await
+        let binding = self.bound_attachment(attachment_id)?.clone();
+        self.capabilities.require("session.attach")?;
+        self.attach_allowed(&binding.session, &binding.mode)?;
+        let scope = RequestScope::for_session(&binding.session);
+        let value = self
+            .call_raw(
+                "nextAttachEvents",
+                serde_json::json!({ "attachmentId": attachment_id, "maxEvents": max_events }),
+                Some(scope),
+            )
+            .await?;
+        if let Some(events) = value.get("events").and_then(|v| v.as_array()) {
+            for event in events {
+                let ok = event
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| id == binding.session.native_session_id)
+                    .unwrap_or(false);
+                if !ok {
+                    self.attachments.remove(attachment_id);
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "attach-событие чужой сессии",
+                    ));
+                }
+            }
+        }
+        if value.get("error").and_then(|v| v.as_str()).is_some()
+            || value.get("closed").and_then(|v| v.as_bool()) == Some(true)
+        {
+            self.attachments.remove(attachment_id);
+        }
+        Ok(value)
     }
 
-    /// Закрывает собственный attach; не останавливает native процесс/сервер.
+    /// Закрывает собственный attach; cleanup разрешён даже при отозванном grant,
+    /// но события при этом не выдаются.
     pub async fn detach_attachment(&mut self, attachment_id: &str) -> Result<Value, PortError> {
         if attachment_id.is_empty() {
             return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
         }
+        let binding = self.attachments.remove(attachment_id).ok_or_else(|| {
+            PortError::permission_required("attachment не принадлежит этому Core-процессу")
+        })?;
+        let scope = RequestScope::for_session(&binding.session);
         self.call_raw(
             "detachAttachment",
             serde_json::json!({ "attachmentId": attachment_id }),
-            None,
+            Some(scope),
         )
         .await
     }
@@ -1005,6 +1110,7 @@ impl PluginPort for ProcessAdapter {
     }
 
     async fn shutdown(&mut self) {
+        self.attachments.clear();
         if let Some(slot) = self.process.take() {
             let mut process = slot.lock().await;
             let _ = process.child.kill().await;

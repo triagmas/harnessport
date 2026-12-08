@@ -72,3 +72,65 @@ test('OpenCode SSE attach: two observers, reconnect/replay/dedup, foreign filter
   assert.equal(server.listening, true, 'detach не останавливает внешний сервер')
   await new Promise(resolve => server.close(resolve))
 })
+
+test('OpenCode attach cursor, closed drain, oversized frame gap, attach limit', async () => {
+  const server = createServer((req, res) => {
+    if (req.url.startsWith('/api/event')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      sse(res, event('evt_a', 'session.text.delta', { assistantMessageID: 'm', ordinal: 0, delta: 'a' }, 1), 'evt_a')
+      sse(res, event('evt_b', 'session.text.delta', { assistantMessageID: 'm', ordinal: 1, delta: 'b' }, 2), 'evt_b')
+      res.end()
+      return
+    }
+    res.statusCode = 404; res.end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachLimit: 1, attachMaxAttempts: 0 })
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
+  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  let first = null
+  for (let i = 0; i < 50 && !first?.events.length; i += 1) {
+    first = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, {})
+    await sleep(10)
+  }
+  assert.deepEqual(first.events.map(e => e.id), ['evt_a'])
+  assert.equal(first.cursor, 'evt_a', 'delivery cursor указывает на выданное событие')
+  assert.equal(first.transport_cursor, 'evt_b', 'transport cursor independent')
+  const second = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, {})
+  assert.deepEqual(second.events.map(e => e.id), ['evt_b'])
+  assert.equal(second.cursor, 'evt_b')
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, {}).catch(() => {})
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode attach immediate EOF retry bound, non-SSE and 401 terminal status', async () => {
+  let mode = 'empty'
+  const server = createServer((req, res) => {
+    if (mode === '401') { res.writeHead(401); res.end('{}'); return }
+    if (mode === 'json') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const endpoint = `http://127.0.0.1:${server.address().port}`
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint, cliPaths: [], attachMaxAttempts: 1 })
+  const terminal = async (expected) => {
+    const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
+    for (let i = 0; i < 100; i += 1) {
+      const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, {})
+      if (batch.closed) return batch
+      await sleep(20)
+    }
+    return null
+  }
+  const empty = await terminal('ATTACHMENT_LOST')
+  assert.ok(empty, 'immediate EOF должен завершиться, а не реконнектиться вечно')
+  assert.equal(empty.error, 'ATTACHMENT_LOST')
+  mode = 'json'
+  const json = await terminal('ATTACHMENT_LOST')
+  assert.ok(json)
+  mode = '401'
+  const unauthorized = await terminal('PERMISSION_REQUIRED')
+  assert.ok(unauthorized)
+  assert.equal(unauthorized.error, 'PERMISSION_REQUIRED')
+  await new Promise(resolve => server.close(resolve))
+})

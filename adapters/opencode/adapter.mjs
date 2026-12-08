@@ -55,6 +55,13 @@ export class OpenCodeAdapter {
   #fetchImpl
   #attachments = new Map()
   #attachQueueLimit
+  #attachLimit
+  #attachSeenLimit
+  #attachFrameBytes
+  #attachConnectTimeoutMs
+  #attachIdleTimeoutMs
+  #attachMaxLifetimeMs
+  #attachMaxAttempts
 
   constructor({
     environmentId = process.env.HARNESSPORT_OPENCODE_ENVIRONMENT ?? null,
@@ -67,6 +74,13 @@ export class OpenCodeAdapter {
     operationBudgetMs = 8000,
     maxBytes = 8 * 1024 * 1024,
     attachQueueLimit = 1000,
+    attachLimit = 8,
+    attachSeenLimit = 4096,
+    attachFrameBytes = 128 * 1024,
+    attachConnectTimeoutMs = 3000,
+    attachIdleTimeoutMs = 30000,
+    attachMaxLifetimeMs = 10 * 60 * 1000,
+    attachMaxAttempts = 3,
     fetchImpl = globalThis.fetch,
   } = {}) {
     this.#environmentId = environmentId
@@ -90,6 +104,13 @@ export class OpenCodeAdapter {
     this.#operationBudgetMs = operationBudgetMs
     this.#maxBytes = maxBytes
     this.#attachQueueLimit = attachQueueLimit
+    this.#attachLimit = attachLimit
+    this.#attachSeenLimit = attachSeenLimit
+    this.#attachFrameBytes = attachFrameBytes
+    this.#attachConnectTimeoutMs = attachConnectTimeoutMs
+    this.#attachIdleTimeoutMs = attachIdleTimeoutMs
+    this.#attachMaxLifetimeMs = attachMaxLifetimeMs
+    this.#attachMaxAttempts = attachMaxAttempts
     this.#fetchImpl = fetchImpl
     this.#dataRoot = resolve(dataRoot)
   }
@@ -235,7 +256,7 @@ export class OpenCodeAdapter {
     }
     return [
       { name: 'session.read', supported, reason: supported ? null : reason, limits: supported ? { transport: 'http-loopback', max_bytes: this.#maxBytes } : null },
-      { name: 'session.watch', supported: attachSupported, reason: attachSupported ? null : (reason ?? 'OpenCode live SSE не подтверждён'), limits: attachSupported ? { mode: 'sse', contract: API_CONTRACT } : null },
+      { name: 'session.watch', supported: false, reason: 'watchSession не поддержан; observe attach доступен через session.attach', limits: null },
       { name: 'session.attach', supported: attachSupported, reason: attachSupported ? null : (reason ?? 'OpenCode live SSE не подтверждён'), limits: attachSupported ? { modes: ['observe'], contract: API_CONTRACT } : null },
       { name: 'session.send', supported: false, reason: 'read-only: native prompt не поддержан', limits: null },
     ]
@@ -332,6 +353,9 @@ export class OpenCodeAdapter {
   }
 
   #attachmentRef(params, scope) {
+    if (!this.#environmentId) fail('NOT_INSTALLED', 'OpenCode environment binding не сконфигурирован')
+    if (scope?.environment_id !== this.#environmentId) fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует OpenCode binding')
+    if (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId) fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует OpenCode installation')
     const ref = params?.sessionRef
     if (!ref || ref.installation?.engine_id !== ENGINE_ID
       || ref.installation?.environment_id !== this.#environmentId
@@ -349,9 +373,17 @@ export class OpenCodeAdapter {
     return ref
   }
 
+  #sameRef(a, b) {
+    return a?.native_session_id === b?.native_session_id
+      && a?.installation?.environment_id === b?.installation?.environment_id
+      && a?.installation?.installation_id === b?.installation?.installation_id
+      && a?.installation?.engine_id === b?.installation?.engine_id
+  }
+
   #normalizeEvent(raw, sessionId) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id.startsWith('evt_')
-      || typeof raw.type !== 'string' || typeof raw.created !== 'number'
+      || raw.id.length > 200 || typeof raw.type !== 'string' || raw.type.length > 100
+      || typeof raw.created !== 'number'
       || !raw.data || raw.data.sessionID !== sessionId) return null
     const base = { id: raw.id, type: raw.type, created: raw.created, session_id: sessionId, source: 'opencode-sse' }
     if (raw.type === 'session.text.delta') {
@@ -373,6 +405,13 @@ export class OpenCodeAdapter {
   #pushEvent(attachment, event) {
     if (attachment.seen.has(event.id)) return
     attachment.seen.add(event.id)
+    attachment.seenOrder.push(event.id)
+    while (attachment.seenOrder.length > this.#attachSeenLimit) {
+      const evicted = attachment.seenOrder.shift()
+      attachment.seen.delete(evicted)
+      attachment.gap = true
+      if (attachment.deliveredCursor === evicted) attachment.deliveredCursor = null
+    }
     if (attachment.events.length >= this.#attachQueueLimit) {
       attachment.gap = true
       attachment.events.shift()
@@ -381,74 +420,127 @@ export class OpenCodeAdapter {
     attachment.cursor = event.id
   }
 
+  #sseFrame(frame) {
+    let id = null
+    const dataLines = []
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith('id:')) id = line.slice(3).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+    }
+    if (!dataLines.length) return null
+    if (id !== null && (id.length === 0 || id.length > 200 || !/^[A-Za-z0-9_.:-]+$/.test(id))) {
+      return { malformed: true }
+    }
+    let raw
+    try { raw = JSON.parse(dataLines.join('\n')) } catch { return { malformed: true } }
+    return { id, raw }
+  }
+
   async #pump(attachment) {
     const types = ['session.text.delta', 'session.tool.called', 'permission.asked', 'session.execution.started', 'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted']
-    let attempts = 0
-    while (!attachment.closed && attempts <= 3) {
-      const controller = new AbortController()
-      attachment.controller = controller
-      const headers = { accept: 'text/event-stream' }
-      if (this.#auth) headers.authorization = `Bearer ${this.#auth}`
-      if (attachment.lastEventId) headers['last-event-id'] = attachment.lastEventId
-      let response
-      try {
-        response = await this.#fetchImpl(new URL(`/api/event?types=${encodeURIComponent(types.join(','))}`, this.#endpoint), {
-          method: 'GET', headers, redirect: 'error', signal: controller.signal,
-        })
-      } catch { attempts += 1; if (!attachment.closed) attachment.gap = true; continue }
-      if (!response.ok || !response.body?.getReader) {
-        attempts += 1; attachment.gap = true
-        if (response.status === 401) { attachment.error = 'PERMISSION_REQUIRED'; attachment.closed = true }
-        continue
-      }
-      attempts = 0
-      const reader = response.body.getReader()
-      let buffer = ''
-      let decoder = new TextDecoder()
-      try {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          let idx
-          while ((idx = buffer.indexOf('\n\n')) >= 0) {
-            const frame = buffer.slice(0, idx); buffer = buffer.slice(idx + 2)
-            let eventId = null; let dataLine = null
-            for (const line of frame.split('\n')) {
-              if (line.startsWith('id:')) eventId = line.slice(3).trim()
-              if (line.startsWith('data:')) dataLine = (dataLine ?? '') + line.slice(5).trim()
-            }
-            if (!dataLine) continue
-            let raw
-            try { raw = JSON.parse(dataLine) } catch { attachment.gap = true; continue }
-            const normalized = this.#normalizeEvent(raw, attachment.sessionId)
-            if (!normalized) continue
-            if (eventId) attachment.lastEventId = eventId
-            this.#pushEvent(attachment, normalized)
-          }
+    try {
+      while (!attachment.closed && Date.now() < attachment.deadline && attachment.attempts <= this.#attachMaxAttempts) {
+        const controller = new AbortController()
+        attachment.controller = controller
+        const headers = { accept: 'text/event-stream' }
+        if (this.#auth) headers.authorization = `Bearer ${this.#auth}`
+        if (attachment.lastEventId) headers['last-event-id'] = attachment.lastEventId
+        let response
+        const connectTimer = setTimeout(() => controller.abort(), this.#attachConnectTimeoutMs)
+        try {
+          response = await this.#fetchImpl(new URL(`/api/event?types=${encodeURIComponent(types.join(','))}`, this.#endpoint), {
+            method: 'GET', headers, redirect: 'error', signal: controller.signal,
+          })
+        } catch {
+          attachment.attempts += 1
+          if (!attachment.closed) attachment.gap = true
+          if (attachment.attempts <= this.#attachMaxAttempts) await new Promise(resolve => setTimeout(resolve, Math.min(200, 20 * attachment.attempts)))
+          continue
+        } finally { clearTimeout(connectTimer) }
+        if (response.status === 401) {
+          attachment.error = 'PERMISSION_REQUIRED'
+          attachment.closed = true
+          break
         }
-        if (!attachment.closed) { attachment.gap = true; attempts += 1 }
-      } catch {
-        if (!attachment.closed) { attachment.gap = true; attempts += 1 }
-      } finally {
-        try { await reader.cancel() } catch {}
+        const contentType = response.headers?.get?.('content-type') ?? ''
+        if (!response.ok || !response.body?.getReader || !contentType.includes('text/event-stream')) {
+          attachment.attempts += 1
+          attachment.gap = true
+          await response.body?.cancel?.().catch(() => {})
+          if (attachment.attempts <= this.#attachMaxAttempts) await new Promise(resolve => setTimeout(resolve, Math.min(200, 20 * attachment.attempts)))
+          continue
+        }
+        attachment.connected = true
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let progressed = false
+        const idleTimer = setTimeout(() => controller.abort(), this.#attachIdleTimeoutMs)
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true })
+            if (Buffer.byteLength(buffer, 'utf8') > this.#attachFrameBytes * 2) {
+              attachment.gap = true
+              buffer = buffer.slice(-this.#attachFrameBytes)
+            }
+            let idx
+            while ((idx = buffer.indexOf('\n\n')) >= 0) {
+              const frame = buffer.slice(0, idx)
+              buffer = buffer.slice(idx + 2)
+              if (Buffer.byteLength(frame, 'utf8') > this.#attachFrameBytes) { attachment.gap = true; continue }
+              const parsed = this.#sseFrame(frame)
+              if (!parsed) continue
+              if (parsed.malformed) { attachment.gap = true; continue }
+              const normalized = this.#normalizeEvent(parsed.raw, attachment.sessionId)
+              if (!normalized) continue
+              if (parsed.id) attachment.lastEventId = parsed.id
+              const before = attachment.seen.size
+              this.#pushEvent(attachment, normalized)
+              if (attachment.seen.size !== before) { progressed = true; attachment.attempts = 0 }
+            }
+          }
+          if (!attachment.closed) { attachment.gap = true; attachment.attempts += 1 }
+        } catch {
+          if (!attachment.closed) { attachment.gap = true; attachment.attempts += 1 }
+        } finally {
+          clearTimeout(idleTimer)
+          try { await reader.cancel() } catch {}
+        }
+        if (!progressed) attachment.attempts += 1
+        if (attachment.attempts <= this.#attachMaxAttempts && !attachment.closed) await new Promise(resolve => setTimeout(resolve, Math.min(500, 50 * attachment.attempts)))
       }
+      if (!attachment.closed && Date.now() >= attachment.deadline) attachment.error = 'ATTACHMENT_EXPIRED'
+      else if (!attachment.closed && attachment.attempts > this.#attachMaxAttempts) attachment.error = 'ATTACHMENT_LOST'
+    } catch {
+      attachment.error = 'ENGINE_ERROR'
+    } finally {
+      attachment.connected = false
+      if (!attachment.closed) attachment.closed = true
+      attachment.closedAt = Date.now()
     }
-    if (!attachment.closed) { attachment.closed = true; attachment.gap = true }
   }
 
   async attachSession(params, scope) {
     const ref = this.#attachmentRef(params, scope)
     if (params?.mode !== undefined && params.mode !== 'observe') fail('UNSUPPORTED', 'OpenCode controller не поддержан: native fencing не доказан')
     if (!this.#endpoint) fail('NOT_INSTALLED', 'OpenCode endpoint не сконфигурирован')
+    if (this.#attachments.size >= this.#attachLimit) fail('UNSUPPORTED', 'OpenCode attachment limit исчерпан')
     const attachment = {
       id: `att_${randomUUID()}`, sessionRef: ref, sessionId: ref.native_session_id,
-      events: [], seen: new Set(), cursor: null, lastEventId: null, gap: false,
-      closed: false, controller: null,
+      events: [], seen: new Set(), seenOrder: [], cursor: null, deliveredCursor: null,
+      lastEventId: null, gap: false, closed: false, error: null,
+      connected: false, controller: null, attempts: 0,
+      deadline: Date.now() + this.#attachMaxLifetimeMs,
     }
     this.#attachments.set(attachment.id, attachment)
-    void this.#pump(attachment)
-    return { attachment_id: attachment.id, mode: 'observe', session_ref: ref, cursor: null, transport: 'sse', contract: API_CONTRACT }
+    const pump = this.#pump(attachment).catch(() => { attachment.error = 'ENGINE_ERROR'; attachment.closed = true })
+    attachment.pump = pump
+    return {
+      attachment_id: attachment.id, mode: 'observe', session_ref: ref,
+      cursor: null, transport: 'sse', contract: API_CONTRACT, status: 'connecting',
+    }
   }
 
   async nextAttachEvents(params) {
@@ -456,10 +548,27 @@ export class OpenCodeAdapter {
     const attachment = this.#attachments.get(id)
     if (!attachment) fail('SESSION_NOT_FOUND', 'OpenCode attachment не найден')
     const max = Number.isInteger(params?.maxEvents) && params.maxEvents > 0 ? Math.min(params.maxEvents, 100) : 100
-    const events = attachment.events.splice(0, max)
-    const result = { events, cursor: attachment.cursor, gap: attachment.gap, closed: attachment.closed }
+    const events = []
+    let bytes = 0
+    while (attachment.events.length > 0 && events.length < max) {
+      const next = attachment.events[0]
+      const size = Buffer.byteLength(JSON.stringify(next), 'utf8')
+      if (bytes + size > 512 * 1024) { attachment.gap = true; break }
+      attachment.events.shift()
+      events.push(next)
+      bytes += size
+      attachment.deliveredCursor = next.id
+    }
+    const result = {
+      events, cursor: attachment.deliveredCursor, transport_cursor: attachment.cursor,
+      gap: attachment.gap, closed: attachment.closed && attachment.events.length === 0,
+      status: attachment.connected ? 'connected' : 'disconnected', error: attachment.error,
+    }
     attachment.gap = false
-    if (attachment.closed) this.#attachments.delete(id)
+    if (result.closed) {
+      await attachment.pump?.catch(() => {})
+      this.#attachments.delete(id)
+    }
     return result
   }
 
@@ -468,6 +577,7 @@ export class OpenCodeAdapter {
     if (!attachment) fail('SESSION_NOT_FOUND', 'OpenCode attachment не найден')
     attachment.closed = true
     attachment.controller?.abort()
+    await attachment.pump?.catch(() => {})
     this.#attachments.delete(attachment.id)
     return { ok: true }
   }
@@ -475,7 +585,15 @@ export class OpenCodeAdapter {
   async watchSession() { fail('UNSUPPORTED', 'OpenCode watch не подтверждён для этой версии API') }
   async sendMessage() { fail('UNSUPPORTED', 'OpenCode adapter read-only: native prompt не поддержан') }
   async resumeSession() { fail('UNSUPPORTED', 'OpenCode adapter read-only: native resume не поддержан') }
-  async shutdown() { return { ok: true } }
+  async shutdown() {
+    for (const attachment of this.#attachments.values()) {
+      attachment.closed = true
+      attachment.controller?.abort()
+      await attachment.pump?.catch(() => {})
+    }
+    this.#attachments.clear()
+    return { ok: true }
+  }
 
   async handleRequest(method, params, scope) {
     switch (method) {

@@ -85,6 +85,19 @@ fn opencode_wrapper(
     m
 }
 
+fn start_attach_server_with_detect() -> (std::process::Child, String) {
+    let mut child = Command::new("node")
+        .arg(repo().join("adapters/opencode/test/attach-server.mjs"))
+        .env("MOCK_DETECT", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    (child, format!("http://127.0.0.1:{}", line.trim()))
+}
+
 fn start_attach_server() -> (std::process::Child, String) {
     let mut child = Command::new("node")
         .arg(repo().join("adapters/opencode/test/attach-server.mjs"))
@@ -205,7 +218,6 @@ async fn codex_typed_contract_detect_list_history_watch() {
     );
     let events = adapter.watch_events(session(), 10).await.unwrap();
     assert_eq!(events.len(), 2);
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -232,7 +244,6 @@ async fn codex_denies_foreign_scope_and_unsupported() {
         .send_message(session(), "x".into(), "r".into())
         .await;
     assert!(matches!(send, Err(e) if e.code == ErrorCode::Unsupported));
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -259,7 +270,6 @@ async fn opencode_manifest_typed_unavailable() {
         .list_sessions(EnvironmentId::new("env-opencode").unwrap())
         .await;
     assert!(matches!(listed, Err(e) if e.code == ErrorCode::NotInstalled));
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -313,7 +323,6 @@ async fn opencode_mock_http_typed_core_contract() {
             .len(),
         2
     );
-    adapter.shutdown().await;
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(dir);
@@ -348,7 +357,6 @@ async fn opencode_found_but_unconfigured_is_unsupported() {
     assert!(detected.iter().all(|c| !c.supported));
     let listed = adapter.list_sessions(env).await;
     assert!(matches!(listed, Err(e) if e.code == ErrorCode::Unsupported));
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -410,7 +418,6 @@ async fn codex_oversized_history_is_typed_and_next_request_survives() {
             .len(),
         1
     );
-    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(wdir);
 }
@@ -451,7 +458,6 @@ async fn opencode_oversized_history_is_typed_and_next_request_survives() {
             .len(),
         1
     );
-    adapter.shutdown().await;
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(dir);
@@ -520,12 +526,109 @@ async fn opencode_observe_attach_live_events_and_controller_denied() {
     let control = adapter.attach_session(session, "control").await;
     assert!(matches!(control, Err(e) if e.code == ErrorCode::Unsupported));
     adapter.detach_attachment(&id).await.unwrap();
-    adapter.shutdown().await;
     assert!(
         server.try_wait().unwrap().is_none(),
         "external attach server не должен быть остановлен"
     );
     let _ = server.kill();
     let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_real_detect_then_attach_and_policy_replacement_denies_poll() {
+    let (mut server, endpoint) = start_attach_server_with_detect();
+    let dir = unique("opencode-detect");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(CapabilitySet::new(), GrantStore::new());
+    let env = EnvironmentId::new("env-opencode").unwrap();
+    let detected = adapter.detect(env.clone()).await.unwrap();
+    assert!(
+        detected
+            .iter()
+            .any(|c| c.name == "session.attach" && c.supported),
+        "detect должен видеть SSE fixture"
+    );
+    // session.attach без grant обязан отказать до I/O; list здесь не проверяем.
+    let unbound = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: env.clone(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    let denied = adapter.attach_session(unbound, "observe").await;
+    assert!(
+        matches!(denied, Err(ref e) if e.code == ErrorCode::Unsupported),
+        "unexpected: {denied:?}"
+    );
+    let caps = CapabilitySet::from([Capability::supported("session.attach")]);
+    let grants = GrantStore::from(vec![grant_env("session.watch", "env-opencode")]);
+    let mut adapter = adapter.with_policy(caps.clone(), grants);
+    let session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: env.clone(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    let attachment = adapter
+        .attach_session(session.clone(), "observe")
+        .await
+        .unwrap();
+    let id = attachment
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let before = adapter.next_attach_events(&id, 10).await.unwrap();
+    assert!(before.get("events").and_then(|v| v.as_array()).is_some());
+    // policy replacement без grant: следующий poll обязан отказать
+    let mut denied = adapter.with_policy(caps, GrantStore::new());
+    let poll = denied.next_attach_events(&id, 10).await;
+    assert!(matches!(poll, Err(e) if e.code == ErrorCode::PermissionRequired));
+    denied.detach_attachment(&id).await.unwrap();
+    denied.shutdown().await;
+    assert!(server.try_wait().unwrap().is_none());
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_attach_rejects_expired_grant_and_foreign_attachment_id() {
+    let dir = unique("opencode-attach-fence");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some("http://127.0.0.1:1"), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut expired = grant_env("session.watch", "env-opencode");
+    expired.expires_at = SystemTime::now() - Duration::from_secs(1);
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(caps(&["session.attach"]), GrantStore::from(vec![expired]));
+    let session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-opencode").unwrap(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    let denied = adapter.attach_session(session, "observe").await;
+    assert!(matches!(denied, Err(e) if e.code == ErrorCode::PermissionRequired));
+    let foreign = adapter.next_attach_events("att_foreign", 10).await;
+    assert!(matches!(foreign, Err(e) if e.code == ErrorCode::PermissionRequired));
+    adapter.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
