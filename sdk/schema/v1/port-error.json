@@ -52,6 +52,31 @@
           "const": "CURSOR_GAP",
           "description": "Запрошенный cursor старше доступной истории событий.",
           "type": "string"
+        },
+        {
+          "const": "INVALID_INPUT",
+          "description": "Некорректный ввод клиента.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_FOUND",
+          "description": "Ресурс не найден.",
+          "type": "string"
+        },
+        {
+          "const": "CONFLICT",
+          "description": "Конфликт состояния/идемпотентности.",
+          "type": "string"
+        },
+        {
+          "const": "TIMEOUT",
+          "description": "Истёк deadline операции.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_VERIFIED",
+          "description": "Возможность существует, но не подтверждена.",
+          "type": "string"
         }
       ]
     }

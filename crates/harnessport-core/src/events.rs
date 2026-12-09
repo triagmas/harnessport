@@ -204,7 +204,7 @@ impl RequestLedger {
 }
 
 /// Текущее время в RFC 3339 UTC (без внешних зависимостей).
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)

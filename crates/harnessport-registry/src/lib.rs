@@ -9,7 +9,7 @@ use harnessport_protocol::identity::{
     EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
     HostOs, SessionRef,
 };
-use harnessport_protocol::task::TaskRef;
+use harnessport_protocol::task::{TaskRecord, TaskRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -218,6 +218,16 @@ impl Registry {
                 stream_id TEXT PRIMARY KEY,
                 cursor    INTEGER NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS r7_tasks (
+                task_id         TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+                result_json     TEXT,
+                error_code      TEXT,
+                error_message   TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS request_ledger (
@@ -910,6 +920,185 @@ impl Registry {
             )
             .optional()?;
         Ok(cursor.unwrap_or(0))
+    }
+}
+
+impl Registry {
+    /// Создаёт устойчивую R7-запись; `tasks` уже содержит адрес и state.
+    pub fn create_r7_task(&self, record: &TaskRecord) -> Result<(), RegistryError> {
+        self.connection.execute(
+            "INSERT INTO r7_tasks
+                (task_id, result_json, error_code, error_message, cancel_requested, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                record.task.task_id,
+                record.result.as_ref().map(|value| value.to_string()),
+                record.error_code,
+                record.error_message,
+                record.cancel_requested as i64,
+                record.created_at,
+                record.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Читает R7-запись по taskId.
+    pub fn get_r7_task(&self, task_id: &str) -> Result<Option<TaskRecord>, RegistryError> {
+        let record = self
+            .connection
+            .query_row(
+                "SELECT t.task_id, t.request_id, t.environment_id, t.installation_id, t.engine_id,
+                    t.session_key, t.state, r.result_json, r.error_code, r.error_message,
+                    r.cancel_requested, r.created_at, r.updated_at
+             FROM tasks t JOIN r7_tasks r ON r.task_id = t.task_id
+             WHERE t.task_id = ?1",
+                params![task_id],
+                |row| {
+                    let session_key: String = row.get(5)?;
+                    Ok((
+                        TaskRecord {
+                            task: TaskRef {
+                                task_id: row.get(0)?,
+                                request_id: row.get(1)?,
+                                session_ref: SessionRef {
+                                    installation: EngineInstallationRef {
+                                        environment_id: EnvironmentId::new(
+                                            row.get::<_, String>(2)?,
+                                        )
+                                        .map_err(|error| {
+                                            rusqlite::Error::FromSqlConversionFailure(
+                                                2,
+                                                rusqlite::types::Type::Text,
+                                                Box::new(std::io::Error::new(
+                                                    std::io::ErrorKind::InvalidData,
+                                                    error.to_string(),
+                                                )),
+                                            )
+                                        })?,
+                                        engine_id: row.get(4)?,
+                                        installation_id: row.get(3)?,
+                                    },
+                                    native_session_id: String::new(),
+                                    project_id: None,
+                                },
+                            },
+                            state: row.get(6)?,
+                            result: row
+                                .get::<_, Option<String>>(7)?
+                                .and_then(|text| serde_json::from_str(&text).ok()),
+                            error_code: row.get(8)?,
+                            error_message: row.get(9)?,
+                            cancel_requested: row.get::<_, i64>(10)? != 0,
+                            created_at: row.get(11)?,
+                            updated_at: row.get(12)?,
+                        },
+                        session_key,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((mut record, session_key)) = record else {
+            return Ok(None);
+        };
+        // native_session_id не дублируется в tasks; берём из sessions по identity.
+        record.task.session_ref = self
+            .connection
+            .query_row(
+                "SELECT environment_id, installation_id, engine_id, native_session_id, project_id
+                 FROM sessions WHERE identity = ?1",
+                params![session_key],
+                |row| {
+                    Ok(SessionRef {
+                        installation: EngineInstallationRef {
+                            environment_id: EnvironmentId::new(row.get::<_, String>(0)?).map_err(
+                                |error| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        0,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            error.to_string(),
+                                        )),
+                                    )
+                                },
+                            )?,
+                            engine_id: row.get(2)?,
+                            installation_id: row.get(1)?,
+                        },
+                        native_session_id: row.get(3)?,
+                        project_id: row.get(4)?,
+                    })
+                },
+            )
+            .unwrap_or(record.task.session_ref.clone());
+        Ok(Some(record))
+    }
+
+    /// Обновляет R7-состояние/результат.
+    pub fn update_r7_task(
+        &self,
+        task_id: &str,
+        state: &str,
+        result: Option<&serde_json::Value>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        cancel_requested: bool,
+    ) -> Result<bool, RegistryError> {
+        let changed = self.connection.execute(
+            "UPDATE tasks SET state = ?1, updated_at = datetime('now') WHERE task_id = ?2",
+            params![state, task_id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.connection.execute(
+            "UPDATE r7_tasks SET result_json = ?1, error_code = ?2, error_message = ?3,
+                cancel_requested = ?4, updated_at = datetime('now') WHERE task_id = ?5",
+            params![
+                result.map(|value| value.to_string()),
+                error_code,
+                error_message,
+                cancel_requested as i64,
+                task_id
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Перечисляет R7-задачи в устойчивом порядке.
+    pub fn list_r7_tasks(&self, limit: u32) -> Result<Vec<TaskRecord>, RegistryError> {
+        let ids = {
+            let mut statement = self.connection.prepare(
+                "SELECT task_id FROM r7_tasks ORDER BY created_at DESC, task_id LIMIT ?1",
+            )?;
+            let rows = statement.query_map(params![i64::from(limit.clamp(1, 200))], |row| {
+                row.get::<_, String>(0)
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        let mut records = Vec::new();
+        for id in ids {
+            if let Some(record) = self.get_r7_task(&id)? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    /// После рестарта незавершённые задачи не выдаются за успех.
+    pub fn recover_r7_tasks(&self) -> Result<usize, RegistryError> {
+        let changed = self.connection.execute(
+            "UPDATE tasks SET state = 'disconnected', updated_at = datetime('now')
+             WHERE state IN ('accepted','working','waiting')
+               AND task_id IN (SELECT task_id FROM r7_tasks)",
+            [],
+        )?;
+        Ok(changed)
     }
 }
 

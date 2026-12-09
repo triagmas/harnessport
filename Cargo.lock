@@ -488,6 +488,7 @@ dependencies = [
  "harnessport-protocol",
  "rusqlite",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

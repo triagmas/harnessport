@@ -8,6 +8,7 @@ use crate::auth::CoreAuth;
 use crate::events::{EventLog, RequestLedger, request_scope_key};
 use crate::grants::{Grant, GrantScope, GrantStore};
 use crate::ports::plugin::PluginPort;
+use crate::r7;
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -62,6 +63,9 @@ pub struct CoreState {
     pub connectors: ConnectorSessions,
     /// Operator-configured binding для production watch-пути.
     watch_binding: Arc<Mutex<Option<WatchBinding>>>,
+    /// R7 provision/approval fixture state и scoped tool grants.
+    pub(crate) r7: Arc<Mutex<r7::R7State>>,
+    r7_grants: Arc<Mutex<GrantStore>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -389,6 +393,8 @@ impl CoreState {
             _win_dir_guard: Some(win_dir_guard),
             connectors: ConnectorSessions::default(),
             watch_binding: Arc::new(Mutex::new(None)),
+            r7: Arc::new(Mutex::new(r7::R7State::default())),
+            r7_grants: Arc::new(Mutex::new(GrantStore::new())),
         })
     }
 
@@ -571,6 +577,35 @@ impl CoreState {
         *self.watch_binding.lock().expect("watch binding") = binding;
     }
 
+    /// Operator grants для R7 tasks/tools. Клиент не может их выдать через API.
+    pub fn set_r7_grants(&self, grants: GrantStore) {
+        *self.r7_grants.lock().expect("r7 grants") = grants;
+    }
+
+    pub(crate) fn r7_grant_allows(&self, permission: &str, scope: &GrantScope) -> bool {
+        self.r7_grants.lock().expect("r7 grants").allows(
+            permission,
+            scope,
+            std::time::SystemTime::now(),
+        )
+    }
+
+    pub(crate) fn watch_binding_clone(&self) -> Option<WatchBinding> {
+        self.watch_binding.lock().expect("watch binding").clone()
+    }
+
+    pub(crate) fn registry_handle(&self) -> Arc<Mutex<Registry>> {
+        Arc::clone(&self.registry)
+    }
+
+    pub(crate) fn events_handle(&self) -> Arc<Mutex<EventLog>> {
+        Arc::clone(&self.events)
+    }
+
+    pub(crate) fn auth_accepts(&self, headers: &HeaderMap) -> bool {
+        authorized(self, headers)
+    }
+
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
     pub fn with_event_capacity(mut self, capacity: usize) -> Self {
         self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
@@ -611,6 +646,7 @@ pub fn build_router(state: CoreState) -> Router {
             "/v1/requests/{environment_id}/{installation_id}/{request_id}",
             get(request_status),
         )
+        .merge(r7::router())
         .with_state(state)
 }
 
@@ -640,6 +676,8 @@ struct CursorQuery {
     session_id: Option<String>,
     #[serde(default)]
     stream_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -1052,6 +1090,9 @@ async fn events(
                 .map(|reference| reference.native_session_id == session)
                 .unwrap_or(false)
         });
+    }
+    if let Some(task) = query.task_id.as_deref() {
+        replay.retain(|event| event.task_id.as_deref() == Some(task));
     }
     let cursor = window_cursor;
     drop(log);

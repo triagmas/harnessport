@@ -7,6 +7,7 @@ pub mod events;
 pub mod grants;
 pub mod plugin_process;
 pub mod ports;
+pub mod r7;
 pub mod registry;
 #[cfg(unix)]
 pub mod state_dir;

@@ -65,8 +65,12 @@ pub struct RequestBody {
 
 fn internal(error: harnessport_protocol::errors::PortError) -> (StatusCode, String) {
     let status = match error.code {
-        harnessport_protocol::errors::ErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
+        harnessport_protocol::errors::ErrorCode::SessionNotFound
+        | harnessport_protocol::errors::ErrorCode::NotFound => StatusCode::NOT_FOUND,
         harnessport_protocol::errors::ErrorCode::PermissionRequired => StatusCode::FORBIDDEN,
+        harnessport_protocol::errors::ErrorCode::InvalidInput => StatusCode::BAD_REQUEST,
+        harnessport_protocol::errors::ErrorCode::Conflict => StatusCode::CONFLICT,
+        harnessport_protocol::errors::ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
