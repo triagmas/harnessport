@@ -593,7 +593,7 @@ async fn opencode_real_detect_then_attach_and_policy_replacement_denies_poll() {
     let before = adapter.next_attach_events(&id, 10).await.unwrap();
     assert!(before.get("events").and_then(|v| v.as_array()).is_some());
     // policy replacement без grant: следующий poll обязан отказать
-    let mut denied = adapter.with_policy(caps, GrantStore::new());
+    let mut denied = adapter.replace_policy(caps, GrantStore::new()).await;
     let poll = denied.next_attach_events(&id, 10).await;
     assert!(matches!(poll, Err(e) if e.code == ErrorCode::PermissionRequired));
     // deny уже инвалидировал handle: cleanup повторно handle не раскрывает.
@@ -681,10 +681,12 @@ async fn opencode_core_attachment_revoke_restore_denies_and_terminal_drain_works
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(got);
-    let mut revoked = adapter.with_policy(caps.clone(), GrantStore::new());
+    let mut revoked = adapter
+        .replace_policy(caps.clone(), GrantStore::new())
+        .await;
     let denied = revoked.next_attach_events(&id, 10).await;
     assert!(matches!(denied, Err(e) if e.code == ErrorCode::PermissionRequired));
-    let mut restored = revoked.with_policy(caps, grants);
+    let mut restored = revoked.replace_policy(caps, grants).await;
     let after_restore = restored.next_attach_events(&id, 10).await;
     assert!(
         matches!(after_restore, Err(e) if e.code == ErrorCode::PermissionRequired),
@@ -769,4 +771,63 @@ fn start_attach_server_terminal() -> (std::process::Child, String) {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     (child, format!("http://127.0.0.1:{}", line.trim()))
+}
+
+#[tokio::test]
+async fn opencode_policy_revoke_restore_without_poll_invalidates_attachment() {
+    let (mut server, endpoint) = start_attach_server_with_detect();
+    let dir = unique("opencode-attach-nopoll");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let caps = caps(&["session.attach"]);
+    let grants = GrantStore::from(vec![grant_env("session.watch", "env-opencode")]);
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(caps.clone(), grants.clone());
+    let session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-opencode").unwrap(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    let attachment = adapter.attach_session(session, "observe").await.unwrap();
+    let id = attachment
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    let mut got = false;
+    for _ in 0..20 {
+        let batch = adapter.next_attach_events(&id, 10).await.unwrap();
+        if !batch
+            .get("events")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .is_empty()
+        {
+            got = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(got);
+    // Revoke и restore БЕЗ промежуточного poll: старый handle обязан остаться мёртвым.
+    let revoked = adapter
+        .replace_policy(caps.clone(), GrantStore::new())
+        .await;
+    let mut restored = revoked.replace_policy(caps, grants).await;
+    let after = restored.next_attach_events(&id, 10).await;
+    assert!(
+        matches!(after, Err(e) if e.code == ErrorCode::PermissionRequired),
+        "restore без poll не должен выдавать старые события"
+    );
+    restored.shutdown().await;
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(dir);
 }

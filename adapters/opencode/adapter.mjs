@@ -366,12 +366,8 @@ export class OpenCodeAdapter {
       || typeof ref.native_session_id !== 'string' || !SESSION_ID.test(ref.native_session_id)) {
       fail('PERMISSION_REQUIRED', 'OpenCode attach sessionRef вне trusted scope')
     }
-    if (scope.session_ref !== undefined) {
-      const scoped = scope.session_ref
-      if (scoped?.native_session_id !== ref.native_session_id
-        || scoped?.installation?.environment_id !== this.#environmentId
-        || scoped?.installation?.installation_id !== this.#installationId
-        || scoped?.installation?.engine_id !== ENGINE_ID) fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с attach sessionRef')
+    if (!scope?.session_ref || !this.#sameRef(scope.session_ref, ref)) {
+      fail('PERMISSION_REQUIRED', 'attach scope.session_ref обязателен и должен совпадать с sessionRef')
     }
     return ref
   }
@@ -435,7 +431,9 @@ export class OpenCodeAdapter {
   #boundAttachment(params, scope) {
     const attachment = this.#attachments.get(params?.attachmentId)
     if (!attachment) fail('SESSION_NOT_FOUND', 'OpenCode attachment не найден')
-    if (!scope?.session_ref || !this.#sameRef(scope.session_ref, attachment.sessionRef)) {
+    if (scope?.environment_id !== this.#environmentId
+      || (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId)
+      || !scope?.session_ref || !this.#sameRef(scope.session_ref, attachment.sessionRef)) {
       fail('PERMISSION_REQUIRED', 'attachment scope не совпадает с привязанным SessionRef')
     }
     return attachment
@@ -504,18 +502,17 @@ export class OpenCodeAdapter {
           for (;;) {
             const { done, value } = await reader.read()
             if (done) break
-            buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r/g, '')
-            if (buffer.length > this.#attachFrameBytes) {
-              attachment.gap = true
-              buffer = ''
-              discarding = true
-            }
-            let idx
-            while ((idx = buffer.indexOf('\n\n')) >= 0) {
+            buffer += decoder.decode(value, { stream: true }).replace(/\r/g, '')
+            for (;;) {
+              const idx = buffer.indexOf('\n\n')
+              if (idx < 0) break
               const frame = buffer.slice(0, idx)
               buffer = buffer.slice(idx + 2)
               if (discarding) { discarding = false; continue }
-              if (Buffer.byteLength(frame, 'utf8') > this.#attachFrameBytes) { attachment.gap = true; continue }
+              if (Buffer.byteLength(frame, 'utf8') > this.#attachFrameBytes) {
+                attachment.gap = true
+                continue
+              }
               const parsed = this.#sseFrame(frame)
               if (!parsed) continue
               if (parsed.malformed) { attachment.gap = true; continue }
@@ -523,6 +520,11 @@ export class OpenCodeAdapter {
               if (!normalized) continue
               if (parsed.id) attachment.lastEventId = parsed.id
               if (this.#pushEvent(attachment, normalized)) { progressed = true; attachment.attempts = 0 }
+            }
+            if (buffer.length > this.#attachFrameBytes) {
+              attachment.gap = true
+              discarding = true
+              buffer = buffer.endsWith('\n') ? '\n' : ''
             }
           }
           if (!attachment.closed) { attachment.gap = true; attachment.attempts += 1 }
@@ -551,7 +553,10 @@ export class OpenCodeAdapter {
     if (params?.mode !== undefined && params.mode !== 'observe') fail('UNSUPPORTED', 'OpenCode controller не поддержан: native fencing не доказан')
     if (!this.#endpoint) fail('NOT_INSTALLED', 'OpenCode endpoint не сконфигурирован')
     if (this.#attachments.size >= this.#attachLimit) fail('UNSUPPORTED', 'OpenCode attachment limit исчерпан')
-    const requestedLease = Number.isFinite(Number(params?.leaseMs)) && Number(params.leaseMs) > 0
+    if (params?.leaseMs !== undefined && (!Number.isFinite(Number(params.leaseMs)) || Number(params.leaseMs) <= 0)) {
+      fail('UNSUPPORTED', 'attach leaseMs должен быть положительным')
+    }
+    const requestedLease = params?.leaseMs !== undefined
       ? Math.min(Number(params.leaseMs), this.#attachMaxLifetimeMs) : this.#attachMaxLifetimeMs
     const attachment = {
       id: `att_${randomUUID()}`, sessionRef: ref, sessionId: ref.native_session_id,
@@ -595,6 +600,7 @@ export class OpenCodeAdapter {
       }
       if (bytes + size > 512 * 1024) { attachment.gap = true; break }
       attachment.events.shift()
+      attachment.queuedBytes -= size
       events.push(next)
       bytes += size
       attachment.deliveredCursor = next.id

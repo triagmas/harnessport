@@ -492,6 +492,22 @@ impl ProcessAdapter {
     /// По умолчанию и возможностей, и grant-ов нет: adapter ообязан явно
     /// объявить capability, а пользователь — выдать scoped grant.
     pub fn with_policy(mut self, capabilities: CapabilitySet, grants: GrantStore) -> Self {
+        assert!(
+            self.attachments.is_empty(),
+            "policy replacement с активными attachments требует async replace_policy"
+        );
+        self.capabilities = capabilities;
+        self.grants = grants;
+        self
+    }
+
+    /// Атомарно заменяет policy: активные attachment сначала отзываются и
+    /// останавливаются, затем применяются новые capabilities/grants.
+    pub async fn replace_policy(mut self, capabilities: CapabilitySet, grants: GrantStore) -> Self {
+        let ids: Vec<String> = self.attachments.keys().cloned().collect();
+        for id in ids {
+            self.discard_attachment(&id).await;
+        }
         self.capabilities = capabilities;
         self.grants = grants;
         self
@@ -708,6 +724,11 @@ impl ProcessAdapter {
         let lease_ms = expires_at
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
+        if lease_ms == 0 {
+            return Err(PortError::permission_required(
+                "attach lease истёк до IPC: нужен действующий grant",
+            ));
+        }
         let request_scope = RequestScope::for_session(&session);
         let value = self
             .call_raw(
@@ -749,12 +770,25 @@ impl ProcessAdapter {
                 "attachSession вернул чужой session_ref",
             ));
         }
+        if Instant::now() >= expires_at {
+            let scope = RequestScope::for_session(&session);
+            let _ = self
+                .call_raw(
+                    "detachAttachment",
+                    serde_json::json!({ "attachmentId": id }),
+                    Some(scope),
+                )
+                .await;
+            return Err(PortError::permission_required(
+                "attach lease истёк во время IPC",
+            ));
+        }
         self.attachments.insert(
             id.to_string(),
             AttachmentBinding {
                 session,
                 mode: mode.to_string(),
-                expires_at: Instant::now() + Duration::from_secs(600),
+                expires_at,
             },
         );
         Ok(value)
@@ -770,7 +804,13 @@ impl ProcessAdapter {
         if attachment_id.is_empty() {
             return Err(PortError::new(ErrorCode::EngineError, "attachment_id пуст"));
         }
-        let binding = self.bound_attachment(attachment_id)?.clone();
+        let binding = match self.bound_attachment(attachment_id) {
+            Ok(binding) => binding.clone(),
+            Err(error) => {
+                self.discard_attachment(attachment_id).await;
+                return Err(error);
+            }
+        };
         if let Err(error) = self.capabilities.require("session.attach") {
             self.discard_attachment(attachment_id).await;
             return Err(error);

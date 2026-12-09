@@ -44,11 +44,11 @@ test('OpenCode SSE attach: two observers, reconnect/replay/dedup, foreign filter
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const endpoint = `http://127.0.0.1:${server.address().port}`
   const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint, cliPaths: [] })
-  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'control' }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
-  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
+  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'control' }, scope()), e => e.code === 'UNSUPPORTED')
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
   assert.equal(a.mode, 'observe')
   assert.equal(a.transport, 'sse')
-  const b = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
+  const b = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
   const collect = async (attachment) => {
     const ids = []
     const events = []
@@ -90,8 +90,8 @@ test('OpenCode attach cursor, closed drain, oversized frame gap, attach limit', 
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachLimit: 1, attachMaxAttempts: 0 })
-  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
-  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope()), e => e.code === 'UNSUPPORTED')
   let first = null
   for (let i = 0; i < 50 && !first?.events.length; i += 1) {
     first = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, scope())
@@ -118,7 +118,7 @@ test('OpenCode attach immediate EOF retry bound, non-SSE and 401 terminal status
   const endpoint = `http://127.0.0.1:${server.address().port}`
   const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint, cliPaths: [], attachMaxAttempts: 1 })
   const terminal = async (expected) => {
-    const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: ENV })
+    const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
     for (let i = 0; i < 100; i += 1) {
       const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
       if (batch.closed) return batch
@@ -183,8 +183,10 @@ test('OpenCode attach foreign scope rejected without consuming events', async ()
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [] })
   const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, { environment_id: 'env-other', session_ref: ref() }), e => e.code === 'PERMISSION_REQUIRED')
   const foreign = { environment_id: ENV, session_ref: { ...ref(), native_session_id: 'ses_other' } }
   await assert.rejects(() => adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, foreign), e => e.code === 'PERMISSION_REQUIRED')
+  await assert.rejects(() => adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, { ...scope(), environment_id: 'env-other' }), e => e.code === 'PERMISSION_REQUIRED')
   let batch
   for (let i = 0; i < 20; i += 1) {
     batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
@@ -193,5 +195,106 @@ test('OpenCode attach foreign scope rejected without consuming events', async ()
   }
   assert.deepEqual(batch.events.map(e => e.id), ['evt_scope'])
   await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope())
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode SSE frame-level cap: coalesced frames, oversized+valid, split delimiter', async () => {
+  let phase = 0
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const frameFor = (n) => `id: evt_c${n}\nevent: session.text.delta\ndata: ${JSON.stringify(event(`evt_c${n}`, 'session.text.delta', { assistantMessageID: 'm', ordinal: n, delta: 'x' }, n))}\n\n`
+    if (phase === 0) {
+      // много корректных кадров одним чанком, суммарно больше frame cap
+      res.write(Array.from({ length: 8 }, (_, i) => frameFor(i)).join(''))
+    } else if (phase === 1) {
+      // oversized + delimiter + валидный кадр в одном чанке
+      res.write(`id: evt_big\ndata: ${'z'.repeat(900)}\n\n` + frameFor(99))
+    } else {
+      // oversized без delimiter, затем split delimiter + валидный кадр
+      res.write(`id: evt_big2\ndata: ${'z'.repeat(900)}`)
+      setTimeout(() => res.write('\n\n' + frameFor(100)), 10)
+    }
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachFrameBytes: 512, attachMaxLifetimeMs: 300 })
+  const run = async (expected) => {
+    const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+    const ids = []
+    let gap = false
+    for (let i = 0; i < 60; i += 1) {
+      const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 100 }, scope())
+      gap ||= batch.gap
+      for (const ev of batch.events) ids.push(ev.id)
+      if (ids.includes(expected)) break
+      await sleep(10)
+    }
+    await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope()).catch(() => {})
+    return { ids, gap }
+  }
+  const coalesced = await run('evt_c7')
+  assert.deepEqual(coalesced.ids.sort(), Array.from({ length: 8 }, (_, i) => `evt_c${i}`).sort())
+  assert.equal(coalesced.gap, false, 'коалесцированные валидные кадры не должны давать gap')
+  phase = 1
+  const afterBig = await run('evt_c99')
+  assert.ok(afterBig.ids.includes('evt_c99'))
+  assert.ok(!afterBig.ids.includes('evt_big'))
+  assert.equal(afterBig.gap, true)
+  phase = 2
+  const split = await run('evt_c100')
+  assert.ok(split.ids.includes('evt_c100'))
+  assert.ok(!split.ids.includes('evt_big2'))
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode queue byte budget: cumulative consumption no false gap, overflow gap', async () => {
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    // 20 небольших событий c паузами: суммарно больше queueBytes, но очередь успевает выдаваться
+    let i = 0
+    const timer = setInterval(() => {
+      if (i >= 20) { clearInterval(timer); return }
+      sse(res, event(`evt_q${i}`, 'session.text.delta', { assistantMessageID: 'm', ordinal: i, delta: 'q'.repeat(40) }, i), `evt_q${i}`)
+      i += 1
+    }, 20)
+    timer.unref?.()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachQueueBytes: 5000, attachMaxLifetimeMs: 2000 })
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  const ids = []
+  let gap = false
+  for (let i = 0; i < 100 && ids.length < 20; i += 1) {
+    const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 1 }, scope())
+    gap ||= batch.gap
+    for (const ev of batch.events) ids.push(ev.id)
+    await sleep(5)
+  }
+  assert.equal(ids.length, 20)
+  assert.equal(new Set(ids).size, 20)
+  assert.equal(gap, false, 'постепенная выдача не должна давать ложный gap')
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope())
+  await new Promise(resolve => server.close(resolve))
+})
+
+test('OpenCode queue byte overflow drops oldest with gap, zero lease rejected', async () => {
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (let i = 0; i < 30; i += 1) {
+      sse(res, event(`evt_o${i}`, 'session.text.delta', { assistantMessageID: 'm', ordinal: i, delta: 'o'.repeat(80) }, i), `evt_o${i}`)
+    }
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({ environmentId: ENV, installationId: INSTALL, endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [], attachQueueBytes: 1500, attachMaxLifetimeMs: 500 })
+  await assert.rejects(() => adapter.attachSession({ sessionRef: ref(), mode: 'observe', leaseMs: 0 }, scope()), e => e.code === 'UNSUPPORTED')
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  await sleep(80)
+  const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 100 }, scope())
+  assert.equal(batch.gap, true)
+  assert.ok(batch.events.length < 30)
+  assert.equal(batch.events.at(-1).id, 'evt_o29', 'самые новые события сохраняются')
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope()).catch(() => {})
   await new Promise(resolve => server.close(resolve))
 })
