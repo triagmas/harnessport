@@ -235,6 +235,7 @@ impl Registry {
                 request_key     TEXT NOT NULL UNIQUE,
                 fingerprint     TEXT NOT NULL,
                 owner_pid       INTEGER NOT NULL,
+                owner_start     INTEGER NOT NULL DEFAULT 0,
                 created_at      TEXT NOT NULL,
                 updated_at      TEXT NOT NULL
             );
@@ -553,6 +554,19 @@ impl Registry {
             "DROP TABLE tasks;
              ALTER TABLE tasks_v5 RENAME TO tasks;",
         )?;
+        let has_owner_start: bool = {
+            let mut statement = self.connection.prepare("PRAGMA table_info(r7_task_meta)")?;
+            let columns: Vec<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<_, _>>()?;
+            columns.iter().any(|column| column == "owner_start")
+        };
+        if !has_owner_start {
+            self.connection.execute(
+                "ALTER TABLE r7_task_meta ADD COLUMN owner_start INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -561,7 +575,7 @@ impl Registry {
     /// Ложный `user_version` (или чужая схема под тем же номером) отвергается
     /// до любых записей, а не принимается молча.
     fn verify_schema(&self) -> Result<(), RegistryError> {
-        const REQUIRED: [(&str, &[&str]); 4] = [
+        const REQUIRED: [(&str, &[&str]); 6] = [
             (
                 "sessions",
                 &[
@@ -599,6 +613,26 @@ impl Registry {
                 ],
             ),
             ("event_cursors", &["stream_id", "cursor"]),
+            (
+                "r7_tasks",
+                &[
+                    "task_id",
+                    "result_json",
+                    "error_code",
+                    "error_message",
+                    "cancel_requested",
+                ],
+            ),
+            (
+                "r7_task_meta",
+                &[
+                    "task_id",
+                    "request_key",
+                    "fingerprint",
+                    "owner_pid",
+                    "owner_start",
+                ],
+            ),
         ];
         for (table, columns) in REQUIRED {
             let mut statement = self
@@ -617,6 +651,19 @@ impl Registry {
                     )));
                 }
             }
+        }
+        let unique: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'r7_task_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if !unique.unwrap_or_default().to_uppercase().contains("UNIQUE") {
+            return Err(RegistryError::SchemaInvalid(
+                "r7_task_meta.request_key без UNIQUE".to_string(),
+            ));
         }
         Ok(())
     }
@@ -941,6 +988,7 @@ impl Registry {
         request_key: &str,
         fingerprint: &str,
         owner_pid: i64,
+        owner_start: i64,
     ) -> Result<bool, RegistryError> {
         self.connection.execute_batch("BEGIN IMMEDIATE;")?;
         let outcome = (|| -> Result<bool, RegistryError> {
@@ -985,13 +1033,14 @@ impl Registry {
             )?;
             self.connection.execute(
                 "INSERT INTO r7_task_meta (task_id, request_key, fingerprint, owner_pid,
-                                           created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                           owner_start, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     record.task.task_id,
                     request_key,
                     fingerprint,
                     owner_pid,
+                    owner_start,
                     record.created_at,
                     record.updated_at
                 ],
@@ -999,10 +1048,13 @@ impl Registry {
             Ok(true)
         })();
         match outcome {
-            Ok(created) => {
-                self.connection.execute_batch("COMMIT;")?;
-                Ok(created)
-            }
+            Ok(created) => match self.connection.execute_batch("COMMIT;") {
+                Ok(()) => Ok(created),
+                Err(error) => {
+                    let _ = self.connection.execute_batch("ROLLBACK;");
+                    Err(error.into())
+                }
+            },
             Err(error) => {
                 let _ = self.connection.execute_batch("ROLLBACK;");
                 Err(error)
@@ -1059,10 +1111,13 @@ impl Registry {
             Ok(true)
         })();
         match outcome {
-            Ok(changed) => {
-                self.connection.execute_batch("COMMIT;")?;
-                Ok(changed)
-            }
+            Ok(changed) => match self.connection.execute_batch("COMMIT;") {
+                Ok(()) => Ok(changed),
+                Err(error) => {
+                    let _ = self.connection.execute_batch("ROLLBACK;");
+                    Err(error.into())
+                }
+            },
             Err(error) => {
                 let _ = self.connection.execute_batch("ROLLBACK;");
                 Err(error)
@@ -1111,13 +1166,13 @@ impl Registry {
     }
 
     /// Незавершённые задачи с pid владельца: Core решает, жив ли процесс.
-    pub fn list_incomplete_r7_tasks(&self) -> Result<Vec<(String, i64)>, RegistryError> {
+    pub fn list_incomplete_r7_tasks(&self) -> Result<Vec<(String, i64, i64)>, RegistryError> {
         let mut statement = self.connection.prepare(
-            "SELECT t.task_id, m.owner_pid
+            "SELECT t.task_id, m.owner_pid, m.owner_start
              FROM tasks t JOIN r7_task_meta m ON m.task_id = t.task_id
              WHERE t.state IN ('accepted','working','waiting')",
         )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         let mut items = Vec::new();
         for row in rows {
             items.push(row?);

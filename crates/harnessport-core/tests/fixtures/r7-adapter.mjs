@@ -5,6 +5,7 @@ import { appendFileSync } from 'node:fs'
 
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
+const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
 const COUNTER = process.env.R7_SEND_COUNTER
 let sendCount = 0
 let attachmentCount = 0
@@ -52,6 +53,7 @@ rl.on('line', (line) => {
     if (COUNTER) appendFileSync(COUNTER, 'send\n')
     const result = { accepted: true, requestId: params?.requestId ?? null, sendCount }
     if (!ACCEPTED_ONLY) result.status = 'completed'
+    if (DELAY > 0) return setTimeout(() => respond(id, { result }), DELAY)
     return respond(id, { result })
   }
   if (method === 'attachSession') {

@@ -22,7 +22,14 @@ impl Drop for Daemon {
 }
 
 fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
+    #[cfg(windows)]
+    let base = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".harnessport-r7-tests");
+    #[cfg(not(windows))]
+    let base = std::env::temp_dir();
+    let path = base.join(format!(
         "harnessport-r7-daemon-{}-{}",
         std::process::id(),
         SystemTime::now()
@@ -40,8 +47,7 @@ fn temp_dir() -> PathBuf {
 }
 
 #[allow(clippy::zombie_processes)]
-fn start_daemon() -> Option<Daemon> {
-    let dir = temp_dir();
+fn start_daemon_in(dir: PathBuf, delay_send: bool) -> Option<Daemon> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../harnessport-core/tests/fixtures/r7-adapter.mjs");
     if !manifest.is_file() {
@@ -52,13 +58,31 @@ fn start_daemon() -> Option<Daemon> {
         .unwrap()
         .as_millis() as u64
         + 120_000;
+    let entry_script = if delay_send {
+        let wrapper = dir.join("delay-wrapper.mjs");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "process.env.R7_FIXTURE_DELAY_MS = '3000';\nawait import({});\n",
+                serde_json::to_string(&format!(
+                    "file:///{}",
+                    manifest.display().to_string().replace('\\', "/")
+                ))
+                .expect("json")
+            ),
+        )
+        .expect("wrapper");
+        wrapper
+    } else {
+        manifest.clone()
+    };
     let manifest_path = dir.join("manifest.json");
     std::fs::write(
         &manifest_path,
         serde_json::json!({
             "id": "r7-fixture", "kind": "engine-adapter", "version": "0.1.0",
             "sdk_api": "1", "engine": "r7-fixture",
-            "entry": ["node", manifest.display().to_string()],
+            "entry": ["node", entry_script.display().to_string()],
             "permissions": ["session.read", "session.send"]
         })
         .to_string(),
@@ -97,7 +121,8 @@ fn start_daemon() -> Option<Daemon> {
     let config_path = dir.join("r7.json");
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).expect("config");
     let state = dir.join("state");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_harnessportd"));
+    let mut child = command
         .arg("--bind")
         .arg("127.0.0.1:0")
         .arg("--state")
@@ -127,8 +152,12 @@ fn start_daemon() -> Option<Daemon> {
         }
     }
     if address.is_empty() {
+        let mut error = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut error);
+        }
         let _ = child.kill();
-        return None;
+        panic!("daemon не стартовал: {error}");
     }
     let token_path = state.join("api-token");
     let token = (0..100)
@@ -138,7 +167,7 @@ fn start_daemon() -> Option<Daemon> {
         .to_string();
     if token.is_empty() {
         let _ = child.kill();
-        return None;
+        panic!("daemon token не создан");
     }
     Some(Daemon {
         child,
@@ -148,13 +177,20 @@ fn start_daemon() -> Option<Daemon> {
     })
 }
 
+fn start_daemon() -> Option<Daemon> {
+    start_daemon_in(temp_dir(), false)
+}
+
 fn request(daemon: &Daemon, method: &str, path: &str, body: &str) -> String {
-    let host = daemon.address.trim_start_matches("http://");
+    request_raw(&daemon.address, &daemon.token, method, path, body)
+}
+
+fn request_raw(address: &str, token: &str, method: &str, path: &str, body: &str) -> String {
+    let host = address.trim_start_matches("http://");
     let mut stream = TcpStream::connect(host).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let raw = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        daemon.token,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(raw.as_bytes()).expect("write");
@@ -172,10 +208,7 @@ fn body(response: &str) -> &str {
 
 #[test]
 fn shipped_daemon_operator_config_task_history_attach() {
-    let Some(daemon) = start_daemon() else {
-        eprintln!("daemon fixture unavailable; not verifying");
-        return;
-    };
+    let daemon = start_daemon().expect("daemon E2E должен запускаться, не silent PASS");
     let health = request(&daemon, "GET", "/v1/health", "");
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     let engines = request(&daemon, "GET", "/v1/engines", "");
@@ -222,4 +255,35 @@ fn shipped_daemon_operator_config_task_history_attach() {
     assert!(poll.starts_with("HTTP/1.1 200"), "{poll}");
     let detach = request(&daemon, "POST", &format!("/v1/sessions/{id}/detach"), "{}");
     assert!(detach.starts_with("HTTP/1.1 200"), "{detach}");
+}
+
+#[test]
+fn shipped_daemon_restart_recovers_interrupted_task() {
+    let dir = temp_dir();
+    let first = start_daemon_in(dir.clone(), true).expect("first daemon");
+    let session = serde_json::json!({
+        "installation": {"environment_id":"env-r7","engine_id":"r7-fixture","installation_id":"r7-install"},
+        "native_session_id":"ses_r7","project_id":"proj-r7"
+    });
+    let task_body = serde_json::json!({
+        "session_ref": session,
+        "request_id": "restart-req-1",
+        "text": "interrupted"
+    })
+    .to_string();
+    let address = first.address.clone();
+    let token = first.token.clone();
+    let worker = std::thread::spawn(move || {
+        let _ = request_raw(&address, &token, "POST", "/v1/tasks", &task_body);
+    });
+    std::thread::sleep(Duration::from_millis(900));
+    drop(first);
+    let _ = worker.join();
+    let second = start_daemon_in(dir, false).expect("restart daemon");
+    let tasks = request(&second, "GET", "/v1/tasks", "");
+    assert!(tasks.starts_with("HTTP/1.1 200"), "{tasks}");
+    assert!(
+        body(&tasks).contains("\"disconnected\""),
+        "restart должен восстановить interrupted task: {tasks}"
+    );
 }

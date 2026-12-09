@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -39,6 +39,7 @@ pub const R7_API_VERSION: &str = "r7/1";
 
 const MAX_TASK_TEXT: usize = 65_536;
 const MAX_TOOL_ARGUMENT: usize = 4_096;
+const MAX_MCP_FRAME: usize = 64 * 1024;
 const MAX_PROVISION_TTL_MS: u64 = 600_000;
 
 /// Provision/approval fixture state. Task records живут в Registry.
@@ -58,6 +59,7 @@ pub struct R7Config {
     pub grants: GrantStore,
     pub mcp_server: Option<PathBuf>,
     pub fixture_approvals: bool,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -72,8 +74,10 @@ pub struct AttachmentHandle {
     adapter: Arc<tokio::sync::Mutex<ProcessAdapter>>,
     session_ref: SessionRef,
     expires_at: SystemTime,
-    attachment_id: String,
+    adapter_id: String,
     grant: Grant,
+    generation: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 struct McpSession {
@@ -116,51 +120,85 @@ impl McpSession {
         })
     }
 
+    async fn read_frame(&mut self) -> Result<Vec<u8>, PortError> {
+        let mut output = Vec::with_capacity(4096);
+        loop {
+            let buffer = self.stdout.fill_buf().await.map_err(|error| {
+                PortError::new(ErrorCode::Disconnected, format!("MCP read: {error}"))
+            })?;
+            if buffer.is_empty() {
+                return Err(PortError::new(
+                    ErrorCode::Disconnected,
+                    "MCP server закрыл stdout",
+                ));
+            }
+            if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                if output.len() + position + 1 > MAX_MCP_FRAME {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "MCP frame слишком большой",
+                    ));
+                }
+                output.extend_from_slice(&buffer[..=position]);
+                self.stdout.consume(position + 1);
+                break;
+            }
+            if output.len() + buffer.len() > MAX_MCP_FRAME {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "MCP frame слишком большой",
+                ));
+            }
+            let length = buffer.len();
+            output.extend_from_slice(buffer);
+            self.stdout.consume(length);
+        }
+        Ok(output)
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, PortError> {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut line = serde_json::to_string(&request)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        if line.len() > MAX_MCP_FRAME {
+            return Err(PortError::invalid_input("MCP request слишком большой"));
+        }
         line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| {
-                PortError::new(ErrorCode::Disconnected, format!("MCP write: {error}"))
-            })?;
-        self.stdin.flush().await.map_err(|error| {
-            PortError::new(ErrorCode::Disconnected, format!("MCP flush: {error}"))
-        })?;
-        let mut response = String::new();
-        let read =
-            tokio::time::timeout(Duration::from_secs(5), self.stdout.read_line(&mut response))
+        let operation = async {
+            self.stdin
+                .write_all(line.as_bytes())
                 .await
-                .map_err(|_| PortError::new(ErrorCode::Timeout, "MCP response timeout"))?
                 .map_err(|error| {
-                    PortError::new(ErrorCode::Disconnected, format!("MCP read: {error}"))
+                    PortError::new(ErrorCode::Disconnected, format!("MCP write: {error}"))
                 })?;
-        if read == 0 {
+            self.stdin.flush().await.map_err(|error| {
+                PortError::new(ErrorCode::Disconnected, format!("MCP flush: {error}"))
+            })?;
+            self.read_frame().await
+        };
+        let response = tokio::time::timeout(Duration::from_secs(5), operation)
+            .await
+            .map_err(|_| PortError::new(ErrorCode::Timeout, "MCP operation timeout"))??;
+        let response = String::from_utf8(response)
+            .map_err(|_| PortError::new(ErrorCode::EngineError, "MCP frame не UTF-8"))?;
+        let parsed: Value = serde_json::from_str(&response)
+            .map_err(|_| PortError::new(ErrorCode::EngineError, "MCP response не JSON"))?;
+        if parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Err(PortError::new(
-                ErrorCode::Disconnected,
-                "MCP server закрыл stdout",
+                ErrorCode::EngineError,
+                "MCP envelope invalid",
             ));
         }
-        let parsed: Value = serde_json::from_str(&response).map_err(|error| {
-            PortError::new(ErrorCode::EngineError, format!("MCP json: {error}"))
-        })?;
         if parsed.get("id").and_then(Value::as_u64) != Some(id) {
             return Err(PortError::new(
                 ErrorCode::EngineError,
                 "MCP correlation mismatch",
             ));
         }
-        if let Some(error) = parsed.get("error") {
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP error");
-            return Err(PortError::new(ErrorCode::EngineError, message.to_string()));
+        if parsed.get("error").is_some() {
+            return Err(PortError::new(ErrorCode::EngineError, "MCP server error"));
         }
         parsed
             .get("result")
@@ -178,6 +216,7 @@ impl std::fmt::Debug for AttachmentHandle {
         formatter
             .debug_struct("AttachmentHandle")
             .field("session_ref", &self.session_ref)
+            .field("adapter_id", &self.adapter_id)
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -189,15 +228,19 @@ impl Provision {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Provision {
     id: String,
     tool_id: String,
     session_ref: SessionRef,
     scope: GrantScope,
     expires_at: SystemTime,
+    deadline: Instant,
+    generation: u64,
     tools: Value,
     client: Arc<tokio::sync::Mutex<McpSession>>,
+    calls: Arc<tokio::sync::Semaphore>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +253,7 @@ struct ApprovalRecord {
     options: Value,
     state: String,
     decision: Option<String>,
+    answer: Option<String>,
     native_applied: bool,
     created_at: String,
 }
@@ -314,16 +358,6 @@ impl CoreState {
         }
         let mut discovered = Vec::new();
         for binding in bindings {
-            let mut adapter = self
-                .start_adapter_from_manifest_path(&binding.manifest)
-                .await?;
-            let capabilities = match adapter.detect(binding.environment_id.clone()).await {
-                Ok(capabilities) => capabilities,
-                Err(error) => {
-                    adapter.shutdown().await;
-                    return Err(error);
-                }
-            };
             let discovery_scope = GrantScope {
                 environment_id: binding.environment_id.clone(),
                 installation_id: None,
@@ -332,28 +366,50 @@ impl CoreState {
                 task_id: None,
             };
             let Some(expiry) = self.r7_grant_expiry("session.read", &discovery_scope) else {
-                adapter.shutdown().await;
                 return Err(PortError::permission_required(
                     "для discovery нужен operator grant session.read на environment",
                 ));
             };
+            let discovery_grant = Grant {
+                id: format!("r7-discovery-{}", binding.environment_id),
+                permission: "session.read".to_string(),
+                scope: discovery_scope.clone(),
+                expires_at: expiry,
+            };
+            let mut adapter = self
+                .start_adapter_from_manifest_path(&binding.manifest)
+                .await?;
+            let capabilities = match adapter.detect(binding.environment_id.clone()).await {
+                Ok(capabilities) => capabilities,
+                Err(error) => {
+                    adapter.shutdown().await;
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        safe_error_message(error.code),
+                    ));
+                }
+            };
+            if !grant_live(self, &discovery_grant) {
+                adapter.shutdown().await;
+                return Err(PortError::permission_required(
+                    "grant discovery истёк после detect",
+                ));
+            }
             adapter = adapter.with_policy(
                 CapabilitySet::from(capabilities.clone()),
-                GrantStore::from([Grant {
-                    id: format!("r7-discovery-{}", binding.environment_id),
-                    permission: "session.read".to_string(),
-                    scope: discovery_scope,
-                    expires_at: expiry,
-                }]),
+                GrantStore::from([discovery_grant.clone()]),
             );
             let sessions = match adapter.list_sessions(binding.environment_id.clone()).await {
                 Ok(value) => {
+                    let Some(items) = value.get("sessions").and_then(Value::as_array).cloned()
+                    else {
+                        adapter.shutdown().await;
+                        return Err(PortError::new(
+                            ErrorCode::NotVerified,
+                            "discovery не вернул sessions array",
+                        ));
+                    };
                     let mut sessions = Vec::new();
-                    let items = value
-                        .get("sessions")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
                     for item in items {
                         let session: SessionRef =
                             serde_json::from_value(item).map_err(|error| {
@@ -377,9 +433,18 @@ impl CoreState {
                 }
                 Err(error) => {
                     adapter.shutdown().await;
-                    return Err(error);
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        safe_error_message(error.code),
+                    ));
                 }
             };
+            if !grant_live(self, &discovery_grant) {
+                adapter.shutdown().await;
+                return Err(PortError::permission_required(
+                    "grant discovery истёк во время listSessions",
+                ));
+            }
             adapter.shutdown().await;
             {
                 let registry = self.registry_handle();
@@ -404,16 +469,39 @@ impl CoreState {
 
     /// Восстанавливает только задачи мёртвых владельцев; живые Core не трогает.
     pub fn recover_r7_tasks(&self) -> Result<usize, PortError> {
+        self.recover_r7_tasks_impl(false)
+    }
+
+    /// Вызывается до первого Task текущего процесса: pid, совпавший с current,
+    /// означает переиспользованный PID предыдущего Core, а не живого владельца.
+    pub fn recover_r7_tasks_at_startup(&self) -> Result<usize, PortError> {
+        self.recover_r7_tasks_impl(true)
+    }
+
+    fn recover_r7_tasks_impl(&self, startup: bool) -> Result<usize, PortError> {
         let registry = self.registry_handle();
         let registry = registry.lock().expect("registry");
         let current = std::process::id() as i64;
         let mut recovered = 0;
-        for (task_id, owner_pid) in registry
+        let incomplete = registry
             .list_incomplete_r7_tasks()
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?
-        {
-            if owner_pid == current || pid_alive(owner_pid) {
-                continue;
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        if let Ok(path) = std::env::var("R7_DEBUG_RECOVERY") {
+            let _ = std::fs::write(
+                &path,
+                format!("current={current} startup={startup} items={incomplete:?}\n"),
+            );
+        }
+        for (task_id, owner_pid, owner_start) in incomplete {
+            if startup && owner_pid == current {
+                // PID переиспользован после прошлого Core; текущая Task ещё не создана.
+            } else {
+                let same_process = owner_pid == current
+                    && (owner_start == 0 || pid_start(owner_pid) == Some(owner_start));
+                let reused_pid = owner_start != 0 && pid_start(owner_pid) != Some(owner_start);
+                if same_process || (pid_alive(owner_pid) && !reused_pid) {
+                    continue;
+                }
             }
             if registry
                 .transition_r7_task(
@@ -436,22 +524,70 @@ impl CoreState {
 
 #[cfg(unix)]
 fn pid_alive(pid: i64) -> bool {
-    pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    // EPERM означает, что процесс существует, но недоступен для signal 0.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn pid_start(pid: i64) -> Option<i64> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(windows)]
+fn pid_start(pid: i64) -> Option<i64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid <= 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    unsafe { CloseHandle(handle) };
+    (ok != 0)
+        .then(|| (((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64) as i64)
 }
 
 #[cfg(windows)]
 fn pid_alive(pid: i64) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     if pid <= 0 {
         return false;
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
     if handle.is_null() {
-        return false;
+        // Доступ запрещён => процесс существует, но защищён; не считаем мёртвым.
+        return std::io::Error::last_os_error().raw_os_error() == Some(5);
     }
+    let mut exit_code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
     unsafe { CloseHandle(handle) };
-    true
+    ok != 0 && exit_code == 259
 }
 
 async fn meta(State(state): State<CoreState>, headers: HeaderMap) -> Response {
@@ -586,20 +722,14 @@ fn validate_token(field: &str, value: &str, max: usize) -> Result<(), PortError>
 }
 
 fn task_id_for(session: &SessionRef, request_id: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in format!(
-        "{}|{}|{}|{}",
-        session.identity_key(),
-        request_id,
-        R7_API_VERSION,
-        "task"
-    )
-    .as_bytes()
-    {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    format!("t7-{hash:016x}")
+    let mut hasher = Sha256::new();
+    hasher.update(session.identity_key().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(request_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(R7_API_VERSION.as_bytes());
+    hasher.update(b"\0task");
+    format!("t7-{}", &hex(&hasher.finalize())[..32])
 }
 
 fn session_matches_binding(session: &SessionRef, binding: &WatchBinding) -> bool {
@@ -619,7 +749,13 @@ fn session_scope(session: &SessionRef) -> GrantScope {
 }
 
 fn request_key(session: &SessionRef, request_id: &str) -> String {
-    format!("{}|{}", session.identity_key(), request_id)
+    format!(
+        "{}|{}|{}|{}",
+        session.installation.environment_id,
+        session.installation.installation_id,
+        session.installation.engine_id,
+        request_id
+    )
 }
 
 fn payload_fingerprint(session: &SessionRef, text: &str, model: Option<&str>) -> String {
@@ -661,6 +797,12 @@ fn operator_grant(
 
 fn grant_live(state: &CoreState, grant: &Grant) -> bool {
     grant.expires_at > SystemTime::now() && state.r7_grant_allows(&grant.permission, &grant.scope)
+}
+
+fn task_scope(record: &TaskRecord) -> GrantScope {
+    let mut scope = session_scope(&record.task.session_ref);
+    scope.task_id = Some(record.task.task_id.clone());
+    scope
 }
 
 fn append_task_event(state: &CoreState, record: &TaskRecord) {
@@ -710,7 +852,7 @@ async fn create_task(
     };
     let grant = match operator_grant(&state, "session.send", &body.session_ref) {
         Ok(grant) => grant,
-        Err(error) => return fail(error),
+        Err(error) => return fail_adapter(error),
     };
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
@@ -743,6 +885,11 @@ async fn create_task(
                         "request_id уже использован с другим SessionRef/payload",
                     ));
                 }
+                if !state.r7_grant_allows("task.read", &task_scope(&existing)) {
+                    return fail(PortError::permission_required(
+                        "нет task.read для сохранённого результата",
+                    ));
+                }
                 return (StatusCode::OK, Json(existing)).into_response();
             }
             Ok(None) => {}
@@ -767,8 +914,13 @@ async fn create_task(
     };
     let created = {
         let registry = registry.lock().expect("registry");
-        match registry.create_r7_task_atomic(&record, &key, &fingerprint, std::process::id() as i64)
-        {
+        match registry.create_r7_task_atomic(
+            &record,
+            &key,
+            &fingerprint,
+            std::process::id() as i64,
+            pid_start(std::process::id() as i64).unwrap_or(0),
+        ) {
             Ok(created) => created,
             Err(error) => {
                 return fail(PortError::new(ErrorCode::EngineError, error.to_string()));
@@ -784,6 +936,11 @@ async fn create_task(
                     return fail(PortError::new(
                         ErrorCode::Conflict,
                         "request_id уже использован с другим payload",
+                    ));
+                }
+                if !state.r7_grant_allows("task.read", &task_scope(&existing)) {
+                    return fail(PortError::permission_required(
+                        "нет task.read для сохранённого результата",
                     ));
                 }
                 return (StatusCode::OK, Json(existing)).into_response();
@@ -852,9 +1009,15 @@ async fn create_task(
         Ok(false) => {
             adapter.shutdown().await;
             let registry = registry.lock().expect("registry");
-            return match registry.get_r7_task(&record.task.task_id) {
-                Ok(Some(existing)) => (StatusCode::OK, Json(existing)).into_response(),
-                _ => fail(PortError::new(ErrorCode::Conflict, "Task уже выполняется")),
+            let existing = registry.get_r7_task(&record.task.task_id).ok().flatten();
+            return match existing {
+                Some(existing) if state.r7_grant_allows("task.read", &task_scope(&existing)) => {
+                    (StatusCode::OK, Json(existing)).into_response()
+                }
+                Some(_) => fail(PortError::permission_required(
+                    "нет task.read для сохранённого результата",
+                )),
+                None => fail(PortError::new(ErrorCode::Conflict, "Task уже выполняется")),
             };
         }
         Err(error) => {
@@ -893,6 +1056,26 @@ async fn create_task(
     match sent {
         Ok(value) => {
             let safe = sanitize_send_result(&value, &body.request_id);
+            let correlated =
+                value.get("requestId").and_then(Value::as_str) == Some(body.request_id.as_str());
+            let accepted_false = value.get("accepted").and_then(Value::as_bool) == Some(false);
+            if !correlated || accepted_false {
+                let error = PortError::new(
+                    ErrorCode::NotVerified,
+                    "адаптер не подтвердил correlation requestId/accept",
+                );
+                return match finish_task(
+                    &state,
+                    &record.task,
+                    TASK_UNKNOWN,
+                    None,
+                    Some(&error),
+                    None,
+                ) {
+                    Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
+                    Err(error) => fail(error),
+                };
+            }
             let terminal = terminal_state(&value);
             match terminal {
                 Some(TASK_COMPLETED) | Some(TASK_CANCELED) => {
@@ -910,11 +1093,14 @@ async fn create_task(
                     }
                 }
                 _ => {
-                    // accepted-only ack: работа ещё не завершена.
-                    let registry = registry.lock().expect("registry");
-                    match registry.get_r7_task(&record.task.task_id) {
-                        Ok(Some(record)) => (StatusCode::ACCEPTED, Json(record)).into_response(),
-                        _ => fail(PortError::new(ErrorCode::EngineError, "Task пропал")),
+                    let error = PortError::new(
+                        ErrorCode::NotVerified,
+                        "adapter accepted-only: нет подтверждённого completion path",
+                    );
+                    match finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None)
+                    {
+                        Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
+                        Err(error) => fail(error),
                     }
                 }
             }
@@ -1085,14 +1271,14 @@ async fn session_history(
     }
     let grant = match operator_grant(&state, "session.read", &body.session_ref) {
         Ok(grant) => grant,
-        Err(error) => return fail(error),
+        Err(error) => return fail_adapter(error),
     };
     let mut adapter = match state
         .start_adapter_from_manifest_path(&binding.manifest)
         .await
     {
         Ok(adapter) => adapter,
-        Err(error) => return fail(error),
+        Err(error) => return fail_adapter(error),
     };
     let capabilities = match adapter.detect(binding.environment_id.clone()).await {
         Ok(capabilities) => capabilities,
@@ -1124,7 +1310,7 @@ async fn session_history(
     }
     let value = match result {
         Ok(value) => value,
-        Err(error) => return fail(error),
+        Err(error) => return fail_adapter(error),
     };
     let Some(identity) = value
         .get("session_ref")
@@ -1137,10 +1323,16 @@ async fn session_history(
             "адаптер не вернул проверяемую identity; история не выдана",
         ));
     };
+    let Some(items) = value.get("messages").and_then(Value::as_array) else {
+        return fail(PortError::new(
+            ErrorCode::NotVerified,
+            "адаптер не вернул messages array; история не выдана",
+        ));
+    };
     let mut messages = Vec::new();
     let mut bytes = 0usize;
     let mut truncated = false;
-    if let Some(items) = value.get("messages").and_then(Value::as_array) {
+    {
         for item in items.iter().take(64) {
             let role = item.get("role").and_then(Value::as_str).unwrap_or_default();
             if role != "user" && role != "assistant" {
@@ -1198,10 +1390,13 @@ async fn attach_session(
     };
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
-        engine
-            .sessions
-            .iter()
-            .any(|session| session.identity_key() == body.session_ref.identity_key())
+        engine.binding.environment_id == binding.environment_id
+            && engine.binding.installation_id == binding.installation_id
+            && engine.binding.engine_id == binding.engine_id
+            && engine
+                .sessions
+                .iter()
+                .any(|session| session.identity_key() == body.session_ref.identity_key())
     }) {
         return fail(PortError::new(
             ErrorCode::NotFound,
@@ -1209,39 +1404,48 @@ async fn attach_session(
         ));
     }
     let grant = match operator_grant(&state, "session.watch", &body.session_ref) {
-        Ok(g) => g,
-        Err(e) => return fail(e),
+        Ok(grant) => grant,
+        Err(error) => return fail_adapter(error),
     };
-    if state.r7_attachments.lock().expect("attachments").len() >= 8 {
-        return fail(PortError::new(
-            ErrorCode::Busy,
-            "лимит active attachments (8)",
-        ));
-    }
+    // Слот резервируется до любого spawn; permit освобождается при любом выходе.
+    let permit = match state.r7_attachment_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return fail(PortError::new(
+                ErrorCode::Busy,
+                "лимит active attachments (8)",
+            ));
+        }
+    };
+    let generation = state.r7_config.lock().expect("r7 config").generation;
     let mut adapter = match state
         .start_adapter_from_manifest_path(&binding.manifest)
         .await
     {
-        Ok(a) => a,
-        Err(e) => return fail(e),
+        Ok(adapter) => adapter,
+        Err(error) => return fail_adapter(error),
     };
     let capabilities = match adapter.detect(binding.environment_id.clone()).await {
-        Ok(c) => c,
-        Err(e) => {
+        Ok(capabilities) => capabilities,
+        Err(error) => {
             adapter.shutdown().await;
-            return fail(e);
+            return fail_adapter(error);
         }
     };
     if !capabilities
         .iter()
-        .any(|c| c.name == "session.attach" && c.supported)
+        .any(|capability| capability.name == "session.attach" && capability.supported)
     {
         adapter.shutdown().await;
         return fail(PortError::unsupported("адаптер не заявил session.attach"));
     }
-    if !grant_live(&state, &grant) {
+    if !grant_live(&state, &grant)
+        || state.r7_config.lock().expect("r7 config").generation != generation
+    {
         adapter.shutdown().await;
-        return fail(PortError::permission_required("grant session.watch истёк"));
+        return fail(PortError::permission_required(
+            "grant/policy изменился во время attach setup",
+        ));
     }
     adapter = adapter.with_policy(
         CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
@@ -1253,13 +1457,13 @@ async fn attach_session(
         .attach_session(body.session_ref.clone(), "observe")
         .await
     {
-        Ok(v) => v,
-        Err(e) => {
+        Ok(value) => value,
+        Err(error) => {
             adapter.shutdown().await;
-            return fail(e);
+            return fail_adapter(error);
         }
     };
-    let Some(attachment_id) = attached
+    let Some(adapter_id) = attached
         .get("attachment_id")
         .and_then(Value::as_str)
         .map(ToString::to_string)
@@ -1270,23 +1474,74 @@ async fn attach_session(
             "attach без attachment_id",
         ));
     };
-    if !grant_live(&state, &grant) {
+    if !grant_live(&state, &grant)
+        || state.r7_config.lock().expect("r7 config").generation != generation
+    {
+        let _ = adapter.detach_attachment(&adapter_id).await;
         adapter.shutdown().await;
         return fail(PortError::permission_required(
-            "grant истёк во время attach",
+            "grant/policy истёк во время attach",
         ));
     }
+    let http_handle = format!(
+        "http-att-{}-{}",
+        std::process::id(),
+        state
+            .r7_attachment_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     state.r7_attachments.lock().expect("attachments").insert(
-        attachment_id.clone(),
+        http_handle.clone(),
         AttachmentHandle {
             adapter: Arc::new(tokio::sync::Mutex::new(adapter)),
             session_ref: body.session_ref.clone(),
             expires_at: grant.expires_at,
-            attachment_id: attachment_id.clone(),
+            adapter_id: adapter_id.clone(),
             grant,
+            generation,
+            _permit: permit,
         },
     );
-    Json(json!({"attachment_id": attachment_id, "session_ref": body.session_ref, "mode":"observe", "status":"attached", "native":"NOT_VERIFIED"})).into_response()
+    let reaper_map = Arc::clone(&state.r7_attachments);
+    let reaper_config = Arc::clone(&state.r7_config);
+    let reaper_handle = http_handle.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let should_cleanup = {
+                let map = reaper_map.lock().expect("attachments");
+                match map.get(&reaper_handle) {
+                    Some(handle) => {
+                        handle.expires_at <= SystemTime::now()
+                            || reaper_config.lock().expect("r7 config").generation
+                                != handle.generation
+                    }
+                    None => break,
+                }
+            };
+            if should_cleanup {
+                let removed = reaper_map
+                    .lock()
+                    .expect("attachments")
+                    .remove(&reaper_handle);
+                if let Some(handle) = removed {
+                    let mut adapter = handle.adapter.lock().await;
+                    let _ = adapter.detach_attachment(&handle.adapter_id).await;
+                    adapter.shutdown().await;
+                }
+                break;
+            }
+        }
+    });
+    Json(json!({
+        "attachment_id": http_handle,
+        "native_attachment_id": adapter_id,
+        "session_ref": body.session_ref,
+        "mode": "observe",
+        "status": "attached",
+        "native": "NOT_VERIFIED"
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1295,10 +1550,22 @@ struct PollRequest {
     max_events: Option<u32>,
 }
 
+async fn cleanup_attachment(
+    attachments: &Arc<Mutex<HashMap<String, AttachmentHandle>>>,
+    http_handle: &str,
+) {
+    let handle = attachments.lock().expect("attachments").remove(http_handle);
+    if let Some(handle) = handle {
+        let mut adapter = handle.adapter.lock().await;
+        let _ = adapter.detach_attachment(&handle.adapter_id).await;
+        adapter.shutdown().await;
+    }
+}
+
 async fn poll_attachment(
     State(state): State<CoreState>,
     headers: HeaderMap,
-    Path(attachment_id): Path<String>,
+    Path(http_handle): Path<String>,
     Json(body): Json<PollRequest>,
 ) -> Response {
     if let Err(response) = auth(&state, &headers) {
@@ -1308,76 +1575,134 @@ async fn poll_attachment(
         .r7_attachments
         .lock()
         .expect("attachments")
-        .get(&attachment_id)
-        .map(|h| {
+        .get(&http_handle)
+        .map(|handle| {
             (
-                Arc::clone(&h.adapter),
-                h.session_ref.clone(),
-                h.expires_at,
-                h.grant.clone(),
+                Arc::clone(&handle.adapter),
+                handle.session_ref.clone(),
+                handle.expires_at,
+                handle.adapter_id.clone(),
+                handle.grant.clone(),
+                handle.generation,
             )
         });
-    let Some((adapter, session_ref, expires_at, grant)) = handle else {
+    let Some((adapter, session_ref, expires_at, adapter_id, grant, generation)) = handle else {
         return fail(PortError::new(ErrorCode::NotFound, "attachment не найден"));
     };
     if expires_at <= SystemTime::now()
         || state.r7_binding_for(&session_ref).is_none()
+        || state.r7_config.lock().expect("r7 config").generation != generation
         || !state.r7_grant_allows("session.watch", &session_scope(&session_ref))
     {
-        state
+        cleanup_attachment(&state.r7_attachments, &http_handle).await;
+        return fail(PortError::permission_required(
+            "attachment/grant/policy истёк",
+        ));
+    }
+    let mut adapter = adapter.lock().await;
+    // Между clone handle и lock слот мог быть удалён/detach-нут.
+    let still_owned = state
+        .r7_attachments
+        .lock()
+        .expect("attachments")
+        .get(&http_handle)
+        .map(|handle| handle.adapter_id == adapter_id)
+        .unwrap_or(false);
+    if !still_owned {
+        return fail(PortError::new(ErrorCode::NotFound, "attachment уже удалён"));
+    }
+    let result = adapter
+        .next_attach_events(&adapter_id, body.max_events.unwrap_or(100).clamp(1, 100))
+        .await;
+    if !grant_live(&state, &grant)
+        || state.r7_binding_for(&session_ref).is_none()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+        || !state
             .r7_attachments
             .lock()
             .expect("attachments")
-            .remove(&attachment_id);
-        return fail(PortError::permission_required("attachment/grant истёк"));
-    }
-    let mut adapter = adapter.lock().await;
-    let result = adapter
-        .next_attach_events(&attachment_id, body.max_events.unwrap_or(100).clamp(1, 100))
-        .await;
-    if !grant_live(&state, &grant) || state.r7_binding_for(&session_ref).is_none() {
-        let _ = adapter.detach_attachment(&attachment_id).await;
+            .contains_key(&http_handle)
+    {
+        let _ = adapter.detach_attachment(&adapter_id).await;
         adapter.shutdown().await;
         state
             .r7_attachments
             .lock()
             .expect("attachments")
-            .remove(&attachment_id);
+            .remove(&http_handle);
         return fail(PortError::permission_required(
-            "grant истёк во время poll; события не выданы",
+            "attachment/grant/policy изменился во время poll; события не выданы",
         ));
     }
     match result {
         Ok(value) => {
-            if let Some(events) = value.get("events").and_then(Value::as_array) {
-                for event in events {
-                    let Some(reference) = event
-                        .get("session_ref")
-                        .and_then(|i| serde_json::from_value::<SessionRef>(i.clone()).ok())
-                    else {
-                        return fail(PortError::new(
-                            ErrorCode::NotVerified,
-                            "attach event без проверяемой identity",
-                        ));
-                    };
-                    if reference.identity_key() != session_ref.identity_key() {
-                        return fail(PortError::permission_required(
-                            "attach event чужой SessionRef",
-                        ));
-                    }
+            let Some(events) = value.get("events").and_then(Value::as_array) else {
+                let _ = adapter.detach_attachment(&adapter_id).await;
+                adapter.shutdown().await;
+                state
+                    .r7_attachments
+                    .lock()
+                    .expect("attachments")
+                    .remove(&http_handle);
+                return fail(PortError::new(
+                    ErrorCode::NotVerified,
+                    "attach response без events array",
+                ));
+            };
+            for event in events {
+                let Some(reference) = event
+                    .get("session_ref")
+                    .and_then(|item| serde_json::from_value::<SessionRef>(item.clone()).ok())
+                else {
+                    let _ = adapter.detach_attachment(&adapter_id).await;
+                    adapter.shutdown().await;
+                    state
+                        .r7_attachments
+                        .lock()
+                        .expect("attachments")
+                        .remove(&http_handle);
+                    return fail(PortError::new(
+                        ErrorCode::NotVerified,
+                        "attach event без проверяемой identity",
+                    ));
+                };
+                if reference.identity_key() != session_ref.identity_key() {
+                    let _ = adapter.detach_attachment(&adapter_id).await;
+                    adapter.shutdown().await;
+                    state
+                        .r7_attachments
+                        .lock()
+                        .expect("attachments")
+                        .remove(&http_handle);
+                    return fail(PortError::permission_required(
+                        "attach event чужой SessionRef",
+                    ));
                 }
+            }
+            let closed = value
+                .get("closed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if closed {
+                state
+                    .r7_attachments
+                    .lock()
+                    .expect("attachments")
+                    .remove(&http_handle);
+                let _ = adapter.detach_attachment(&adapter_id).await;
+                adapter.shutdown().await;
             }
             Json(value).into_response()
         }
         Err(error) => {
-            let _ = adapter.detach_attachment(&attachment_id).await;
+            let _ = adapter.detach_attachment(&adapter_id).await;
             adapter.shutdown().await;
             state
                 .r7_attachments
                 .lock()
                 .expect("attachments")
-                .remove(&attachment_id);
-            fail(error)
+                .remove(&http_handle);
+            fail_adapter(error)
         }
     }
 }
@@ -1385,7 +1710,7 @@ async fn poll_attachment(
 async fn detach_attachment(
     State(state): State<CoreState>,
     headers: HeaderMap,
-    Path(attachment_id): Path<String>,
+    Path(http_handle): Path<String>,
 ) -> Response {
     if let Err(response) = auth(&state, &headers) {
         return response;
@@ -1394,18 +1719,16 @@ async fn detach_attachment(
         .r7_attachments
         .lock()
         .expect("attachments")
-        .remove(&attachment_id);
+        .remove(&http_handle);
     let Some(handle) = handle else {
         return fail(PortError::new(ErrorCode::NotFound, "attachment не найден"));
     };
     let mut adapter = handle.adapter.lock().await;
-    let result = adapter.detach_attachment(&handle.attachment_id).await;
+    let result = adapter.detach_attachment(&handle.adapter_id).await;
     adapter.shutdown().await;
     match result {
-        Ok(_) => {
-            Json(json!({"detached": true, "attachment_id": handle.attachment_id})).into_response()
-        }
-        Err(error) => fail(error),
+        Ok(_) => Json(json!({"detached": true, "attachment_id": http_handle})).into_response(),
+        Err(error) => fail_adapter(error),
     }
 }
 
@@ -1437,9 +1760,7 @@ async fn list_tasks(
     };
     let visible: Vec<_> = items
         .into_iter()
-        .filter(|record| {
-            state.r7_grant_allows("task.read", &session_scope(&record.task.session_ref))
-        })
+        .filter(|record| state.r7_grant_allows("task.read", &task_scope(record)))
         .collect();
     Json(json!({ "items": visible })).into_response()
 }
@@ -1462,7 +1783,7 @@ async fn get_task(
         Ok(None) => return fail(PortError::new(ErrorCode::NotFound, "task не найден")),
         Err(error) => return fail(PortError::new(ErrorCode::EngineError, error.to_string())),
     };
-    if !state.r7_grant_allows("task.read", &session_scope(&existing.task.session_ref)) {
+    if !state.r7_grant_allows("task.read", &task_scope(&existing)) {
         return fail(PortError::permission_required("нет scoped grant task.read"));
     }
     Json(existing).into_response()
@@ -1486,7 +1807,7 @@ async fn cancel_task(
         Ok(None) => return fail(PortError::new(ErrorCode::NotFound, "task не найден")),
         Err(error) => return fail(PortError::new(ErrorCode::EngineError, error.to_string())),
     };
-    if !state.r7_grant_allows("task.cancel", &session_scope(&existing.task.session_ref)) {
+    if !state.r7_grant_allows("task.cancel", &task_scope(&existing)) {
         return fail(PortError::permission_required(
             "нет scoped grant task.cancel",
         ));
@@ -1578,6 +1899,7 @@ fn approval_json(item: &ApprovalRecord) -> Value {
         "options": item.options,
         "state": item.state,
         "decision": item.decision,
+        "answer": item.answer,
         "native_applied": item.native_applied,
         "created_at": item.created_at
     })
@@ -1640,6 +1962,28 @@ async fn seed_approval(
             }
         }
     }
+    if body.options.is_null() {
+        // no options is allowed only for questions without choices.
+    } else {
+        let Some(options) = body.options.as_array() else {
+            return fail(PortError::invalid_input("options должен быть массивом"));
+        };
+        if options.len() > 32
+            || options.iter().any(|option| {
+                option
+                    .as_str()
+                    .map(|value| value.is_empty() || value.len() > 128)
+                    .unwrap_or(true)
+            })
+        {
+            return fail(PortError::invalid_input(
+                "options: до 32 строк длиной 1..=128",
+            ));
+        }
+    }
+    if body.options.to_string().len() > 8 * 1024 {
+        return fail(PortError::invalid_input("options слишком большие"));
+    }
     if !state.r7_grant_allows("tool.observe", &session_scope(&body.session_ref)) {
         return fail(PortError::permission_required(
             "нет scoped grant tool.observe для этой сессии",
@@ -1647,6 +1991,12 @@ async fn seed_approval(
     }
     let id = {
         let mut r7 = state.r7.lock().expect("r7 state");
+        if r7.approvals.len() >= 64 {
+            return fail(PortError::new(
+                ErrorCode::Busy,
+                "лимит fixture approvals (64)",
+            ));
+        }
         let mut hasher = Sha256::new();
         hasher.update(body.kind.as_bytes());
         hasher.update(b"\0");
@@ -1675,6 +2025,7 @@ async fn seed_approval(
                 options: body.options,
                 state: "pending".to_string(),
                 decision: None,
+                answer: None,
                 native_applied: false,
                 created_at: now_rfc3339(),
             },
@@ -1753,6 +2104,7 @@ fn resolve_inner(state: &CoreState, id: &str, kind: &str, body: ResolveRequest) 
     }
     item.state = "resolved".to_string();
     item.decision = Some(body.decision.clone());
+    item.answer = body.answer.clone();
     item.native_applied = false;
     let event = EventEnvelope::new(
         item.session_ref.installation.environment_id.clone(),
@@ -1819,6 +2171,64 @@ fn default_tool() -> String {
 }
 fn default_ttl() -> u64 {
     60_000
+}
+
+fn valid_echo_tools(value: &Value) -> bool {
+    let Some(items) = value.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    items.len() == 1
+        && items[0].get("name").and_then(Value::as_str) == Some("echo")
+        && items[0]
+            .get("inputSchema")
+            .and_then(|schema| schema.get("additionalProperties"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        && items[0]
+            .get("inputSchema")
+            .and_then(|schema| schema.get("properties"))
+            .and_then(|properties| properties.get("text"))
+            .and_then(|text| text.get("maxLength"))
+            .and_then(Value::as_u64)
+            == Some(MAX_TOOL_ARGUMENT as u64)
+}
+
+fn valid_echo_result(value: &Value, text: &str) -> bool {
+    value.get("isError").and_then(Value::as_bool) == Some(false)
+        && value
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items.len() == 1
+                    && items[0].get("type").and_then(Value::as_str) == Some("text")
+                    && items[0].get("text").and_then(Value::as_str) == Some(text)
+            })
+            .unwrap_or(false)
+}
+
+fn spawn_provision_reaper(state: Arc<Mutex<R7State>>, config: Arc<Mutex<R7Config>>, id: String) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let cleanup = {
+                let r7 = state.lock().expect("r7 state");
+                match r7.provisions.get(&id) {
+                    Some(provision) => {
+                        provision.deadline <= Instant::now()
+                            || config.lock().expect("r7 config").generation != provision.generation
+                    }
+                    None => break,
+                }
+            };
+            if cleanup {
+                let removed = state.lock().expect("r7 state").provisions.remove(&id);
+                if let Some(provision) = removed {
+                    provision.shutdown().await;
+                }
+                break;
+            }
+        }
+    });
 }
 
 async fn provision(
@@ -1894,31 +2304,24 @@ async fn provision(
             "MCP server не сконфигурирован оператором; provisioning недоступен",
         ));
     };
-    // Ограниченное число живых provision-серверов; просроченные убираем.
-    {
-        let mut r7 = state.r7.lock().expect("r7 state");
-        let now = SystemTime::now();
-        let expired: Vec<String> = r7
-            .provisions
-            .iter()
-            .filter(|(_, provision)| provision.expires_at <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            if let Some(provision) = r7.provisions.remove(&id) {
-                tokio::spawn(async move { provision.shutdown().await });
-            }
-        }
-        if r7.provisions.len() >= 16 {
+    // Слот резервируется до spawn; permit освобождается при drop/очистке.
+    let permit = match state.r7_mcp_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
             return fail(PortError::new(
                 ErrorCode::Busy,
                 "лимит active provisions (16)",
             ));
         }
-    }
+    };
+    let generation = state.r7_config.lock().expect("r7 config").generation;
+    let now = SystemTime::now();
+    let lease = now + Duration::from_millis(body.ttl_ms);
+    let expires_at = lease.min(expires_at);
+    let deadline = Instant::now() + expires_at.duration_since(now).unwrap_or(Duration::ZERO);
     let mut client = match McpSession::start(&program).await {
         Ok(client) => client,
-        Err(error) => return fail(error),
+        Err(error) => return fail_adapter(error),
     };
     let initialized = client
         .request(
@@ -1930,9 +2333,21 @@ async fn provision(
             }),
         )
         .await;
-    if let Err(error) = initialized {
+    let initialized = match initialized {
+        Ok(value) => value,
+        Err(error) => {
+            client.shutdown().await;
+            return fail_adapter(error);
+        }
+    };
+    if initialized.get("protocolVersion").and_then(Value::as_str) != Some("2024-11-05")
+        || initialized.get("capabilities").is_none()
+    {
         client.shutdown().await;
-        return fail_adapter(error);
+        return fail(PortError::new(
+            ErrorCode::NotVerified,
+            "MCP initialize protocol/capabilities не подтверждены",
+        ));
     }
     let tools = match client.request("tools/list", json!({})).await {
         Ok(tools) => tools,
@@ -1941,16 +2356,21 @@ async fn provision(
             return fail_adapter(error);
         }
     };
-    if !tools
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().any(|item| item["name"] == "echo"))
-        .unwrap_or(false)
-    {
+    if !valid_echo_tools(&tools) {
         client.shutdown().await;
         return fail(PortError::new(
-            ErrorCode::EngineError,
-            "MCP fixture не объявил echo",
+            ErrorCode::NotVerified,
+            "MCP tools/list не соответствует bounded echo schema",
+        ));
+    }
+    if deadline <= Instant::now()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+        || !state.r7_grant_allows("tool.provide", &scope)
+        || state.r7_binding_for(&body.session_ref).is_none()
+    {
+        client.shutdown().await;
+        return fail(PortError::permission_required(
+            "grant/binding/policy истёк во время MCP handshake",
         ));
     }
     let id = {
@@ -1958,6 +2378,7 @@ async fn provision(
         r7.next_id += 1;
         format!("prov-{}", r7.next_id)
     };
+    let calls = Arc::new(tokio::sync::Semaphore::new(1));
     let client = Arc::new(tokio::sync::Mutex::new(client));
     {
         let mut r7 = state.r7.lock().expect("r7 state");
@@ -1969,11 +2390,20 @@ async fn provision(
                 session_ref: body.session_ref.clone(),
                 scope: scope.clone(),
                 expires_at,
+                deadline,
+                generation,
                 tools: tools.clone(),
                 client,
+                calls,
+                _permit: permit,
             },
         );
     }
+    spawn_provision_reaper(
+        Arc::clone(&state.r7),
+        Arc::clone(&state.r7_config),
+        id.clone(),
+    );
     Json(json!({
         "id": id,
         "tool_id": body.tool_id,
@@ -2025,22 +2455,31 @@ async fn get_provision(
     }
     let provision = {
         let r7 = state.r7.lock().expect("r7 state");
-        r7.provisions.get(&id).cloned()
+        r7.provisions.get(&id).map(|provision| {
+            (
+                provision.id.clone(),
+                provision.tool_id.clone(),
+                provision.session_ref.clone(),
+                provision.scope.clone(),
+                provision.tools.clone(),
+                provision.expires_at,
+            )
+        })
     };
-    let Some(provision) = provision else {
+    let Some((id, tool_id, session_ref, scope, tools, expires_at)) = provision else {
         return fail(PortError::new(ErrorCode::NotFound, "provision не найден"));
     };
-    if provision.expires_at <= SystemTime::now() {
+    if expires_at <= SystemTime::now() {
         return fail(PortError::permission_required("provision истёк"));
     }
-    if !state.r7_grant_allows("tool.provide", &provision.scope) {
+    if !state.r7_grant_allows("tool.provide", &scope) {
         return fail(PortError::permission_required("grant tool.provide отозван"));
     }
     Json(json!({
-        "id": provision.id,
-        "tool_id": provision.tool_id,
-        "session_ref": provision.session_ref,
-        "tools": provision.tools,
+        "id": id,
+        "tool_id": tool_id,
+        "session_ref": session_ref,
+        "tools": tools,
         "active": true,
         "native": "NOT_VERIFIED"
     }))
@@ -2061,23 +2500,28 @@ async fn call_provision(
     if let Err(response) = auth(&state, &headers) {
         return response;
     }
-    let (client, scope, expires_at) = {
+    let (client, scope, deadline, generation, calls) = {
         let r7 = state.r7.lock().expect("r7 state");
         match r7.provisions.get(&id) {
             Some(provision) => (
                 Arc::clone(&provision.client),
                 provision.scope.clone(),
-                provision.expires_at,
+                provision.deadline,
+                provision.generation,
+                Arc::clone(&provision.calls),
             ),
             None => return fail(PortError::new(ErrorCode::NotFound, "provision не найден")),
         }
     };
-    if expires_at <= SystemTime::now() || !state.r7_grant_allows("tool.provide", &scope) {
-        let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
-        return fail(PortError::permission_required(
-            "provision/grant истёк или отозван",
-        ));
-    }
+    let call_permit = match calls.try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return fail(PortError::new(
+                ErrorCode::Busy,
+                "provision call уже выполняется",
+            ));
+        }
+    };
     let text = match body.arguments.get("text").and_then(Value::as_str) {
         Some(text) if !text.is_empty() && text.len() <= MAX_TOOL_ARGUMENT => text,
         _ => {
@@ -2091,9 +2535,31 @@ async fn call_provision(
             "arguments допускает только text (additionalProperties:false)",
         ));
     }
+    if deadline <= Instant::now()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+        || !state.r7_grant_allows("tool.provide", &scope)
+    {
+        let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
+        return fail(PortError::permission_required(
+            "provision/grant/policy истёк или отозван",
+        ));
+    }
     let mut client = client.lock().await;
-    // Повторная проверка непосредственно перед отправкой в отдельный процесс.
-    if expires_at <= SystemTime::now() || !state.r7_grant_allows("tool.provide", &scope) {
+    let still_present = state
+        .r7
+        .lock()
+        .expect("r7 state")
+        .provisions
+        .get(&id)
+        .map(|provision| provision.generation == generation)
+        .unwrap_or(false);
+    if !still_present {
+        return fail(PortError::new(ErrorCode::NotFound, "provision уже удалён"));
+    }
+    if deadline <= Instant::now()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+        || !state.r7_grant_allows("tool.provide", &scope)
+    {
         let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
         return fail(PortError::permission_required("grant отозван до вызова"));
     }
@@ -2103,21 +2569,43 @@ async fn call_provision(
             json!({"name": "echo", "arguments": {"text": text}}),
         )
         .await;
-    // Результат после IPC не выдаём при истёкшем/отозванном grant.
-    if expires_at <= SystemTime::now() || !state.r7_grant_allows("tool.provide", &scope) {
+    let still_present = state
+        .r7
+        .lock()
+        .expect("r7 state")
+        .provisions
+        .contains_key(&id);
+    if deadline <= Instant::now()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+        || !state.r7_grant_allows("tool.provide", &scope)
+        || !still_present
+    {
         let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
         return fail(PortError::permission_required(
-            "grant истёк во время MCP call; результат не выдан",
+            "grant/policy/handle изменился во время MCP call; результат не выдан",
         ));
     }
+    drop(call_permit);
     match result {
-        Ok(result) => Json(json!({
-            "result": result,
-            "protocol": "mcp-jsonrpc-2",
-            "native": "NOT_VERIFIED"
-        }))
-        .into_response(),
-        Err(error) => fail(error),
+        Ok(result) => {
+            if !valid_echo_result(&result, text) {
+                let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
+                return fail(PortError::new(
+                    ErrorCode::NotVerified,
+                    "MCP echo result не соответствует контракту",
+                ));
+            }
+            Json(json!({
+                "result": result,
+                "protocol": "mcp-jsonrpc-2",
+                "native": "NOT_VERIFIED"
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
+            fail_adapter(error)
+        }
     }
 }
 

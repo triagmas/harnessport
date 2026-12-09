@@ -2,7 +2,9 @@
 //! No filesystem, network, shell or native agent access.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
+
+const MAX_FRAME: usize = 64 * 1024;
 
 fn respond(id: &Value, payload: Value) {
     let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": payload}))
@@ -24,8 +26,36 @@ fn error(id: &Value, code: i64, message: &str) {
 
 fn main() {
     let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(stdin.lock());
+    loop {
+        let mut line = Vec::new();
+        loop {
+            let buffer = match reader.fill_buf() {
+                Ok(buffer) => buffer,
+                Err(_) => return,
+            };
+            if buffer.is_empty() {
+                return;
+            }
+            if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                if line.len() + position + 1 > MAX_FRAME {
+                    return;
+                }
+                line.extend_from_slice(&buffer[..=position]);
+                reader.consume(position + 1);
+                break;
+            }
+            if line.len() + buffer.len() > MAX_FRAME {
+                return;
+            }
+            let length = buffer.len();
+            line.extend_from_slice(buffer);
+            reader.consume(length);
+        }
+        let Ok(line) = String::from_utf8(line) else {
+            error(&Value::Null, -32700, "parse error");
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }

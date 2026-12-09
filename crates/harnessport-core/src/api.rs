@@ -68,6 +68,9 @@ pub struct CoreState {
     pub(crate) r7: Arc<Mutex<r7::R7State>>,
     pub(crate) r7_config: Arc<Mutex<r7::R7Config>>,
     pub(crate) r7_attachments: Arc<Mutex<std::collections::HashMap<String, r7::AttachmentHandle>>>,
+    pub(crate) r7_attachment_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) r7_attachment_counter: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) r7_mcp_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -398,6 +401,9 @@ impl CoreState {
             r7: Arc::new(Mutex::new(r7::R7State::default())),
             r7_config: Arc::new(Mutex::new(r7::R7Config::default())),
             r7_attachments: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            r7_attachment_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            r7_attachment_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            r7_mcp_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         })
     }
 
@@ -582,12 +588,16 @@ impl CoreState {
 
     /// Operator grants для R7 tasks/tools. Клиент не может их выдать через API.
     pub fn set_r7_grants(&self, grants: GrantStore) {
-        self.r7_config.lock().expect("r7 config").grants = grants;
+        let mut config = self.r7_config.lock().expect("r7 config");
+        config.grants = grants;
+        config.generation = config.generation.wrapping_add(1);
     }
 
     /// Operator-configured independent adapter installations for R7 discovery.
     pub fn set_r7_bindings(&self, bindings: Vec<WatchBinding>) {
-        self.r7_config.lock().expect("r7 config").bindings = bindings;
+        let mut config = self.r7_config.lock().expect("r7 config");
+        config.bindings = bindings;
+        config.generation = config.generation.wrapping_add(1);
     }
 
     /// Trusted local MCP fixture executable; no client-supplied path.
@@ -655,11 +665,6 @@ impl CoreState {
 
     pub(crate) fn events_handle(&self) -> Arc<Mutex<EventLog>> {
         Arc::clone(&self.events)
-    }
-
-    /// Test/host integration handle for operator config; still not exposed via API.
-    pub fn r7_config_handle(&self) -> Arc<Mutex<r7::R7Config>> {
-        Arc::clone(&self.r7_config)
     }
 
     pub(crate) fn auth_accepts(&self, headers: &HeaderMap) -> bool {
@@ -1182,8 +1187,23 @@ async fn events(
 }
 
 fn r7_event_allowed(state: &CoreState, event: &EventEnvelope) -> bool {
-    if event.task_id.is_none() {
-        return true;
+    use harnessport_protocol::events::EventPayload;
+    match &event.payload {
+        EventPayload::Approval { .. } | EventPayload::Question { .. } => {
+            let Some(session) = event.session_ref.as_ref() else {
+                return false;
+            };
+            let scope = GrantScope {
+                environment_id: session.installation.environment_id.clone(),
+                installation_id: Some(session.installation.installation_id.clone()),
+                engine_id: Some(session.installation.engine_id.clone()),
+                session_ref: Some(session.clone()),
+                task_id: event.task_id.clone(),
+            };
+            return state.r7_grant_allows("tool.observe", &scope);
+        }
+        EventPayload::Task { .. } => {}
+        _ => return true,
     }
     let protected = event
         .task_id
@@ -1213,7 +1233,6 @@ fn r7_event_allowed(state: &CoreState, event: &EventEnvelope) -> bool {
     };
     state.r7_grant_allows("task.read", &scope)
 }
-
 fn event_frame(event: EventEnvelope) -> SseEvent {
     SseEvent::default()
         .id(event.event_id.clone())

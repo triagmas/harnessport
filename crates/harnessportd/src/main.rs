@@ -171,7 +171,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let state = CoreState::new(&state_dir)?;
     if let Some(path) = r7_config {
         load_r7_config(&state, &path).await?;
-        state.recover_r7_tasks()?;
+        state.recover_r7_tasks_at_startup()?;
         state.discover_r7().await?;
     }
     match (watch_manifest, watch_environment, watch_installation) {

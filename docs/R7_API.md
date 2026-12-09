@@ -55,8 +55,8 @@ read only at startup, must be a real file, and is never client-writable:
 | `GET /v1/events` | legacy owner-level replay + R7 task events gated by `task.read` |
 | `POST /v1/sessions/history` | bounded normalized history (`session.read`) |
 | `POST /v1/sessions/attach` | R6 observer attach; returns `attachment_id` |
-| `POST /v1/sessions/{id}/poll` | bounded attach events (`session.watch`) |
-| `POST /v1/sessions/{id}/detach` | releases retained observer adapter |
+| `POST /v1/sessions/{id}/poll` | bounded attach events by HTTP handle (`session.watch`) |
+| `POST /v1/sessions/{id}/detach` | releases only that HTTP handle and its process |
 | `GET/POST /v1/tasks` | durable Task create/list (`task.read` on reads) |
 | `GET /v1/tasks/{id}` | durable task (`task.read` scoped to its session) |
 | `POST /v1/tasks/{id}/cancel` | typed `UNSUPPORTED`; requires `task.cancel` |
@@ -85,21 +85,46 @@ steps are not Tasks. `POST /v1/tasks`:
 }
 ```
 
-- Request identity is the exact `SessionRef` + `request_id`; payload fingerprint is
-  SHA-256 over the identity/text/model. Same identity+fingerprint returns the
-  existing Task; changed payload or session returns `CONFLICT` without exposing
-  the foreign result and without a second send.
+- Durable request key is `environment|installation|engine|request_id`, matching
+  the R1 send ledger; the stored full `SessionRef` and SHA-256 payload fingerprint
+  disambiguate sessions. Same identity+fingerprint returns the existing Task only
+  with `task.read`; changed payload/session returns typed `CONFLICT` without a
+  foreign result or a second send.
 - Creation is an atomic Registry transaction; no dispatch occurs before the
   durable claim. State/result transitions are atomic and propagate DB failures.
 - `accepted` is not `completed`. An accepted-only adapter ack leaves the Task
   `working`; only an explicit terminal fixture status becomes `completed`/
   `failed`/`canceled`. Timeouts/disconnects become `unknown`/`disconnected`.
-- Task IDs are SHA-256-based; authorization uses the DB-unique request key, not
-  the display ID.
-- On daemon startup, incomplete Tasks owned by a dead process are recovered to
-  `disconnected`; Tasks of a live Core process are left untouched.
+- Task IDs are SHA-256-based (32 hex chars); authorization uses exact task-scoped
+  grants and the DB-unique request key, not the display ID.
+- On daemon startup, incomplete Tasks owned by a dead/reused PID are recovered to
+  `disconnected`; a PID equal to the starting daemon is treated as reused. Live
+  other Core owners are left untouched. The shipped daemon restart test verifies
+  this end-to-end.
 - Native cancel is not fabricated: the route returns typed `UNSUPPORTED` and
   changes nothing.
+
+## Attachments
+
+Each attach spawns its own retained R6 observer process. Core owns a unique
+`http-att-*` HTTP handle and stores the native adapter ID separately; native
+`att-1` from two processes cannot collide or replace another entry. A slot is
+reserved before spawn (max 8), and is released on attach failure, detach, terminal
+`closed:true`, idle expiry or policy-generation change. Poll validates map
+identity before/after IPC; detach removes then waits for an in-flight poll; no queued
+poll can write after detach. Expiry/policy cleanup runs without polling.
+
+## MCP lifecycle
+
+Lease is `min(ttl_ms, grant expiry)` with a monotonic deadline. Provisioning
+reserves one of 16 slots before spawn and validates grant/binding/policy after
+the `initialize`/`tools/list` handshake. Revoke/restore does not revive an old
+handle; `unprovide` removes the entry first, then serializes cleanup and kills the
+child. Calls are single-flight per provision, the whole IPC operation has one 5 s
+timeout, frames are capped at 64 KiB, JSON-RPC envelope/correlation and the
+bounded echo schema/result are validated, and broken sessions are removed. The
+public mutable config handle is gone; only controlled policy replacement changes
+grants, bumping a generation checked by in-flight admission/poll/call.
 
 ## Permissions and identity
 
@@ -120,8 +145,9 @@ steps are not Tasks. `POST /v1/tasks`:
   64 KiB and is never persisted or logged.
 - Approvals require `tool.observe` to list and `tool.approve` to resolve; the
   decision must be one of the record's options, a question requires
-  `answer`, and `task_id` must belong to the exact SessionRef. `native_applied`
-  is always false.
+  bounded `answer` stored (not discarded), and `task_id` must belong to the exact
+  SessionRef. Options/count/bytes are bounded; duplicate deterministic IDs return
+  `CONFLICT`. `native_applied` is always false.
 
 ## MCP / tools
 
@@ -134,6 +160,12 @@ rechecks scope/expiry; a revoked/expired handle is removed and restoring the gra
 does not revive it. `unprovide` waits for an in-flight call through the session
 lock and then terminates the process. This is an actual isolated fixture, not a
 native MCP install in any agent profile; native MCP remains **NOT VERIFIED**.
+
+## Schema
+
+Schema **v8**. `r7_tasks` and `r7_task_meta` (unique `request_key`, fingerprint,
+owner PID/start marker) are verified before the version stamp; older schemas are
+migrated compatibly and COMMIT failures roll back.
 
 ## Errors and scope
 
