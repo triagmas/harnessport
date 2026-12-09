@@ -41,3 +41,19 @@ Executable detection requires a regular executable file (mode `0111` on Unix;
 `.exe`/`.cmd` file on Windows). Directories and non-executables are not counted.
 If an executable/data root exists but no endpoint is configured, operations
 return typed `UNSUPPORTED`; absence returns `NOT_INSTALLED`.
+
+
+## Live attach (R6, observe only)
+
+Additive methods `attachSession`, `nextAttachEvents`, `detachAttachment` use the
+documented SSE stream `GET /api/event`. Only `mode=observe` is supported;
+`control` is typed `UNSUPPORTED` because native fencing is not proven. Each
+attachment is session-scoped, deduplicated by source event ID, reconnects with
+`Last-Event-ID`, and returns `gap=true` on disconnect/overflow. Tool and approval
+events are observation only. No server start/stop, no native writes.
+
+Core-owned attach binding: exact SessionRef/mode/lease; every poll rechecks
+capability and current grant. Adapter aborts SSE at grant/TTL deadline, clears
+the queue, validates full event identity, and supports LF/CRLF, fragmented and
+oversized-frame resync with bounded byte/count queues. Delivery cursor is the
+last delivered event; transport cursor is the last received event.
