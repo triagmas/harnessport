@@ -63,9 +63,11 @@ pub struct CoreState {
     pub connectors: ConnectorSessions,
     /// Operator-configured binding для production watch-пути.
     watch_binding: Arc<Mutex<Option<WatchBinding>>>,
-    /// R7 provision/approval fixture state и scoped tool grants.
+    /// R7 provision/approval state, operator bindings/grants and retained
+    /// observer attachments.
     pub(crate) r7: Arc<Mutex<r7::R7State>>,
-    r7_grants: Arc<Mutex<GrantStore>>,
+    pub(crate) r7_config: Arc<Mutex<r7::R7Config>>,
+    pub(crate) r7_attachments: Arc<Mutex<std::collections::HashMap<String, r7::AttachmentHandle>>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -394,7 +396,8 @@ impl CoreState {
             connectors: ConnectorSessions::default(),
             watch_binding: Arc::new(Mutex::new(None)),
             r7: Arc::new(Mutex::new(r7::R7State::default())),
-            r7_grants: Arc::new(Mutex::new(GrantStore::new())),
+            r7_config: Arc::new(Mutex::new(r7::R7Config::default())),
+            r7_attachments: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -579,19 +582,71 @@ impl CoreState {
 
     /// Operator grants для R7 tasks/tools. Клиент не может их выдать через API.
     pub fn set_r7_grants(&self, grants: GrantStore) {
-        *self.r7_grants.lock().expect("r7 grants") = grants;
+        self.r7_config.lock().expect("r7 config").grants = grants;
+    }
+
+    /// Operator-configured independent adapter installations for R7 discovery.
+    pub fn set_r7_bindings(&self, bindings: Vec<WatchBinding>) {
+        self.r7_config.lock().expect("r7 config").bindings = bindings;
+    }
+
+    /// Trusted local MCP fixture executable; no client-supplied path.
+    pub fn set_r7_environments(
+        &self,
+        environments: Vec<harnessport_protocol::identity::EnvironmentDescriptor>,
+    ) {
+        self.r7_config.lock().expect("r7 config").environments = environments;
+    }
+
+    pub fn set_r7_mcp_server(&self, path: std::path::PathBuf) {
+        self.r7_config.lock().expect("r7 config").mcp_server = Some(path);
+    }
+
+    /// Fixture-only approval/question creation; disabled in shipped default.
+    pub fn enable_r7_fixture_approvals(&self) {
+        self.r7_config.lock().expect("r7 config").fixture_approvals = true;
     }
 
     pub(crate) fn r7_grant_allows(&self, permission: &str, scope: &GrantScope) -> bool {
-        self.r7_grants.lock().expect("r7 grants").allows(
+        self.r7_config.lock().expect("r7 config").grants.allows(
             permission,
             scope,
             std::time::SystemTime::now(),
         )
     }
 
-    pub(crate) fn watch_binding_clone(&self) -> Option<WatchBinding> {
-        self.watch_binding.lock().expect("watch binding").clone()
+    pub(crate) fn r7_grant_expiry(
+        &self,
+        permission: &str,
+        scope: &GrantScope,
+    ) -> Option<std::time::SystemTime> {
+        self.r7_config.lock().expect("r7 config").grants.expiry_for(
+            permission,
+            scope,
+            std::time::SystemTime::now(),
+        )
+    }
+
+    pub(crate) fn r7_binding_for(&self, session: &SessionRef) -> Option<WatchBinding> {
+        self.r7_config
+            .lock()
+            .expect("r7 config")
+            .bindings
+            .iter()
+            .find(|binding| {
+                binding.environment_id == session.installation.environment_id
+                    && binding.installation_id == session.installation.installation_id
+                    && binding.engine_id == session.installation.engine_id
+            })
+            .cloned()
+    }
+
+    pub(crate) fn r7_mcp_server(&self) -> Option<std::path::PathBuf> {
+        self.r7_config.lock().expect("r7 config").mcp_server.clone()
+    }
+
+    pub(crate) fn r7_fixture_approvals(&self) -> bool {
+        self.r7_config.lock().expect("r7 config").fixture_approvals
     }
 
     pub(crate) fn registry_handle(&self) -> Arc<Mutex<Registry>> {
@@ -600,6 +655,11 @@ impl CoreState {
 
     pub(crate) fn events_handle(&self) -> Arc<Mutex<EventLog>> {
         Arc::clone(&self.events)
+    }
+
+    /// Test/host integration handle for operator config; still not exposed via API.
+    pub fn r7_config_handle(&self) -> Arc<Mutex<r7::R7Config>> {
+        Arc::clone(&self.r7_config)
     }
 
     pub(crate) fn auth_accepts(&self, headers: &HeaderMap) -> bool {
@@ -1093,6 +1153,18 @@ async fn events(
     }
     if let Some(task) = query.task_id.as_deref() {
         replay.retain(|event| event.task_id.as_deref() == Some(task));
+        if !replay.iter().all(|event| r7_event_allowed(&state, event)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(PortError::permission_required(
+                    "нет scoped grant task.read для task events",
+                )),
+            )
+                .into_response();
+        }
+    } else {
+        // Legacy-события остаются owner-level; R7 Task events защищены scope.
+        replay.retain(|event| r7_event_allowed(&state, event));
     }
     let cursor = window_cursor;
     drop(log);
@@ -1107,6 +1179,39 @@ async fn events(
     Sse::new(futures_util::stream::iter(frames))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+fn r7_event_allowed(state: &CoreState, event: &EventEnvelope) -> bool {
+    if event.task_id.is_none() {
+        return true;
+    }
+    let protected = event
+        .task_id
+        .as_deref()
+        .map(|task| {
+            state
+                .registry
+                .lock()
+                .expect("registry")
+                .is_r7_task(task)
+                .unwrap_or(true)
+        })
+        .unwrap_or(false);
+    if !protected {
+        // Legacy owner-level metadata compatibility; R7 records protect below.
+        return true;
+    }
+    let Some(session) = event.session_ref.as_ref() else {
+        return false;
+    };
+    let scope = GrantScope {
+        environment_id: session.installation.environment_id.clone(),
+        installation_id: Some(session.installation.installation_id.clone()),
+        engine_id: Some(session.installation.engine_id.clone()),
+        session_ref: Some(session.clone()),
+        task_id: event.task_id.clone(),
+    };
+    state.r7_grant_allows("task.read", &scope)
 }
 
 fn event_frame(event: EventEnvelope) -> SseEvent {

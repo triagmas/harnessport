@@ -1,99 +1,150 @@
 # HarnessPort R7 Backend API (v1, R7/1)
 
-Loopback-only, bearer-authenticated API for a future independent frontend. It
-does not serve a UI and does not expose native credentials or conversation text.
-Base URL: `http://127.0.0.1:<port>`; all routes except `/v1/health` need
+Loopback-only, bearer-authenticated API for an independent frontend. It serves no
+UI and forwards no native credentials or private history by default. Base URL
+`http://127.0.0.1:<port>`; `/v1/health` is public, every other route requires
 `Authorization: Bearer <api-token>`.
 
-## Versioning and capability gate
+## Operator configuration (default deny)
 
-`GET /v1/r7` reports `apiVersion: "r7/1"`, `nativeLive: "NOT_VERIFIED"`,
-`controller: "UNSUPPORTED"` and `bridge: "NOT_INSTALLED"`. Unsupported native
-capabilities return typed `UNSUPPORTED`/`NOT_VERIFIED`; they are never replaced by
-fabricated success.
+The shipped `harnessportd` accepts `--r7-config <operator.json>`. The file is
+read only at startup, must be a real file, and is never client-writable:
 
-| Route | Purpose | Support |
-|---|---|---|
-| `GET /v1/r7` | R7 version/limits/capability matrix | fixture |
-| `GET /v1/environments`, `/v1/runtimes` | existing R2 inventory | accepted |
-| `GET /v1/engines` | installations known from sessions + adapter capabilities | fixture/observed |
-| `GET /v1/projects` | project ids discovered from native sessions | observed |
-| `GET /v1/sessions` | existing session metadata | accepted |
-| `GET /v1/models` | model discovery | **UNSUPPORTED** (`supported:false`, explicit reason) |
-| `POST /v1/sessions/history` | scoped native history metadata; text NOT_FORWARDED | fixture/observed |
-| `GET /v1/events` | scoped SSE replay (`environment_id`, `installation_id`, `session_id`, `task_id`, `cursor`) | in-memory window, typed gap |
-| `GET/POST /v1/tasks` | durable one-user-request Task lifecycle | fixture adapter path |
-| `GET /v1/tasks/{id}` | durable state/result/error | fixture |
-| `POST /v1/tasks/{id}/cancel` | native cancel | **UNSUPPORTED** until an adapter proves it |
-| `GET /v1/tools` | ToolCatalog (echo fixture) | fixture, native tools NOT_VERIFIED |
-| `GET/POST /v1/approvals` | pending approval fixture + record decision | native reply NOT_VERIFIED |
-| `POST /v1/approvals/{id}/resolve` | record allow/deny, `native_applied:false` | fixture |
-| `GET /v1/questions` | pending question fixture | fixture |
-| `POST /v1/questions/{id}/resolve` | record answer, `native_applied:false` | fixture |
-| `GET/POST /v1/mcp/provisions` | opt-in scoped echo-tool provisioning | fixture MCP JSON-RPC path |
-| `GET /v1/mcp/provisions/{id}` | provision/tools snapshot | fixture |
-| `POST /v1/mcp/provisions/{id}/call` | `tools/call` through JSON-RPC wire shape | fixture |
-| `POST /v1/mcp/provisions/{id}/unprovide` | revoke/cleanup | fixture |
+```json
+{
+  "bindings": [{
+    "manifest": "/opt/harnessport/r7-adapter.json",
+    "environment_id": "env-local",
+    "installation_id": "opencode-1",
+    "engine_id": "opencode"
+  }],
+  "environments": [{
+    "id": "env-local", "host_os": "linux", "kind": "native",
+    "locator": "/", "state": "online"
+  }],
+  "grants": [{
+    "id": "g-read", "permission": "session.read",
+    "expires_at_unix_ms": 1760000000000,
+    "scope": {"environment_id": "env-local"}
+  }],
+  "mcp_server": "/opt/harnessport/harnessport-mcp-echo",
+  "fixture_approvals": false
+}
+```
 
-## Task semantics
+- Empty/missing config means deny all R7 operations; no implicit grant and no
+  client-supplied grant, manifest or executable.
+- Every grant is validated against an operator binding and must not be expired.
+- Discovery is per binding (`detect` + `listSessions`); capabilities and sessions
+  are not copied across engines or environments. Task/history/attach require the
+  exact discovered `SessionRef`; no Online host/session is fabricated from a
+  caller ref.
+- `mcp_server` is trusted local configuration for the isolated fixture; clients
+  cannot choose a path. `fixture_approvals` enables fixture-only seed records.
 
-One Task is **one user's request/run** in one native `SessionRef`, not one LLM
-reply. A Task can contain many internal steps; native sessions observed without a
-user request do not create Tasks.
+## Routes
 
-`POST /v1/tasks` body:
+| Route | Behaviour |
+|---|---|
+| `GET /v1/r7` | version/capability matrix |
+| `GET /v1/environments`, `/v1/runtimes` | accepted R2 inventory |
+| `GET /v1/engines` | per-binding adapter capabilities + discovered sessions |
+| `GET /v1/projects` | project ids grouped by environment/installation |
+| `GET /v1/sessions` | registry session metadata (accepted R1/R5) |
+| `GET /v1/models` | explicit `UNSUPPORTED`; no fabricated list |
+| `GET /v1/events` | legacy owner-level replay + R7 task events gated by `task.read` |
+| `POST /v1/sessions/history` | bounded normalized history (`session.read`) |
+| `POST /v1/sessions/attach` | R6 observer attach; returns `attachment_id` |
+| `POST /v1/sessions/{id}/poll` | bounded attach events (`session.watch`) |
+| `POST /v1/sessions/{id}/detach` | releases retained observer adapter |
+| `GET/POST /v1/tasks` | durable Task create/list (`task.read` on reads) |
+| `GET /v1/tasks/{id}` | durable task (`task.read` scoped to its session) |
+| `POST /v1/tasks/{id}/cancel` | typed `UNSUPPORTED`; requires `task.cancel` |
+| `GET /v1/tools` | ToolCatalog (`echo` only) |
+| `GET/POST /v1/approvals`, `/v1/questions` | fixture-only records; list requires `tool.observe` |
+| `POST .../resolve` | approval allow/deny or question answer; requires `tool.approve` |
+| `GET/POST /v1/mcp/provisions` | opt-in isolated MCP process; requires `tool.provide` |
+| `GET /v1/mcp/provisions/{id}` | active provision snapshot, scoped |
+| `POST /v1/mcp/provisions/{id}/call` | real stdio JSON-RPC `tools/call` |
+| `POST /v1/mcp/provisions/{id}/unprovide` | serialized cleanup/revocation |
+
+## Task lifecycle
+
+One Task is one user's request/run in one native Session. Internal assistant
+steps are not Tasks. `POST /v1/tasks`:
 
 ```json
 {
   "session_ref": {
-    "installation": {
-      "environment_id": "env-r7",
-      "engine_id": "r7-fixture",
-      "installation_id": "r7-install"
-    },
-    "native_session_id": "ses_r7",
-    "project_id": "proj-r7"
+    "installation": {"environment_id":"env-local","engine_id":"opencode","installation_id":"opencode-1"},
+    "native_session_id":"ses_1",
+    "project_id":"proj_1"
   },
   "request_id": "req-1",
-  "text": "one user request",
-  "model": null
+  "text": "one user request"
 }
 ```
 
-- `request_id` is idempotent in `environment + installation + engine` scope.
-  Repeating it returns the existing Task and never sends a second native prompt.
-- The binding, full SessionRef and `session.send` scoped grant are checked before
-  spawn; foreign/mismatched sessions get typed `PERMISSION_REQUIRED`.
-- A Task with an unsupported adapter is stored `failed`, not `completed`.
-- Interrupted `accepted`/`working`/`waiting` Tasks become `disconnected` after
-  registry recovery; unknown outcomes are never reported as success.
-- Task events (`EventPayload::Task`) include full session identity and `task_id`;
-  `GET /v1/events?task_id=...` exposes only that scope.
+- Request identity is the exact `SessionRef` + `request_id`; payload fingerprint is
+  SHA-256 over the identity/text/model. Same identity+fingerprint returns the
+  existing Task; changed payload or session returns `CONFLICT` without exposing
+  the foreign result and without a second send.
+- Creation is an atomic Registry transaction; no dispatch occurs before the
+  durable claim. State/result transitions are atomic and propagate DB failures.
+- `accepted` is not `completed`. An accepted-only adapter ack leaves the Task
+  `working`; only an explicit terminal fixture status becomes `completed`/
+  `failed`/`canceled`. Timeouts/disconnects become `unknown`/`disconnected`.
+- Task IDs are SHA-256-based; authorization uses the DB-unique request key, not
+  the display ID.
+- On daemon startup, incomplete Tasks owned by a dead process are recovered to
+  `disconnected`; Tasks of a live Core process are left untouched.
+- Native cancel is not fabricated: the route returns typed `UNSUPPORTED` and
+  changes nothing.
 
-## Tools, approvals and MCP
+## Permissions and identity
 
-The only catalogued tool is the isolated fixture `echo` (`mcp-jsonrpc-2`).
-Provisioning and every call require `tool.provide` scoped to the session; the
-grant is rechecked on each call and expiry returns a typed permission denial.
-`unprovide` removes the provision immediately. The wire request is serialized and
-parsed as `tools/call`; this is a HarnessPort-owned fixture, **not** native MCP
-provisioning in an agent profile.
+- Operator grant is narrowed to its actual expiry; no fresh/longer grant is
+  manufactured. It is checked before spawn/detect, again before dispatch, and
+  after IPC; an in-flight outcome is not reported as success if authorization
+  expired.
+- Reads (`task.read`, `task.cancel`, `tool.observe`, `session.read`,
+  `session.watch`, `tool.provide`) are scope-checked and expiry-checked, including
+  list/get/resolve/provision/unprovide and replay.
+- Unfiltered legacy metadata keeps explicit owner-level compatibility. R7 Task
+  events are hidden unless `task.read` covers their SessionRef; filtering by
+  `task_id` is not authorization.
+- History requires adapter-returned full `SessionRef` identity matching the
+  request; no identity means `NOT_VERIFIED` and no data is returned.
+- Adapter/MCP errors are sanitized by code; arbitrary adapter messages and
+  sensitive payloads are not reflected. History is bounded to 64 messages and
+  64 KiB and is never persisted or logged.
+- Approvals require `tool.observe` to list and `tool.approve` to resolve; the
+  decision must be one of the record's options, a question requires
+  `answer`, and `task_id` must belong to the exact SessionRef. `native_applied`
+  is always false.
 
-Approval/question fixtures require `tool.observe`, persist only in Core memory,
-and record decisions with `native_applied:false`. Native approval replies are
-NOT VERIFIED; no native config or profile is modified.
+## MCP / tools
 
-## Error codes
+`harnessport-mcp-echo` is a separate HarnessPort-owned process speaking stdio
+JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call`, correlation IDs, bounded
+text, `additionalProperties:false`, no shell/filesystem/network. Provisioning
+requires `tool.provide`, binds environment/installation/session/optional task,
+uses the original grant expiry, and limits active provisions to 16. Every call
+rechecks scope/expiry; a revoked/expired handle is removed and restoring the grant
+does not revive it. `unprovide` waits for an in-flight call through the session
+lock and then terminates the process. This is an actual isolated fixture, not a
+native MCP install in any agent profile; native MCP remains **NOT VERIFIED**.
+
+## Errors and scope
 
 Existing codes remain: `NOT_AUTHENTICATED`, `PERMISSION_REQUIRED`, `UNSUPPORTED`,
 `NOT_INSTALLED`, `INCOMPATIBLE_VERSION`, `SESSION_NOT_FOUND`, `BUSY`,
-`DISCONNECTED`, `ENGINE_ERROR`, `CURSOR_GAP`.
-R7 adds `INVALID_INPUT`, `NOT_FOUND`, `CONFLICT`, `TIMEOUT`, `NOT_VERIFIED`.
-Messages are sanitized; no prompts, tokens or native history are echoed.
+`DISCONNECTED`, `ENGINE_ERROR`, `CURSOR_GAP`; R7 adds `INVALID_INPUT`, `NOT_FOUND`,
+`CONFLICT`, `TIMEOUT`, `NOT_VERIFIED`.
 
-## Explicitly out of scope
+## Out of scope / NOT VERIFIED
 
-R8a container/sandbox operations, R8b remote access, R9 UI, native controller/
-Bridge, native cancel/approval writes, real model discovery, and native MCP
-installation. Windows native runtime and macOS remain NOT VERIFIED. The existing
-legacy DSH alias exception is unchanged.
+R8a/R8b/R9, native controller/Bridge, native cancel/approval writes, native model
+discovery, native MCP installation, and native live send/attach against real
+agents. The real adapter path is fixture-certified; no native agent/config/profile
+was changed, no paid request was made, and remote access was not enabled.

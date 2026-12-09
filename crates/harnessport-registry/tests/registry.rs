@@ -482,7 +482,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -657,7 +657,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("tasks v3");
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     // Legacy-бронь остаётся wildcard: движок неизвестен, повтор блокируется.
     assert!(
         !registry
@@ -829,7 +829,7 @@ fn v4_tasks_migration_adds_engine() {
             .expect("v4 tasks");
     }
     let registry = Registry::open(&path).expect("миграция v4→v5");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     assert_eq!(
         registry
             .task_by_request("env-a", "install-1", "dsh", "request-1")
@@ -972,7 +972,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
             .join()
             .expect("поток")
             .expect("открытие не должно падать");
-        assert_eq!(version, 7, "все открытия видят актуальную версию");
+        assert_eq!(version, 8, "все открытия видят актуальную версию");
     }
     cleanup(&directory);
 }

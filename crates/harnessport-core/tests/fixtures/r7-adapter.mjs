@@ -1,10 +1,21 @@
 #!/usr/bin/env node
+// Isolated R7 fixture adapter: JSON-RPC over stdio, no native agent/config.
 import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
 
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
+const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
+const COUNTER = process.env.R7_SEND_COUNTER
 let sendCount = 0
+let attachmentCount = 0
+const attachments = new Map()
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n')
 const error = (id, code, message) => respond(id, { error: { code, message } })
+const sessionRef = () => ({
+  installation: { environment_id: 'env-r7', engine_id: 'r7-fixture', installation_id: 'r7-install' },
+  native_session_id: 'ses_r7',
+  project_id: 'proj-r7',
+})
 
 const rl = createInterface({ input: process.stdin })
 rl.on('line', (line) => {
@@ -16,23 +27,53 @@ rl.on('line', (line) => {
     return respond(id, { result: [
       { name: 'session.read', supported: true, reason: null, limits: null },
       { name: 'session.send', supported: SEND, reason: SEND ? null : 'fixture send disabled', limits: null },
-      { name: 'session.watch', supported: false, reason: 'fixture observer only', limits: null },
+      { name: 'session.attach', supported: true, reason: null, limits: { modes: ['observe'] } },
+      { name: 'session.watch', supported: false, reason: 'fixture uses attach', limits: null },
     ] })
   }
   if (method === 'listSessions') {
-    return respond(id, { result: { sessions: [{
-      installation: { environment_id: 'env-r7', engine_id: 'r7-fixture', installation_id: 'r7-install' },
-      native_session_id: 'ses_r7', project_id: 'proj-r7',
-    }] } })
+    return respond(id, { result: { sessions: [sessionRef()] } })
   }
-  if (method === 'getHistory') return respond(id, { result: { messages: [], source: 'r7-fixture' } })
+  if (method === 'getHistory') {
+    return respond(id, { result: {
+      session_ref: sessionRef(), source: 'r7-fixture',
+      messages: [
+        { id: 'm1', role: 'user', text: 'fixture question' },
+        { id: 'm2', role: 'assistant', text: 'fixture answer' },
+      ],
+    } })
+  }
   if (method === 'sendMessage') {
     if (!SEND) return error(id, 'UNSUPPORTED', 'fixture send disabled')
     if (!scope?.environment_id || scope.environment_id !== 'env-r7') {
       return error(id, 'PERMISSION_REQUIRED', 'send scope mismatch')
     }
     sendCount += 1
-    return respond(id, { result: { accepted: true, requestId: params?.requestId ?? null, sendCount } })
+    if (COUNTER) appendFileSync(COUNTER, 'send\n')
+    const result = { accepted: true, requestId: params?.requestId ?? null, sendCount }
+    if (!ACCEPTED_ONLY) result.status = 'completed'
+    return respond(id, { result })
+  }
+  if (method === 'attachSession') {
+    if (params?.mode === 'control') return error(id, 'UNSUPPORTED', 'controller unsupported')
+    attachmentCount += 1
+    const attachmentId = `att-${attachmentCount}`
+    attachments.set(attachmentId, { closed: false })
+    return respond(id, { result: { attachment_id: attachmentId, mode: 'observe', session_ref: sessionRef() } })
+  }
+  if (method === 'nextAttachEvents') {
+    const att = attachments.get(params?.attachmentId)
+    if (!att) return error(id, 'UNSUPPORTED', 'attachment not found')
+    if (!att.closed) {
+      att.closed = true
+      return respond(id, { result: { events: [{ session_ref: sessionRef(), kind: 'session' }], closed: false } })
+    }
+    return respond(id, { result: { events: [], closed: true } })
+  }
+  if (method === 'detachAttachment') {
+    if (!attachments.has(params?.attachmentId)) return error(id, 'UNSUPPORTED', 'attachment not found')
+    attachments.delete(params?.attachmentId)
+    return respond(id, { result: { detached: true } })
   }
   if (method === 'shutdown') {
     respond(id, { result: { stopped: true } })

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 /// Версия схемы, которую понимает эта сборка.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Сбой реестра.
 #[derive(Debug, thiserror::Error)]
@@ -226,6 +226,15 @@ impl Registry {
                 error_code      TEXT,
                 error_message   TEXT,
                 cancel_requested INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS r7_task_meta (
+                task_id         TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+                request_key     TEXT NOT NULL UNIQUE,
+                fingerprint     TEXT NOT NULL,
+                owner_pid       INTEGER NOT NULL,
                 created_at      TEXT NOT NULL,
                 updated_at      TEXT NOT NULL
             );
@@ -924,7 +933,198 @@ impl Registry {
 }
 
 impl Registry {
-    /// Создаёт устойчивую R7-запись; `tasks` уже содержит адрес и state.
+    /// Атомарно создаёт Task и meta-запись. `Ok(false)` — request_key уже
+    /// принадлежит другой задаче; никакие поля не перезаписываются.
+    pub fn create_r7_task_atomic(
+        &self,
+        record: &TaskRecord,
+        request_key: &str,
+        fingerprint: &str,
+        owner_pid: i64,
+    ) -> Result<bool, RegistryError> {
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<bool, RegistryError> {
+            let existing: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT task_id FROM r7_task_meta WHERE request_key = ?1",
+                    params![request_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                return Ok(false);
+            }
+            self.connection.execute(
+                "INSERT INTO tasks (task_id, request_id, environment_id, installation_id,
+                                    engine_id, session_key, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    record.task.task_id,
+                    record.task.request_id,
+                    record.task.session_ref.installation.environment_id.as_str(),
+                    record.task.session_ref.installation.installation_id,
+                    record.task.session_ref.installation.engine_id,
+                    record.task.session_ref.identity_key(),
+                    record.state,
+                ],
+            )?;
+            self.connection.execute(
+                "INSERT INTO r7_tasks (task_id, result_json, error_code, error_message,
+                                       cancel_requested, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    record.task.task_id,
+                    record.result.as_ref().map(|value| value.to_string()),
+                    record.error_code,
+                    record.error_message,
+                    record.cancel_requested as i64,
+                    record.created_at,
+                    record.updated_at,
+                ],
+            )?;
+            self.connection.execute(
+                "INSERT INTO r7_task_meta (task_id, request_key, fingerprint, owner_pid,
+                                           created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    record.task.task_id,
+                    request_key,
+                    fingerprint,
+                    owner_pid,
+                    record.created_at,
+                    record.updated_at
+                ],
+            )?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(created) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(created)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    /// Атомарный переход состояния: если текущее состояние не в `from`,
+    /// возвращает false и ничего не меняет.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_r7_task(
+        &self,
+        task_id: &str,
+        from: &[&str],
+        to: &str,
+        result: Option<&serde_json::Value>,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        cancel_requested: bool,
+    ) -> Result<bool, RegistryError> {
+        let placeholders = (1..=from.len())
+            .map(|index| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<bool, RegistryError> {
+            let sql = format!(
+                "UPDATE tasks SET state = ?1, updated_at = datetime('now')
+                 WHERE task_id = ?2 AND state IN ({placeholders})"
+            );
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&to, &task_id];
+            for state in from {
+                params_vec.push(state);
+            }
+            let changed = self.connection.execute(&sql, params_vec.as_slice())?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            self.connection.execute(
+                "UPDATE r7_tasks SET result_json = ?1, error_code = ?2, error_message = ?3,
+                    cancel_requested = ?4, updated_at = datetime('now') WHERE task_id = ?5",
+                params![
+                    result.map(|value| value.to_string()),
+                    error_code,
+                    error_message,
+                    cancel_requested as i64,
+                    task_id
+                ],
+            )?;
+            self.connection.execute(
+                "UPDATE r7_task_meta SET updated_at = datetime('now') WHERE task_id = ?1",
+                params![task_id],
+            )?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(changed) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(changed)
+            }
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
+    }
+
+    /// Task по request identity (scope + requestId), только R7-запись.
+    pub fn get_r7_task_by_request(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<TaskRecord>, RegistryError> {
+        let task_id: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT task_id FROM r7_task_meta WHERE request_key = ?1",
+                params![request_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match task_id {
+            Some(id) => self.get_r7_task(&id),
+            None => Ok(None),
+        }
+    }
+
+    /// Есть ли R7-защищённая запись для task_id (legacy Task events — нет).
+    pub fn is_r7_task(&self, task_id: &str) -> Result<bool, RegistryError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM r7_task_meta WHERE task_id = ?1)",
+            params![task_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    /// Fingerprint сохранённого payload для request_key.
+    pub fn r7_task_fingerprint(&self, request_key: &str) -> Result<Option<String>, RegistryError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT fingerprint FROM r7_task_meta WHERE request_key = ?1",
+                params![request_key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Незавершённые задачи с pid владельца: Core решает, жив ли процесс.
+    pub fn list_incomplete_r7_tasks(&self) -> Result<Vec<(String, i64)>, RegistryError> {
+        let mut statement = self.connection.prepare(
+            "SELECT t.task_id, m.owner_pid
+             FROM tasks t JOIN r7_task_meta m ON m.task_id = t.task_id
+             WHERE t.state IN ('accepted','working','waiting')",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
     pub fn create_r7_task(&self, record: &TaskRecord) -> Result<(), RegistryError> {
         self.connection.execute(
             "INSERT INTO r7_tasks
@@ -1001,7 +1201,8 @@ impl Registry {
         let Some((mut record, session_key)) = record else {
             return Ok(None);
         };
-        // native_session_id не дублируется в tasks; берём из sessions по identity.
+        // native_session_id не дублируется в tasks; при отсутствии/ошибке
+        // identity fail closed, не подставляем пустую сессию.
         record.task.session_ref = self
             .connection
             .query_row(
@@ -1031,7 +1232,11 @@ impl Registry {
                     })
                 },
             )
-            .unwrap_or(record.task.session_ref.clone());
+            .map_err(|error| {
+                RegistryError::SchemaInvalid(format!(
+                    "Task {task_id}: identity сессии не найдена: {error}"
+                ))
+            })?;
         Ok(Some(record))
     }
 
@@ -1070,7 +1275,7 @@ impl Registry {
     pub fn list_r7_tasks(&self, limit: u32) -> Result<Vec<TaskRecord>, RegistryError> {
         let ids = {
             let mut statement = self.connection.prepare(
-                "SELECT task_id FROM r7_tasks ORDER BY created_at DESC, task_id LIMIT ?1",
+                "SELECT task_id FROM r7_tasks WHERE task_id IN (SELECT task_id FROM r7_task_meta) ORDER BY created_at DESC, task_id LIMIT ?1",
             )?;
             let rows = statement.query_map(params![i64::from(limit.clamp(1, 200))], |row| {
                 row.get::<_, String>(0)

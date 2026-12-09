@@ -1,11 +1,13 @@
 //! R7 headless integration: one user request per Task, scoped replay, tools,
 //! approvals and deny/revoke behavior through the real loopback API.
-#![cfg(unix)]
 
 use harnessport_core::api::{CoreState, WatchBinding, build_router};
 use harnessport_core::grants::{Grant, GrantScope, GrantStore};
 use harnessport_core::registry::Registry;
-use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, SessionRef};
+use harnessport_protocol::identity::{
+    EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
+    HostOs, SessionRef,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +21,14 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
+        #[cfg(windows)]
+        let base = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".harnessport-r7-tests");
+        #[cfg(not(windows))]
+        let base = std::env::temp_dir();
+        let path = base.join(format!(
             "harnessport-r7-api-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -28,9 +37,19 @@ impl TempDir {
                 .as_nanos(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&path).expect("tmp");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        #[cfg(windows)]
+        {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("tmp parent");
+            }
+            harnessport_core::win_acl::ensure_secure_dir(&path).expect("secure dir");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&path).expect("tmp");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
         Self(path)
     }
 }
@@ -52,6 +71,21 @@ fn session() -> SessionRef {
     }
 }
 
+fn environment_scope(permission: &str) -> Grant {
+    Grant {
+        id: format!("r7-env-{permission}"),
+        permission: permission.to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: None,
+            engine_id: None,
+            session_ref: None,
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(120),
+    }
+}
+
 fn scope(permission: &str) -> Grant {
     Grant {
         id: format!("r7-{permission}"),
@@ -67,27 +101,34 @@ fn scope(permission: &str) -> Grant {
     }
 }
 
-fn manifest(dir: &std::path::Path, send: bool) -> PathBuf {
+fn manifest(
+    dir: &std::path::Path,
+    send: bool,
+    accepted_only: bool,
+    counter: Option<&std::path::Path>,
+) -> PathBuf {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r7-adapter.mjs");
-    let entry = if send {
-        serde_json::to_string(&fixture.display().to_string()).expect("json")
-    } else {
-        let wrapper = dir.join("no-send-wrapper.mjs");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "process.env.R7_FIXTURE_SEND = '0';\nawait import({});\n",
-                serde_json::to_string(&format!(
-                    "file:///{}",
-                    fixture.display().to_string().replace('\\', "/")
-                ))
-                .expect("json")
-            ),
-        )
-        .expect("wrapper");
-        serde_json::to_string(&wrapper.display().to_string()).expect("json")
-    };
+    let wrapper = dir.join("mode-wrapper.mjs");
+    let counter = counter
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    std::fs::write(
+        &wrapper,
+        format!(
+            "process.env.R7_FIXTURE_SEND = '{}';\nprocess.env.R7_FIXTURE_ACCEPTED_ONLY = '{}';\nprocess.env.R7_SEND_COUNTER = {};\nawait import({});\n",
+            if send { "1" } else { "0" },
+            if accepted_only { "1" } else { "0" },
+            serde_json::to_string(&counter).expect("json"),
+            serde_json::to_string(&format!(
+                "file:///{}",
+                fixture.display().to_string().replace('\\', "/")
+            ))
+            .expect("json")
+        ),
+    )
+    .expect("wrapper");
+    let entry = serde_json::to_string(&wrapper.display().to_string()).expect("json");
     let path = dir.join("manifest.json");
     std::fs::write(
         &path,
@@ -99,19 +140,34 @@ fn manifest(dir: &std::path::Path, send: bool) -> PathBuf {
     path
 }
 
-async fn start_with(
+async fn start_custom(
     dir: &std::path::Path,
     grants: GrantStore,
     send: bool,
+    accepted_only: bool,
+    counter: Option<&std::path::Path>,
 ) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
     let state = CoreState::new(dir).expect("state");
-    state.set_watch_binding(Some(WatchBinding {
-        manifest: manifest(dir, send),
+    let binding = WatchBinding {
+        manifest: manifest(dir, send, accepted_only, counter),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
-    }));
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
     state.set_r7_grants(grants);
+    state.set_r7_mcp_server(PathBuf::from(env!("CARGO_BIN_EXE_harnessport-mcp-echo")));
+    state.enable_r7_fixture_approvals();
+    state.recover_r7_tasks().expect("recover");
+    state.discover_r7().await.expect("discovery");
     let registry = state.registry.clone();
     let token = std::fs::read_to_string(dir.join("api-token"))
         .expect("token")
@@ -124,6 +180,14 @@ async fn start_with(
         let _ = axum::serve(listener, router).await;
     });
     (address, token, registry)
+}
+
+async fn start_with(
+    dir: &std::path::Path,
+    grants: GrantStore,
+    send: bool,
+) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
+    start_custom(dir, grants, send, false, None).await
 }
 
 async fn start(dir: &std::path::Path, grants: GrantStore) -> (SocketAddr, String) {
@@ -164,10 +228,15 @@ fn body(response: &str) -> &str {
 async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
     let dir = TempDir::new();
     let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
         scope("session.send"),
         scope("session.read"),
+        scope("session.watch"),
+        scope("task.read"),
+        scope("task.cancel"),
         scope("tool.provide"),
         scope("tool.observe"),
+        scope("tool.approve"),
     ]);
     let (address, token) = start(&dir.0, grants).await;
     let task_body = format!(
@@ -225,7 +294,42 @@ async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
     )
     .await;
     assert!(history.starts_with("HTTP/1.1 200"), "{history}");
-    assert!(body(&history).contains("NOT_FORWARDED"), "{history}");
+    assert!(body(&history).contains("fixture answer"), "{history}");
+    assert!(body(&history).contains("\"persisted\":false"), "{history}");
+
+    let attach = post(
+        address,
+        "/v1/sessions/attach",
+        &token,
+        &format!(
+            r#"{{"session_ref":{}}}"#,
+            serde_json::to_string(&session()).expect("json")
+        ),
+    )
+    .await;
+    assert!(attach.starts_with("HTTP/1.1 200"), "{attach}");
+    let attachment_id =
+        serde_json::from_str::<serde_json::Value>(body(&attach)).expect("json")["attachment_id"]
+            .as_str()
+            .expect("attachment id")
+            .to_string();
+    let poll = post(
+        address,
+        &format!("/v1/sessions/{attachment_id}/poll"),
+        &token,
+        r#"{"max_events":10}"#,
+    )
+    .await;
+    assert!(poll.starts_with("HTTP/1.1 200"), "{poll}");
+    assert!(body(&poll).contains("events"), "{poll}");
+    let detach = post(
+        address,
+        &format!("/v1/sessions/{attachment_id}/detach"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert!(detach.starts_with("HTTP/1.1 200"), "{detach}");
 
     let tools = request(address, &get("/v1/tools", &token)).await;
     assert!(body(&tools).contains("\"echo\""), "{tools}");
@@ -268,7 +372,7 @@ async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
     assert!(after.starts_with("HTTP/1.1 404"), "{after}");
 
     let approval_body = format!(
-        r#"{{"kind":"approval","session_ref":{},"action":"bash","options":["once","deny"]}}"#,
+        r#"{{"kind":"approval","session_ref":{},"action":"bash","options":["allow","deny"]}}"#,
         serde_json::to_string(&session()).expect("json")
     );
     let approval = post(address, "/v1/approvals", &token, &approval_body).await;
@@ -318,7 +422,11 @@ async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
 #[tokio::test]
 async fn r7_denies_without_grants_and_requires_send_capability() {
     let dir = TempDir::new();
-    let (address, token) = start(&dir.0, GrantStore::new()).await;
+    let (address, token) = start(
+        &dir.0,
+        GrantStore::from(vec![environment_scope("session.read")]),
+    )
+    .await;
     let body = format!(
         r#"{{"session_ref":{},"request_id":"req-denied","text":"x"}}"#,
         serde_json::to_string(&session()).expect("json")
@@ -354,8 +462,16 @@ async fn r7_denies_without_grants_and_requires_send_capability() {
 #[tokio::test]
 async fn r7_unsupported_send_is_failed_not_completed() {
     let dir = TempDir::new();
-    let (address, token, _) =
-        start_with(&dir.0, GrantStore::from(vec![scope("session.send")]), false).await;
+    let (address, token, _) = start_with(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+            scope("task.read"),
+        ]),
+        false,
+    )
+    .await;
     let task_body = format!(
         r#"{{"session_ref":{},"request_id":"req-no-send","text":"x"}}"#,
         serde_json::to_string(&session()).expect("json")
@@ -384,8 +500,15 @@ async fn r7_unsupported_send_is_failed_not_completed() {
 #[tokio::test]
 async fn r7_tasks_are_durable_and_interrupted_state_is_recovered() {
     let dir = TempDir::new();
-    let (address, token, registry) =
-        start_with(&dir.0, GrantStore::from(vec![scope("session.send")]), true).await;
+    let (address, token, registry) = start_with(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+        ]),
+        true,
+    )
+    .await;
     let task_body = format!(
         r#"{{"session_ref":{},"request_id":"req-durable","text":"persist"}}"#,
         serde_json::to_string(&session()).expect("json")
@@ -423,4 +546,291 @@ async fn r7_tasks_are_durable_and_interrupted_state_is_recovered() {
         .expect("read")
         .expect("task");
     assert_eq!(after.state, "disconnected");
+}
+
+#[tokio::test]
+async fn r7_concurrent_duplicate_sends_once_and_changed_payload_conflicts() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("send-counter.log");
+    let (address, token, _) = start_custom(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+            scope("task.read"),
+        ]),
+        true,
+        false,
+        Some(&counter),
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-concurrent","text":"one payload"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let (first, second) = tokio::join!(
+        post(address, "/v1/tasks", &token, &task_body),
+        post(address, "/v1/tasks", &token, &task_body)
+    );
+    assert!(
+        (first.starts_with("HTTP/1.1 202") && second.starts_with("HTTP/1.1 200"))
+            || (first.starts_with("HTTP/1.1 200") && second.starts_with("HTTP/1.1 202")),
+        "duplicate: {first} / {second}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        1,
+        "native send должен быть ровно один"
+    );
+    let changed = format!(
+        r#"{{"session_ref":{},"request_id":"req-concurrent","text":"changed payload"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let conflict = post(address, "/v1/tasks", &token, &changed).await;
+    assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        1,
+        "conflict не должен отправлять повторно"
+    );
+}
+
+#[tokio::test]
+async fn r7_accepted_only_is_working_not_completed() {
+    let dir = TempDir::new();
+    let (address, token, _) = start_custom(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+            scope("task.read"),
+        ]),
+        true,
+        true,
+        None,
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-accepted","text":"ack only"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(
+        value["state"], "working",
+        "accepted-only не completed: {response}"
+    );
+}
+
+#[tokio::test]
+async fn r7_task_events_require_task_read_scope() {
+    let dir = TempDir::new();
+    let (address, token, _) = start_custom(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+        ]),
+        true,
+        false,
+        None,
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-private","text":"private"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let created = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(created.starts_with("HTTP/1.1 202"), "{created}");
+    let task_id = serde_json::from_str::<serde_json::Value>(body(&created)).expect("json")["task"]
+        ["task_id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let task = request(address, &get(&format!("/v1/tasks/{task_id}"), &token)).await;
+    assert!(task.starts_with("HTTP/1.1 403"), "{task}");
+    let unfiltered = request(address, &get("/v1/events?cursor=0", &token)).await;
+    assert!(
+        !unfiltered.contains(&task_id),
+        "unfiltered replay утёк Task: {unfiltered}"
+    );
+    let filtered = request(
+        address,
+        &get(&format!("/v1/events?cursor=0&task_id={task_id}"), &token),
+    )
+    .await;
+    assert!(filtered.starts_with("HTTP/1.1 403"), "{filtered}");
+}
+
+#[tokio::test]
+async fn r7_mcp_grant_expiry_blocks_call_and_schema_is_enforced() {
+    let dir = TempDir::new();
+    let mut short = scope("tool.provide");
+    short.expires_at = SystemTime::now() + Duration::from_secs(2);
+    let (address, token) = start(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            environment_scope("tool.provide"),
+            short,
+        ]),
+    )
+    .await;
+    let provision_body = format!(
+        r#"{{"session_ref":{},"tool_id":"echo","ttl_ms":60000}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let provision = post(address, "/v1/mcp/provisions", &token, &provision_body).await;
+    assert!(provision.starts_with("HTTP/1.1 200"), "{provision}");
+    let provision_id =
+        serde_json::from_str::<serde_json::Value>(body(&provision)).expect("json")["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+    let malformed = post(
+        address,
+        &format!("/v1/mcp/provisions/{provision_id}/call"),
+        &token,
+        r#"{"arguments":{"text":"x","extra":1}}"#,
+    )
+    .await;
+    assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let expired = post(
+        address,
+        &format!("/v1/mcp/provisions/{provision_id}/call"),
+        &token,
+        r#"{"arguments":{"text":"x"}}"#,
+    )
+    .await;
+    assert!(expired.starts_with("HTTP/1.1 403"), "{expired}");
+}
+
+#[tokio::test]
+async fn r7_recovery_skips_live_owner_and_recovers_dead_owner_after_reopen() {
+    let dir = TempDir::new();
+    let (address, token, _) = start_with(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+            scope("task.read"),
+        ]),
+        true,
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-recover","text":"recover"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    let task_id = serde_json::from_str::<serde_json::Value>(body(&response)).expect("json")["task"]
+        ["task_id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    // Имитируем закрытый процесс-владелец: рабочий state + мёртвый pid.
+    let database = dir.0.join("registry.sqlite");
+    let connection = rusqlite::Connection::open(&database).expect("sqlite");
+    connection
+        .execute(
+            "UPDATE tasks SET state = 'working' WHERE task_id = ?1",
+            rusqlite::params![task_id],
+        )
+        .expect("task working");
+    connection
+        .execute(
+            "UPDATE r7_task_meta SET owner_pid = 999999 WHERE task_id = ?1",
+            rusqlite::params![task_id],
+        )
+        .expect("owner");
+    drop(connection);
+    // Новый Core-процесс на том же состоянии (реальный повторный open).
+    let reopened = CoreState::new(&dir.0).expect("reopen");
+    let recovered = reopened.recover_r7_tasks().expect("recover");
+    assert_eq!(recovered, 1);
+    let record = reopened
+        .registry
+        .lock()
+        .expect("registry")
+        .get_r7_task(&task_id)
+        .expect("read")
+        .expect("task");
+    assert_eq!(record.state, "disconnected");
+}
+
+#[tokio::test]
+async fn r7_mcp_revoke_removes_handle_and_restore_does_not_revive_it() {
+    let dir = TempDir::new();
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        environment_scope("tool.provide"),
+    ]);
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest: manifest(&dir.0, true, false, None),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+    state.set_r7_grants(grants.clone());
+    state.set_r7_mcp_server(PathBuf::from(env!("CARGO_BIN_EXE_harnessport-mcp-echo")));
+    state.discover_r7().await.expect("discovery");
+    let config = state.r7_config_handle();
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let provision_body = format!(
+        r#"{{"session_ref":{},"tool_id":"echo","ttl_ms":60000}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let provision = post(address, "/v1/mcp/provisions", &token, &provision_body).await;
+    assert!(provision.starts_with("HTTP/1.1 200"), "{provision}");
+    let id = serde_json::from_str::<serde_json::Value>(body(&provision)).expect("json")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    config.lock().expect("config").grants = GrantStore::new();
+    let revoked = post(
+        address,
+        &format!("/v1/mcp/provisions/{id}/call"),
+        &token,
+        r#"{"arguments":{"text":"x"}}"#,
+    )
+    .await;
+    assert!(revoked.starts_with("HTTP/1.1 403"), "{revoked}");
+    config.lock().expect("config").grants = grants;
+    let restored = post(
+        address,
+        &format!("/v1/mcp/provisions/{id}/call"),
+        &token,
+        r#"{"arguments":{"text":"x"}}"#,
+    )
+    .await;
+    assert!(
+        restored.starts_with("HTTP/1.1 404"),
+        "restore не должен оживлять старый handle: {restored}"
+    );
 }

@@ -41,7 +41,7 @@ const DEFAULT_ROOTS = [REPO]
 const ARGS = process.argv.slice(2).filter(arg => arg !== '--ocr')
 const WITH_OCR = process.argv.includes('--ocr')
 const roots = ARGS.length > 0 ? ARGS : DEFAULT_ROOTS
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64', 'target'])
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.dsh', 'chrome', 'chrome-linux64'])
 const MAX_BYTES = 8 * 1024 * 1024
 
 // Файлы, которые обход не взял: они остаются непроверенными, и скан обязан
@@ -56,7 +56,10 @@ function walk(dir, out = []) {
   }
   for (const entry of entries) {
     if (entry.isDirectory()) {
+      // Исключение target/ — только build-каталог корня репозитория. Вложенный
+      // target (например, fixture) обязан сканироваться.
       if (SKIP_DIRS.has(entry.name)) continue
+      if (entry.name === 'target' && dir === REPO) continue
       walk(join(dir, entry.name), out)
       continue
     }
