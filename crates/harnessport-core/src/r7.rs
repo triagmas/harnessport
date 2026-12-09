@@ -432,6 +432,10 @@ async fn create_task(
             return fail(PortError::new(ErrorCode::EngineError, error.to_string()));
         }
         if let Err(error) = registry.create_r7_task(&record) {
+            // Гонка двух одинаковых requestId: победитель уже создал Task.
+            if let Ok(Some(existing)) = registry.get_r7_task(&record.task.task_id) {
+                return (StatusCode::OK, Json(existing)).into_response();
+            }
             return fail(PortError::new(ErrorCode::EngineError, error.to_string()));
         }
     }
