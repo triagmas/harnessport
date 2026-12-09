@@ -67,13 +67,13 @@
 
 ## Verification
 
-Code SHA **`PENDING`** (Windows gate `F:\_tmp\r7review3win-final.log`).
+Code SHA **`acb0354`** (Windows gate `F:\_tmp\r7review3win-final.log`).
 
 - Linux `cargo test --workspace`: **278 passed, 0 failed**.
-- Windows `cargo test --workspace`: **PENDING**.
+- Windows `cargo test --workspace`: **222 passed, 0 failed**.
 - Linux clippy `-D warnings`, fmt check: 0.
 - Linux Node adapters + scanner: **84/84**; catalog **8/8**; OCR clean.
-- Windows Node: expected 81/0 + 2 skip (recorded after final gate).
+- Windows Node: **81 passed, 0 failed, 2 skipped**.
 - Shipped daemon E2E now asserts the attach poll contains actual `events` and
   `session_ref`, not only HTTP 200. The kill→restart interruption still uses a
   timed 3 s fixture delay rather than an explicit after-dispatch handshake; this
