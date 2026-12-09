@@ -834,6 +834,18 @@ impl ProcessAdapter {
                 return Err(error);
             }
         };
+        // Авторизация могла истечь, пока IPC-ответ шёл обратно: не выдаём
+        // ни одного буферизованного события после фактического deadline/grant.
+        if Instant::now() >= binding.expires_at {
+            self.discard_attachment(attachment_id).await;
+            return Err(PortError::permission_required(
+                "attach lease истёк во время IPC; события не выданы",
+            ));
+        }
+        if let Err(error) = self.attach_allowed(&binding.session, &binding.mode) {
+            self.discard_attachment(attachment_id).await;
+            return Err(error);
+        }
         let Some(events) = value.get("events").and_then(|v| v.as_array()) else {
             self.discard_attachment(attachment_id).await;
             return Err(PortError::new(

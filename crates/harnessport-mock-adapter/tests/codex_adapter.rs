@@ -831,3 +831,75 @@ async fn opencode_policy_revoke_restore_without_poll_invalidates_attachment() {
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn opencode_post_ipc_expiry_denies_buffered_batch_without_events() {
+    let dir = unique("opencode-delayed-ipc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fixture =
+        repo().join("crates/harnessport-mock-adapter/tests/fixtures/delayed-attach-adapter.mjs");
+    let wrapper = dir.join("wrapper.mjs");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "process.env.HARNESSPORT_TEST_NEXT_DELAY_MS = '500';\nawait import({});\n",
+            serde_json::to_string(&format!(
+                "file:///{}",
+                fixture.display().to_string().replace('\\', "/")
+            ))
+            .unwrap()
+        ),
+    )
+    .unwrap();
+    let manifest = dir.join("manifest.json");
+    std::fs::write(&manifest, r#"{"id":"harnessport-delayed-attach","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.attach"]),
+            GrantStore::from(vec![grant_env("session.watch", "env-opencode")]),
+        );
+    let session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-opencode").unwrap(),
+            engine_id: "opencode".to_string(),
+            installation_id: "opencode-install".to_string(),
+        },
+        native_session_id: "ses_live".to_string(),
+        project_id: None,
+    };
+    // grant короче IPC-задержки: attach успевает, poll стартует валидным, ответ приходит после expiry.
+    let grant = Grant {
+        id: "short-watch".to_string(),
+        permission: "session.watch".to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new("env-opencode").unwrap(),
+            installation_id: Some("opencode-install".to_string()),
+            engine_id: Some("opencode".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_millis(500),
+    };
+    adapter = adapter
+        .replace_policy(caps(&["session.attach"]), GrantStore::from(vec![grant]))
+        .await;
+    let attachment = adapter.attach_session(session, "observe").await.unwrap();
+    let id = attachment
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let batch = adapter.next_attach_events(&id, 10).await;
+    assert!(
+        matches!(batch, Err(e) if e.code == ErrorCode::PermissionRequired),
+        "поздний IPC-ответ обязан быть отклонён без событий"
+    );
+    let after = adapter.next_attach_events(&id, 10).await;
+    assert!(matches!(after, Err(e) if e.code == ErrorCode::PermissionRequired));
+    adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
