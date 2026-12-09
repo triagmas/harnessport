@@ -24,6 +24,7 @@ use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, Sessi
 use harnessport_runtimes::RuntimeInventory;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1172,18 +1173,80 @@ async fn events(
         replay.retain(|event| r7_event_allowed(&state, event));
     }
     let cursor = window_cursor;
+    let last_delivered = query.cursor;
+    let generation = state.r7_config.lock().expect("r7 config").generation;
     drop(log);
 
-    let mut frames: Vec<Result<SseEvent, std::convert::Infallible>> = replay
-        .into_iter()
-        .map(|event| Ok(event_frame(event)))
-        .collect();
-    frames.push(Ok(SseEvent::default()
-        .event("cursor")
-        .data(json!({ "cursor": cursor, "gap": gap }).to_string())));
-    Sse::new(futures_util::stream::iter(frames))
+    let queued: VecDeque<EventEnvelope> = replay.into_iter().collect();
+    let stream_state = state.clone();
+    let frames = futures_util::stream::unfold(
+        (queued, false, last_delivered),
+        move |(mut queued, finished, mut last_delivered)| {
+            let state = stream_state.clone();
+            async move {
+                if finished {
+                    return None;
+                }
+                if let Some(event) = queued.pop_front() {
+                    let protected = r7_event_requires_auth(&state, &event);
+                    if protected
+                        && (state.r7_config.lock().expect("r7 config").generation != generation
+                            || !r7_event_allowed(&state, &event))
+                    {
+                        let denial = SseEvent::default().event("gap").data(
+                            json!({
+                                "cursor": last_delivered,
+                                "gap": true,
+                                "denied": true,
+                                "reason": "authorization/policy changed before frame delivery"
+                            })
+                            .to_string(),
+                        );
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(denial),
+                            (queued, true, last_delivered),
+                        ));
+                    }
+                    last_delivered = event.sequence;
+                    let frame = event_frame(event);
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(frame),
+                        (queued, false, last_delivered),
+                    ));
+                }
+                let cursor_frame = SseEvent::default().event("cursor").data(
+                    json!({ "cursor": cursor, "gap": gap, "cursor_after_denied": false })
+                        .to_string(),
+                );
+                Some((
+                    Ok::<_, std::convert::Infallible>(cursor_frame),
+                    (queued, true, last_delivered),
+                ))
+            }
+        },
+    );
+    Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+fn r7_event_requires_auth(state: &CoreState, event: &EventEnvelope) -> bool {
+    match &event.payload {
+        EventPayload::Approval { .. } | EventPayload::Question { .. } => true,
+        EventPayload::Task { .. } => event
+            .task_id
+            .as_deref()
+            .map(|task| {
+                state
+                    .registry
+                    .lock()
+                    .expect("registry")
+                    .is_r7_task(task)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn r7_event_allowed(state: &CoreState, event: &EventEnvelope) -> bool {

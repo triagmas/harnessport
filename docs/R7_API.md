@@ -118,7 +118,9 @@ poll can write after detach. Expiry/policy cleanup runs without polling.
 
 Lease is `min(ttl_ms, grant expiry)` with a monotonic deadline. Provisioning
 reserves one of 16 slots before spawn and validates grant/binding/policy after
-the `initialize`/`tools/list` handshake. Revoke/restore does not revive an old
+the `initialize`/`tools/list` handshake. GET/list use the same validity predicate
+as call (deadline, generation, grant, binding), so a revoked/restored old handle
+is not reported as active while the reaper is pending. Revoke/restore does not revive an old
 handle; `unprovide` removes the entry first, then serializes cleanup and kills the
 child. Calls are single-flight per provision, the whole IPC operation has one 5 s
 timeout, frames are capped at 64 KiB, JSON-RPC envelope/correlation and the
@@ -163,9 +165,11 @@ native MCP install in any agent profile; native MCP remains **NOT VERIFIED**.
 
 ## Schema
 
-Schema **v8**. `r7_tasks` and `r7_task_meta` (unique `request_key`, fingerprint,
-owner PID/start marker) are verified before the version stamp; older schemas are
-migrated compatibly and COMMIT failures roll back.
+Schema **v8**. `r7_tasks` and `r7_task_meta` (fingerprint, owner PID/start marker,
+timestamps) are verified before the version stamp. The unique request key is
+checked through the actual nonpartial unique index whose columns are exactly
+`request_key`, not a SQL substring. Older schemas migrate compatibly and COMMIT
+failures roll back.
 
 ## Errors and scope
 

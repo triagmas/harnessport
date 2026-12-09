@@ -228,6 +228,13 @@ impl Provision {
     }
 }
 
+fn provision_valid(state: &CoreState, provision: &Provision) -> bool {
+    provision.deadline > Instant::now()
+        && policy_generation(state) == provision.generation
+        && state.r7_grant_allows("tool.provide", &provision.scope)
+        && state.r7_binding_for(&provision.session_ref).is_some()
+}
+
 #[derive(Debug)]
 struct Provision {
     id: String,
@@ -343,9 +350,13 @@ impl CoreState {
     /// Реальная adapter discovery: detect + listSessions для каждого
     /// operator binding. Ничего не создаёт по caller-supplied ref.
     pub async fn discover_r7(&self) -> Result<(), PortError> {
-        let (bindings, environments) = {
+        let (bindings, environments, generation) = {
             let config = self.r7_config.lock().expect("r7 config");
-            (config.bindings.clone(), config.environments.clone())
+            (
+                config.bindings.clone(),
+                config.environments.clone(),
+                config.generation,
+            )
         };
         {
             let registry = self.registry_handle();
@@ -462,6 +473,11 @@ impl CoreState {
                 capabilities,
                 sessions,
             });
+        }
+        if policy_generation(self) != generation {
+            return Err(PortError::permission_required(
+                "policy discovery изменился до публикации результата",
+            ));
         }
         self.r7.lock().expect("r7 state").discovered = discovered;
         Ok(())
@@ -793,6 +809,30 @@ fn grant_live(state: &CoreState, grant: &Grant) -> bool {
     grant.expires_at > SystemTime::now() && state.r7_grant_allows(&grant.permission, &grant.scope)
 }
 
+fn policy_generation(state: &CoreState) -> u64 {
+    state.r7_config.lock().expect("r7 config").generation
+}
+
+fn same_binding(left: &WatchBinding, right: &WatchBinding) -> bool {
+    left.manifest == right.manifest
+        && left.environment_id == right.environment_id
+        && left.installation_id == right.installation_id
+        && left.engine_id == right.engine_id
+}
+
+fn binding_still_current(state: &CoreState, session: &SessionRef, binding: &WatchBinding) -> bool {
+    state
+        .r7_binding_for(session)
+        .map(|current| same_binding(&current, binding))
+        .unwrap_or(false)
+}
+
+fn approval_scope(session: &SessionRef, task_id: Option<&String>) -> GrantScope {
+    let mut scope = session_scope(session);
+    scope.task_id = task_id.cloned();
+    scope
+}
+
 fn task_scope(record: &TaskRecord) -> GrantScope {
     let mut scope = session_scope(&record.task.session_ref);
     scope.task_id = Some(record.task.task_id.clone());
@@ -848,6 +888,7 @@ async fn create_task(
         Ok(grant) => grant,
         Err(error) => return fail_adapter(error),
     };
+    let generation = policy_generation(&state);
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -968,9 +1009,12 @@ async fn create_task(
             };
         }
     };
-    if !grant_live(&state, &grant) || state.r7_binding_for(&body.session_ref).is_none() {
+    if !grant_live(&state, &grant)
+        || !binding_still_current(&state, &body.session_ref, &binding)
+        || policy_generation(&state) != generation
+    {
         adapter.shutdown().await;
-        let error = PortError::permission_required("grant/binding истёк после detect");
+        let error = PortError::permission_required("grant/binding/policy истёк после detect");
         let _ = fail_task_transition(&state, &record.task, &error);
         return fail_adapter(error);
     }
@@ -1040,9 +1084,12 @@ async fn create_task(
         )
         .await;
     adapter.shutdown().await;
-    if !grant_live(&state, &grant) || state.r7_binding_for(&body.session_ref).is_none() {
+    if !grant_live(&state, &grant)
+        || !binding_still_current(&state, &body.session_ref, &binding)
+        || policy_generation(&state) != generation
+    {
         let error = PortError::permission_required(
-            "grant/binding истёк во время send; исход не выдан как успех",
+            "grant/binding/policy истёк во время send; исход не выдан как успех",
         );
         let _ = finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None);
         return fail_adapter(error);
@@ -1050,13 +1097,10 @@ async fn create_task(
     match sent {
         Ok(value) => {
             let safe = sanitize_send_result(&value, &body.request_id);
-            let correlated =
-                value.get("requestId").and_then(Value::as_str) == Some(body.request_id.as_str());
-            let accepted_false = value.get("accepted").and_then(Value::as_bool) == Some(false);
-            if !correlated || accepted_false {
+            if validate_send_correlation(&body.session_ref, &body.request_id, &value).is_err() {
                 let error = PortError::new(
                     ErrorCode::NotVerified,
-                    "адаптер не подтвердил correlation requestId/accept",
+                    "адаптер не подтвердил полную correlation request/SessionRef",
                 );
                 return match finish_task(
                     &state,
@@ -1111,6 +1155,38 @@ async fn create_task(
             }
         }
     }
+}
+
+fn validate_send_correlation(
+    requested: &SessionRef,
+    request_id: &str,
+    value: &Value,
+) -> Result<(), PortError> {
+    if value.get("requestId").and_then(Value::as_str) != Some(request_id)
+        || value.get("accepted").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "adapter response: requestId/accepted:true не подтверждены",
+        ));
+    }
+    let Some(returned) = value
+        .get("session_ref")
+        .cloned()
+        .and_then(|item| serde_json::from_value::<SessionRef>(item).ok())
+    else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "adapter response: отсутствует полный SessionRef",
+        ));
+    };
+    if &returned != requested || returned.validate().is_err() {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "adapter response: foreign/malformed SessionRef",
+        ));
+    }
+    Ok(())
 }
 
 fn terminal_state(value: &Value) -> Option<&'static str> {
@@ -1267,6 +1343,7 @@ async fn session_history(
         Ok(grant) => grant,
         Err(error) => return fail_adapter(error),
     };
+    let generation = policy_generation(&state);
     let mut adapter = match state
         .start_adapter_from_manifest_path(&binding.manifest)
         .await
@@ -1282,6 +1359,8 @@ async fn session_history(
         }
     };
     if !grant_live(&state, &grant)
+        || !binding_still_current(&state, &body.session_ref, &binding)
+        || policy_generation(&state) != generation
         || !capabilities
             .iter()
             .any(|capability| capability.name == "session.read" && capability.supported)
@@ -1297,9 +1376,12 @@ async fn session_history(
     );
     let result = adapter.get_history(body.session_ref.clone()).await;
     adapter.shutdown().await;
-    if !grant_live(&state, &grant) {
+    if !grant_live(&state, &grant)
+        || !binding_still_current(&state, &body.session_ref, &binding)
+        || policy_generation(&state) != generation
+    {
         return fail(PortError::permission_required(
-            "grant истёк во время history; результат не выдан",
+            "grant/binding/policy истёк во время history; результат не выдан",
         ));
     }
     let value = match result {
@@ -1594,7 +1676,8 @@ async fn poll_attachment(
         ));
     }
     let mut adapter = adapter.lock().await;
-    // Между clone handle и lock слот мог быть удалён/detach-нут.
+    // Между clone handle и lock слот мог быть удалён/detach-нут, а политика —
+    // заменена; проверяем это уже после ожидания lock, до IPC.
     let still_owned = state
         .r7_attachments
         .lock()
@@ -1604,6 +1687,21 @@ async fn poll_attachment(
         .unwrap_or(false);
     if !still_owned {
         return fail(PortError::new(ErrorCode::NotFound, "attachment уже удалён"));
+    }
+    if !grant_live(&state, &grant)
+        || state.r7_binding_for(&session_ref).is_none()
+        || state.r7_config.lock().expect("r7 config").generation != generation
+    {
+        let _ = adapter.detach_attachment(&adapter_id).await;
+        adapter.shutdown().await;
+        state
+            .r7_attachments
+            .lock()
+            .expect("attachments")
+            .remove(&http_handle);
+        return fail(PortError::permission_required(
+            "grant/policy истёк после ожидания attachment lock",
+        ));
     }
     let result = adapter
         .next_attach_events(&adapter_id, body.max_events.unwrap_or(100).clamp(1, 100))
@@ -1685,6 +1783,15 @@ async fn poll_attachment(
                     .remove(&http_handle);
                 let _ = adapter.detach_attachment(&adapter_id).await;
                 adapter.shutdown().await;
+            }
+            // После shutdown/await authorization может истечь: буфер не отдаём.
+            if !grant_live(&state, &grant)
+                || state.r7_binding_for(&session_ref).is_none()
+                || state.r7_config.lock().expect("r7 config").generation != generation
+            {
+                return fail(PortError::permission_required(
+                    "grant/policy истёк во время terminal cleanup; события не выданы",
+                ));
             }
             Json(value).into_response()
         }
@@ -1844,7 +1951,12 @@ async fn list_approvals(
         .approvals
         .values()
         .filter(|item| item.kind == "approval")
-        .filter(|item| state.r7_grant_allows("tool.observe", &session_scope(&item.session_ref)))
+        .filter(|item| {
+            state.r7_grant_allows(
+                "tool.observe",
+                &approval_scope(&item.session_ref, item.task_id.as_ref()),
+            )
+        })
         .filter(|item| {
             query
                 .session_id
@@ -1870,7 +1982,12 @@ async fn list_questions(
         .approvals
         .values()
         .filter(|item| item.kind == "question")
-        .filter(|item| state.r7_grant_allows("tool.observe", &session_scope(&item.session_ref)))
+        .filter(|item| {
+            state.r7_grant_allows(
+                "tool.observe",
+                &approval_scope(&item.session_ref, item.task_id.as_ref()),
+            )
+        })
         .filter(|item| {
             query
                 .session_id
@@ -1978,9 +2095,12 @@ async fn seed_approval(
     if body.options.to_string().len() > 8 * 1024 {
         return fail(PortError::invalid_input("options слишком большие"));
     }
-    if !state.r7_grant_allows("tool.observe", &session_scope(&body.session_ref)) {
+    if !state.r7_grant_allows(
+        "tool.observe",
+        &approval_scope(&body.session_ref, body.task_id.as_ref()),
+    ) {
         return fail(PortError::permission_required(
-            "нет scoped grant tool.observe для этой сессии",
+            "нет scoped grant tool.observe для этой сессии/task",
         ));
     }
     let id = {
@@ -2070,9 +2190,12 @@ fn resolve_inner(state: &CoreState, id: &str, kind: &str, body: ResolveRequest) 
     if item.state != "pending" {
         return fail(PortError::new(ErrorCode::Conflict, "уже resolved"));
     }
-    if !state.r7_grant_allows("tool.approve", &session_scope(&item.session_ref)) {
+    if !state.r7_grant_allows(
+        "tool.approve",
+        &approval_scope(&item.session_ref, item.task_id.as_ref()),
+    ) {
         return fail(PortError::permission_required(
-            "нет scoped grant tool.approve",
+            "нет scoped grant tool.approve для сессии/task",
         ));
     }
     let options = item.options.as_array().cloned().unwrap_or_default();
@@ -2100,7 +2223,7 @@ fn resolve_inner(state: &CoreState, id: &str, kind: &str, body: ResolveRequest) 
     item.decision = Some(body.decision.clone());
     item.answer = body.answer.clone();
     item.native_applied = false;
-    let event = EventEnvelope::new(
+    let mut event = EventEnvelope::new(
         item.session_ref.installation.environment_id.clone(),
         if kind == "approval" {
             EventPayload::Approval {
@@ -2114,6 +2237,9 @@ fn resolve_inner(state: &CoreState, id: &str, kind: &str, body: ResolveRequest) 
         },
     )
     .with_session(item.session_ref.clone());
+    if let Some(task_id) = item.task_id.clone() {
+        event = event.with_task(task_id);
+    }
     let output = approval_json(item);
     drop(r7);
     let _ = state.events_handle().lock().expect("events").append(event);
@@ -2417,20 +2543,17 @@ async fn list_provisions(State(state): State<CoreState>, headers: HeaderMap) -> 
     if let Err(response) = auth(&state, &headers) {
         return response;
     }
-    let now = SystemTime::now();
     let r7 = state.r7.lock().expect("r7 state");
     let items: Vec<Value> = r7
         .provisions
         .values()
-        .filter(|provision| {
-            state.r7_grant_allows("tool.provide", &provision.scope)
-        })
+        .filter(|provision| provision_valid(&state, provision))
         .map(|provision| {
             json!({
                 "id": provision.id,
                 "tool_id": provision.tool_id,
                 "session_ref": provision.session_ref,
-                "active": now < provision.expires_at,
+                "active": true,
                 "expires_at_unix_ms": provision.expires_at.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
                 "native": "NOT_VERIFIED"
             })
@@ -2457,17 +2580,26 @@ async fn get_provision(
                 provision.scope.clone(),
                 provision.tools.clone(),
                 provision.expires_at,
+                provision.deadline,
+                provision.generation,
             )
         })
     };
-    let Some((id, tool_id, session_ref, scope, tools, expires_at)) = provision else {
+    let Some((id, tool_id, session_ref, scope, tools, expires_at, deadline, generation)) =
+        provision
+    else {
         return fail(PortError::new(ErrorCode::NotFound, "provision не найден"));
     };
-    if expires_at <= SystemTime::now() {
-        return fail(PortError::permission_required("provision истёк"));
-    }
-    if !state.r7_grant_allows("tool.provide", &scope) {
-        return fail(PortError::permission_required("grant tool.provide отозван"));
+    if expires_at <= SystemTime::now()
+        || deadline <= Instant::now()
+        || policy_generation(&state) != generation
+        || !state.r7_grant_allows("tool.provide", &scope)
+        || state.r7_binding_for(&session_ref).is_none()
+    {
+        let _ = state.r7.lock().expect("r7 state").provisions.remove(&id);
+        return fail(PortError::permission_required(
+            "provision/grant/policy/binding истёк или отозван",
+        ));
     }
     Json(json!({
         "id": id,
@@ -2636,4 +2768,80 @@ fn _task_states() -> [&'static str; 8] {
         TASK_UNKNOWN,
         TASK_DISCONNECTED,
     ]
+}
+
+#[cfg(test)]
+mod send_correlation_tests {
+    use super::*;
+    use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId};
+    use serde_json::json;
+
+    fn session(native: &str, project: &str) -> SessionRef {
+        SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-r7").expect("env"),
+                engine_id: "r7-fixture".to_string(),
+                installation_id: "r7-install".to_string(),
+            },
+            native_session_id: native.to_string(),
+            project_id: Some(project.to_string()),
+        }
+    }
+
+    fn response(session: Option<SessionRef>, request: &str, accepted: Value) -> Value {
+        let mut value = json!({"requestId": request, "accepted": accepted, "status": "completed"});
+        if let Some(session) = session {
+            value["session_ref"] = serde_json::to_value(session).expect("session");
+        }
+        value
+    }
+
+    #[test]
+    fn accepts_only_matching_full_identity_and_explicit_accepted_true() {
+        let requested = session("ses_r7", "proj-r7");
+        assert!(
+            validate_send_correlation(
+                &requested,
+                "req-1",
+                &response(Some(requested.clone()), "req-1", json!(true))
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_send_correlation(
+                &requested,
+                "req-1",
+                &response(Some(session("ses_other", "proj-r7")), "req-1", json!(true))
+            )
+            .is_err()
+        );
+        assert!(
+            validate_send_correlation(&requested, "req-1", &response(None, "req-1", json!(true)))
+                .is_err()
+        );
+        assert!(
+            validate_send_correlation(
+                &requested,
+                "req-1",
+                &response(Some(requested.clone()), "req-1", json!(false))
+            )
+            .is_err()
+        );
+        assert!(
+            validate_send_correlation(
+                &requested,
+                "req-1",
+                &response(Some(requested.clone()), "req-1", Value::Null)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_send_correlation(
+                &requested,
+                "req-1",
+                &response(Some(requested.clone()), "req-other", json!(true))
+            )
+            .is_err()
+        );
+    }
 }

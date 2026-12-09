@@ -106,6 +106,7 @@ fn manifest(
     send: bool,
     accepted_only: bool,
     counter: Option<&std::path::Path>,
+    bad_send: Option<&str>,
 ) -> PathBuf {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r7-adapter.mjs");
@@ -116,9 +117,10 @@ fn manifest(
     std::fs::write(
         &wrapper,
         format!(
-            "process.env.R7_FIXTURE_SEND = '{}';\nprocess.env.R7_FIXTURE_ACCEPTED_ONLY = '{}';\nprocess.env.R7_SEND_COUNTER = {};\nawait import({});\n",
+            "process.env.R7_FIXTURE_SEND = '{}';\nprocess.env.R7_FIXTURE_ACCEPTED_ONLY = '{}';\nprocess.env.R7_FIXTURE_BAD_SESSION = '{}';\nprocess.env.R7_SEND_COUNTER = {};\nawait import({});\n",
             if send { "1" } else { "0" },
             if accepted_only { "1" } else { "0" },
+            bad_send.unwrap_or(""),
             serde_json::to_string(&counter).expect("json"),
             serde_json::to_string(&format!(
                 "file:///{}",
@@ -140,16 +142,18 @@ fn manifest(
     path
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_custom(
     dir: &std::path::Path,
     grants: GrantStore,
     send: bool,
     accepted_only: bool,
     counter: Option<&std::path::Path>,
+    bad_send: Option<&str>,
 ) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
     let state = CoreState::new(dir).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(dir, send, accepted_only, counter),
+        manifest: manifest(dir, send, accepted_only, counter, bad_send),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -187,7 +191,7 @@ async fn start_with(
     grants: GrantStore,
     send: bool,
 ) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
-    start_custom(dir, grants, send, false, None).await
+    start_custom(dir, grants, send, false, None, None).await
 }
 
 async fn start(dir: &std::path::Path, grants: GrantStore) -> (SocketAddr, String) {
@@ -271,11 +275,7 @@ async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
     assert!(single.starts_with("HTTP/1.1 200"), "{single}");
     assert!(body(&single).contains("\"completed\""), "{single}");
 
-    let events = request(
-        address,
-        &get(&format!("/v1/events?cursor=0&task_id={task_id}"), &token),
-    )
-    .await;
+    let events = request(address, &get("/v1/events?cursor=0", &token)).await;
     assert!(events.starts_with("HTTP/1.1 200"), "{events}");
     assert!(
         events.contains(&task_id),
@@ -562,6 +562,7 @@ async fn r7_concurrent_duplicate_sends_once_and_changed_payload_conflicts() {
         true,
         false,
         Some(&counter),
+        None,
     )
     .await;
     let task_body = format!(
@@ -612,6 +613,7 @@ async fn r7_accepted_only_is_working_not_completed() {
         true,
         true,
         None,
+        None,
     )
     .await;
     let task_body = format!(
@@ -638,6 +640,7 @@ async fn r7_task_events_require_task_read_scope() {
         ]),
         true,
         false,
+        None,
         None,
     )
     .await;
@@ -774,7 +777,7 @@ async fn r7_mcp_revoke_removes_handle_and_restore_does_not_revive_it() {
     ]);
     let state = CoreState::new(&dir.0).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(&dir.0, true, false, None),
+        manifest: manifest(&dir.0, true, false, None, None),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -815,6 +818,11 @@ async fn r7_mcp_revoke_removes_handle_and_restore_does_not_revive_it() {
     control.set_r7_grants(GrantStore::new());
     // Revoke→restore без промежуточного вызова: старый handle не оживает.
     control.set_r7_grants(grants);
+    let metadata = request(address, &get(&format!("/v1/mcp/provisions/{id}"), &token)).await;
+    assert!(
+        metadata.starts_with("HTTP/1.1 403") || metadata.starts_with("HTTP/1.1 404"),
+        "GET provision не должен считать старый handle active: {metadata}"
+    );
     let restored = post(
         address,
         &format!("/v1/mcp/provisions/{id}/call"),
@@ -959,7 +967,7 @@ async fn r7_discovery_without_grant_does_not_spawn_and_fails_closed() {
     let dir = TempDir::new();
     let state = CoreState::new(&dir.0).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(&dir.0, true, false, None),
+        manifest: manifest(&dir.0, true, false, None, None),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -980,7 +988,7 @@ async fn r7_approval_replay_requires_tool_observe() {
     let dir = TempDir::new();
     let state = CoreState::new(&dir.0).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(&dir.0, true, false, None),
+        manifest: manifest(&dir.0, true, false, None, None),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -1046,7 +1054,7 @@ async fn r7_task_specific_grants_authorize_read_and_cancel() {
     let dir = TempDir::new();
     let state = CoreState::new(&dir.0).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(&dir.0, true, false, None),
+        manifest: manifest(&dir.0, true, false, None, None),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -1109,4 +1117,107 @@ async fn r7_task_specific_grants_authorize_read_and_cancel() {
         cancelled.starts_with("HTTP/1.1 409"),
         "task.cancel task-scope должен пройти permission и дать terminal conflict: {cancelled}"
     );
+    control.enable_r7_fixture_approvals();
+    let mut observe = scope("tool.observe");
+    observe.scope.task_id = Some(task_id.clone());
+    let mut approve = scope("tool.approve");
+    approve.scope.task_id = Some(task_id.clone());
+    control.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        read_for(&task_id, "task.read"),
+        read_for(&task_id, "task.cancel"),
+        observe,
+        approve,
+    ]));
+    let seeded = post(
+        address,
+        "/v1/approvals",
+        &token,
+        &format!(
+            r#"{{"kind":"approval","session_ref":{},"task_id":"{task_id}","action":"fixture","options":["allow","deny"]}}"#,
+            serde_json::to_string(&session()).expect("json")
+        ),
+    )
+    .await;
+    assert!(seeded.starts_with("HTTP/1.1 201"), "{seeded}");
+    let approval_id =
+        serde_json::from_str::<serde_json::Value>(body(&seeded)).expect("json")["item"]["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+    let resolved = post(
+        address,
+        &format!("/v1/approvals/{approval_id}/resolve"),
+        &token,
+        r#"{"decision":"allow"}"#,
+    )
+    .await;
+    assert!(resolved.starts_with("HTTP/1.1 200"), "{resolved}");
+    let scoped_events = request(
+        address,
+        &get(&format!("/v1/events?cursor=0&task_id={task_id}"), &token),
+    )
+    .await;
+    assert!(scoped_events.starts_with("HTTP/1.1 200"), "{scoped_events}");
+    assert!(
+        scoped_events.contains(&approval_id) && scoped_events.contains(&task_id),
+        "approval event должен нести task_id и проходить task-scoped tool.observe: {scoped_events}"
+    );
+    control.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        read_for(&task_id, "task.read"),
+        read_for(&task_id, "task.cancel"),
+    ]));
+    let denied_events = request(
+        address,
+        &get(&format!("/v1/events?cursor=0&task_id={task_id}"), &token),
+    )
+    .await;
+    assert!(
+        denied_events.starts_with("HTTP/1.1 403"),
+        "без tool.observe approval event не должен отдаваться: {denied_events}"
+    );
+    let approvals = request(address, &get("/v1/approvals", &token)).await;
+    assert!(
+        !approvals.contains(&approval_id),
+        "list approvals без task-scoped tool.observe утёк: {approvals}"
+    );
+}
+
+fn read_for(task_id: &str, permission: &str) -> Grant {
+    let mut grant = scope(permission);
+    grant.scope.task_id = Some(task_id.to_string());
+    grant
+}
+
+#[tokio::test]
+async fn r7_terminal_response_requires_full_matching_session_identity() {
+    for mode in ["foreign", "missing"] {
+        let dir = TempDir::new();
+        let (address, token, _) = start_custom(
+            &dir.0,
+            GrantStore::from(vec![
+                environment_scope("session.read"),
+                scope("session.send"),
+                scope("task.read"),
+            ]),
+            true,
+            false,
+            None,
+            Some(mode),
+        )
+        .await;
+        let request_body = format!(
+            r#"{{"session_ref":{},"request_id":"req-{mode}","text":"x"}}"#,
+            serde_json::to_string(&session()).expect("json")
+        );
+        let response = post(address, "/v1/tasks", &token, &request_body).await;
+        assert!(
+            response.starts_with("HTTP/1.1 502"),
+            "terminal response mode={mode} должен быть UNKNOWN: {response}"
+        );
+        let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+        assert_eq!(value["state"], "unknown", "mode={mode}: {response}");
+        assert!(value["result"].is_null(), "mode={mode}: {response}");
+    }
 }

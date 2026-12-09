@@ -621,6 +621,8 @@ impl Registry {
                     "error_code",
                     "error_message",
                     "cancel_requested",
+                    "created_at",
+                    "updated_at",
                 ],
             ),
             (
@@ -631,6 +633,8 @@ impl Registry {
                     "fingerprint",
                     "owner_pid",
                     "owner_start",
+                    "created_at",
+                    "updated_at",
                 ],
             ),
         ];
@@ -652,17 +656,37 @@ impl Registry {
                 }
             }
         }
-        let unique: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'r7_task_meta'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if !unique.unwrap_or_default().to_uppercase().contains("UNIQUE") {
+        let mut unique_request_key = false;
+        {
+            let mut indexes = self.connection.prepare("PRAGMA index_list(r7_task_meta)")?;
+            let rows: Vec<(String, i64, i64)> = indexes
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (index, unique, partial) in rows {
+                if unique != 1 || partial != 0 {
+                    continue;
+                }
+                let mut info = self
+                    .connection
+                    .prepare(&format!("PRAGMA index_info({index})"))?;
+                let columns: Vec<String> = info
+                    .query_map([], |row| row.get::<_, String>(2))?
+                    .collect::<Result<_, _>>()?;
+                if columns == ["request_key"] {
+                    unique_request_key = true;
+                    break;
+                }
+            }
+        }
+        if !unique_request_key {
             return Err(RegistryError::SchemaInvalid(
-                "r7_task_meta.request_key без UNIQUE".to_string(),
+                "r7_task_meta.request_key требует отдельный nonpartial UNIQUE index".to_string(),
             ));
         }
         Ok(())
@@ -1429,4 +1453,52 @@ fn state_from(value: &str) -> Result<EnvironmentState, RegistryError> {
 /// Совместимость: capability сохраняется только как имя+поддержка (без секретов).
 pub fn capability_pair(capability: &Capability) -> (String, bool) {
     (capability.name.clone(), capability.supported)
+}
+
+#[cfg(test)]
+mod schema_verify_tests {
+    use super::Registry;
+
+    #[test]
+    fn rejects_unique_on_unrelated_column_and_missing_required_fields() {
+        let registry = Registry::in_memory().expect("registry");
+        registry
+            .connection
+            .execute_batch(
+                "DROP TABLE r7_task_meta;
+                 CREATE TABLE r7_task_meta (
+                     task_id TEXT PRIMARY KEY,
+                     request_key TEXT NOT NULL,
+                     fingerprint TEXT NOT NULL UNIQUE,
+                     owner_pid INTEGER NOT NULL,
+                     owner_start INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );",
+            )
+            .expect("malformed unique");
+        assert!(
+            registry.verify_schema().is_err(),
+            "UNIQUE(fingerprint) не должен приниматься за UNIQUE(request_key)"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_r7_timestamp_columns() {
+        let registry = Registry::in_memory().expect("registry");
+        registry
+            .connection
+            .execute_batch(
+                "DROP TABLE r7_tasks;
+                 CREATE TABLE r7_tasks (
+                     task_id TEXT PRIMARY KEY,
+                     result_json TEXT,
+                     error_code TEXT,
+                     error_message TEXT,
+                     cancel_requested INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .expect("missing timestamps");
+        assert!(registry.verify_schema().is_err());
+    }
 }

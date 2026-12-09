@@ -5,6 +5,7 @@ import { appendFileSync } from 'node:fs'
 
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
+const BAD_SESSION = process.env.R7_FIXTURE_BAD_SESSION || ''
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
 const COUNTER = process.env.R7_SEND_COUNTER
 let sendCount = 0
@@ -52,6 +53,9 @@ rl.on('line', (line) => {
     sendCount += 1
     if (COUNTER) appendFileSync(COUNTER, 'send\n')
     const result = { accepted: true, requestId: params?.requestId ?? null, sendCount }
+    if (BAD_SESSION !== 'missing') {
+      result.session_ref = { ...sessionRef(), native_session_id: BAD_SESSION === 'foreign' ? 'ses_foreign' : sessionRef().native_session_id }
+    }
     if (!ACCEPTED_ONLY) result.status = 'completed'
     if (DELAY > 0) return setTimeout(() => respond(id, { result }), DELAY)
     return respond(id, { result })

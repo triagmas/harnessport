@@ -253,6 +253,10 @@ fn shipped_daemon_operator_config_task_history_attach() {
         r#"{"max_events":10}"#,
     );
     assert!(poll.starts_with("HTTP/1.1 200"), "{poll}");
+    assert!(
+        body(&poll).contains("\"events\":") && body(&poll).contains("\"session_ref\":"),
+        "attach poll должен вернуть реальные события: {poll}"
+    );
     let detach = request(&daemon, "POST", &format!("/v1/sessions/{id}/detach"), "{}");
     assert!(detach.starts_with("HTTP/1.1 200"), "{detach}");
 }
