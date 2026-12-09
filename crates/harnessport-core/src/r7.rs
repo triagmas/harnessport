@@ -486,12 +486,6 @@ impl CoreState {
         let incomplete = registry
             .list_incomplete_r7_tasks()
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        if let Ok(path) = std::env::var("R7_DEBUG_RECOVERY") {
-            let _ = std::fs::write(
-                &path,
-                format!("current={current} startup={startup} items={incomplete:?}\n"),
-            );
-        }
         for (task_id, owner_pid, owner_start) in incomplete {
             if startup && owner_pid == current {
                 // PID переиспользован после прошлого Core; текущая Task ещё не создана.
