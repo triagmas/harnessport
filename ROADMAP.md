@@ -25,7 +25,7 @@
 | R4: Pi adapter **MERGED** (`00ebf47`) | Обнаружение Pi и native session history | Read-only history, ветвящаяся история, snapshot watch, bounded JSONL; native prompt/resume NOT VERIFIED | R1–R2 |
 | R5: OpenCode + Codex **MERGED** (`ce9b01a`) | Отдельные адаптеры тех же контрактов | Read-only Codex JSONL/ZSTD; OpenCode documented HTTP mock; attach/fallback/native E2E NOT VERIFIED | R1–R2 |
 | R6: Live Attach/Bridge **DONE** (observer-only) | Два интерфейса для одной сессии там, где API позволяет | Observer-only OpenCode SSE fixture; controller/Bridge UNSUPPORTED; native live NOT VERIFIED; merge `6b8345b` | R3–R5 |
-| R7: Task/Tools API **IMPLEMENTED (branch)** | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
+| R7: Task/Tools API **IMPLEMENTED (merged)** | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
 | R8a: Local Containers (v2 gate) | Docker/Podman Providers, attach существующих агентских контейнеров, sandbox новых задач и контейнерный Core | External attach без takeover/stop/remove; sandbox mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
 | R8b: Remote (later) | SSH/remote hosts, remote containers, relay | Auth, identity, isolation, reconnection, no public exposure by default | R8a |
 | R9: New Frontend | Отдельная UX-концепция и настраиваемый UI | Дизайн утверждён, API integration tests и визуальная приёмка | R1–R7; UX согласовывается отдельно |
@@ -94,6 +94,7 @@ R3–R5 могут идти независимо после общего кон�
 
 ### R7 — Backend API для будущего Frontend
 
+- **Объединено 2026-12-13:** squash `a905810` (код `44ac66e`), приёмка review №6 в реализованном объёме с документированными ограничениями; native live/write/model/cancel/approval/MCP остаются NOT VERIFIED, controller UNSUPPORTED, Bridge NOT_INSTALLED; R8/R9 не начаты. Доказательства — `docs/reviews/2026-12-13-r7-integration-evidence.md`.
 - [ ] Ресурсы environments/engines/projects/sessions/tasks/models/tools/approvals/questions, а также runtimes/containers/execution-profiles.
 - [ ] Версионирование API, stream replay/cursor, typed errors, permissions.
 - [ ] Headless сценарий «выбрать среду → движок → проект → нативную сессию → открыть историю → подписаться → отправить/отменить (если поддержано)».
@@ -147,4 +148,4 @@ SPEC V2 и ROADMAP V2 приняты владельцем **для планир�
 
 **R1 реализован и объединён 2026-12-02** (PR #3): Linux/WSL — 160 тестов, fmt/clippy 0; Windows native — 112 переносимых тестов, Windows-only fail-closed ok; 49 Unix-only тестов не применимы на Windows. Windows ACL и native Windows readiness — R2a. macOS VFS/TOCTOU остаётся отложенной задачей. Доказательства — `docs/reviews/2026-11-30-r1-evidence.md`.
 
-**R2–R6 реализованы и объединены** (`8599771`, `cb17f12`, `00ebf47`, `ce9b01a`, `6b8345b`); R7 Backend API реализован в ветке `impl/r7-backend-api`, merge не выполнялся. R4/R5 — read-only adapters, R6 — observer-only live attach, R7 — durable tasks/scoped replay/tools fixture с документированными ограничениями. OpenCode native SSE, DSH/Pi/Codex live, native tasks/tools/MCP и Codex native probe NOT VERIFIED. Legacy aliases — принятое pre-existing DSH compatibility исключение. Windows ACL (R2a) — fail-closed blocker, macOS — NOT VERIFIED. R8/R9 не начаты.
+**R2–R7 реализованы и объединены** (`8599771`, `cb17f12`, `00ebf47`, `ce9b01a`, `6b8345b`, `a905810`); R7 Backend API объединён squash `a905810` (код `44ac66e`) с документированными ограничениями. R4/R5 — read-only adapters, R6 — observer-only live attach, R7 — durable tasks/scoped replay/tools fixture с документированными ограничениями. OpenCode native SSE, DSH/Pi/Codex live, native tasks/tools/MCP и Codex native probe NOT VERIFIED. Legacy aliases — принятое pre-existing DSH compatibility исключение. Windows ACL (R2a) — fail-closed blocker, macOS — NOT VERIFIED. R8/R9 не начаты.
