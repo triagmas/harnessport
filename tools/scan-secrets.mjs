@@ -56,7 +56,10 @@ function walk(dir, out = []) {
   }
   for (const entry of entries) {
     if (entry.isDirectory()) {
+      // Исключение target/ — только build-каталог корня репозитория. Вложенный
+      // target (например, fixture) обязан сканироваться.
       if (SKIP_DIRS.has(entry.name)) continue
+      if (entry.name === 'target' && dir === REPO) continue
       walk(join(dir, entry.name), out)
       continue
     }

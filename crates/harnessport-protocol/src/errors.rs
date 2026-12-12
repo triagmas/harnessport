@@ -30,6 +30,16 @@ pub enum ErrorCode {
     EngineError,
     /// Запрошенный cursor старше доступной истории событий.
     CursorGap,
+    /// Некорректный ввод клиента.
+    InvalidInput,
+    /// Ресурс не найден.
+    NotFound,
+    /// Конфликт состояния/идемпотентности.
+    Conflict,
+    /// Истёк deadline операции.
+    Timeout,
+    /// Возможность существует, но не подтверждена.
+    NotVerified,
 }
 
 /// Ошибка с машинным кодом и человекочитаемым сообщением.
@@ -59,6 +69,11 @@ impl PortError {
     /// Ошибка «нужен grant».
     pub fn permission_required(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PermissionRequired, message)
+    }
+
+    /// Некорректный ввод клиента.
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidInput, message)
     }
 }
 

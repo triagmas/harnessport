@@ -482,7 +482,7 @@ fn v2_migration_without_conflicts_keeps_all_tasks() {
             .expect("данные v2");
     }
     let registry = Registry::open(&path).expect("миграция без конфликтов");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     let connection = rusqlite::Connection::open(&path).expect("conn");
     let count: i64 = connection
         .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
@@ -657,7 +657,7 @@ fn v3_ledger_migration_keeps_rows_and_adds_engine() {
             .expect("tasks v3");
     }
     let registry = Registry::open(&path).expect("миграция v3→v4");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     // Legacy-бронь остаётся wildcard: движок неизвестен, повтор блокируется.
     assert!(
         !registry
@@ -829,7 +829,7 @@ fn v4_tasks_migration_adds_engine() {
             .expect("v4 tasks");
     }
     let registry = Registry::open(&path).expect("миграция v4→v5");
-    assert_eq!(registry.schema_version().expect("версия"), 7);
+    assert_eq!(registry.schema_version().expect("версия"), 8);
     assert_eq!(
         registry
             .task_by_request("env-a", "install-1", "dsh", "request-1")
@@ -972,7 +972,7 @@ fn concurrent_openers_do_not_rerun_migrations() {
             .join()
             .expect("поток")
             .expect("открытие не должно падать");
-        assert_eq!(version, 7, "все открытия видят актуальную версию");
+        assert_eq!(version, 8, "все открытия видят актуальную версию");
     }
     cleanup(&directory);
 }
@@ -1222,4 +1222,49 @@ fn idle_wal_database_is_rejected_without_modification() {
         .expect("mode");
     assert_eq!(mode, "wal", "чужой журнал не изменён");
     cleanup(&directory);
+}
+
+#[test]
+fn r7_request_key_is_scoped_like_durable_ledger_not_per_session() {
+    use harnessport_protocol::task::TaskRecord;
+    let registry = Registry::in_memory().expect("registry");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("env");
+    let first = session("env-a", "native-1");
+    let second = session("env-a", "native-2");
+    registry.upsert_session(&first, "running").expect("s1");
+    registry.upsert_session(&second, "running").expect("s2");
+    let key = "env-a|install-1|pi|req-shared";
+    let record = |native: &str, task_id: &str| TaskRecord {
+        task: TaskRef::new(task_id, "req-shared", session("env-a", native)),
+        state: "accepted".to_string(),
+        result: None,
+        error_code: None,
+        error_message: None,
+        cancel_requested: false,
+        created_at: "now".to_string(),
+        updated_at: "now".to_string(),
+    };
+    assert!(
+        registry
+            .create_r7_task_atomic(&record("native-1", "t7-first"), key, "fp1", 1, 0)
+            .expect("first"),
+        "первый requestKey создаётся"
+    );
+    assert!(
+        !registry
+            .create_r7_task_atomic(&record("native-2", "t7-second"), key, "fp2", 1, 0)
+            .expect("second"),
+        "тот же ledger scope+requestId не должен создать вторую Task"
+    );
+    assert_eq!(
+        registry
+            .get_r7_task_by_request(key)
+            .expect("lookup")
+            .expect("task")
+            .task
+            .task_id,
+        "t7-first"
+    );
 }

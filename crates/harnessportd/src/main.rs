@@ -4,8 +4,10 @@
 //! Токен создаётся в каталоге состояния (0600) и не печатается.
 
 use harnessport_core::api::{CoreState, WatchBinding, ensure_loopback};
+use harnessport_core::grants::{Grant, GrantScope, GrantStore};
 use harnessport_protocol::errors::PortError;
 use harnessport_protocol::identity::EnvironmentId;
+use harnessport_protocol::identity::{EnvironmentDescriptor, SessionRef};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
@@ -68,6 +70,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let mut watch_environment: Option<String> = None;
     let mut watch_installation: Option<String> = None;
     let mut watch_engine: Option<String> = None;
+    let mut r7_config: Option<PathBuf> = None;
     let mut arguments = std::iter::once(first)
         .chain(rest)
         .filter(|item| !item.is_empty());
@@ -95,6 +98,15 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                     )
                 })?;
                 state_dir = Some(PathBuf::from(value));
+            }
+            "--r7-config" => {
+                let value = arguments.next().ok_or_else(|| {
+                    PortError::new(
+                        harnessport_protocol::errors::ErrorCode::EngineError,
+                        "--r7-config требует путь",
+                    )
+                })?;
+                r7_config = Some(PathBuf::from(value));
             }
             "--watch-manifest" => {
                 let value = arguments.next().ok_or_else(|| {
@@ -136,7 +148,8 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                 println!(
                     "harnessportd --bind 127.0.0.1:41801 --state <каталог> \
                      [--watch-manifest <manifest.json> --watch-environment <env> \
-                     --watch-installation <id> [--watch-engine dsh]]"
+                     --watch-installation <id> [--watch-engine dsh]] \
+                     [--r7-config <operator.json>]"
                 );
                 return Ok(());
             }
@@ -156,6 +169,11 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         None => harnessport_core::auth::CoreAuth::default_state_dir()?,
     };
     let state = CoreState::new(&state_dir)?;
+    if let Some(path) = r7_config {
+        load_r7_config(&state, &path).await?;
+        state.recover_r7_tasks_at_startup()?;
+        state.discover_r7().await?;
+    }
     match (watch_manifest, watch_environment, watch_installation) {
         (Some(manifest), Some(environment), Some(installation)) => {
             let environment_id = EnvironmentId::new(environment).map_err(|error| {
@@ -216,4 +234,174 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
             error.to_string(),
         )
     })
+}
+
+/// Operator-owned default-deny R7 config. Никаких grant/executable от клиента.
+async fn load_r7_config(state: &CoreState, path: &std::path::Path) -> Result<(), PortError> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        PortError::new(
+            harnessport_protocol::errors::ErrorCode::EngineError,
+            format!("--r7-config чтение: {error}"),
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        PortError::new(
+            harnessport_protocol::errors::ErrorCode::EngineError,
+            format!("--r7-config JSON: {error}"),
+        )
+    })?;
+    let mut bindings = Vec::new();
+    for item in value
+        .get("bindings")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let manifest = item
+            .get("manifest")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("binding.manifest обязателен"))?;
+        let environment = item
+            .get("environment_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("binding.environment_id обязателен"))?;
+        let installation = item
+            .get("installation_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("binding.installation_id обязателен"))?;
+        let engine = item
+            .get("engine_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("binding.engine_id обязателен"))?;
+        if !std::path::Path::new(manifest).is_file() {
+            return Err(PortError::permission_required(format!(
+                "binding.manifest не файл: {manifest}"
+            )));
+        }
+        bindings.push(WatchBinding {
+            manifest: PathBuf::from(manifest),
+            environment_id: EnvironmentId::new(environment).map_err(|error| {
+                PortError::permission_required(format!("binding.environment_id: {error}"))
+            })?,
+            installation_id: installation.to_string(),
+            engine_id: engine.to_string(),
+        });
+    }
+    let mut environments = Vec::new();
+    for item in value
+        .get("environments")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let environment: EnvironmentDescriptor = serde_json::from_value(item)
+            .map_err(|error| PortError::permission_required(format!("environment: {error}")))?;
+        environments.push(environment);
+    }
+    let mut grants = Vec::new();
+    let now = std::time::SystemTime::now();
+    for item in value
+        .get("grants")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("grant.id обязателен"))?;
+        let permission = item
+            .get("permission")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| PortError::permission_required("grant.permission обязателен"))?;
+        let scope_value = item
+            .get("scope")
+            .cloned()
+            .ok_or_else(|| PortError::permission_required("grant.scope обязателен"))?;
+        let environment = scope_value
+            .get("environment_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                PortError::permission_required("grant.scope.environment_id обязателен")
+            })?;
+        let session_ref: Option<SessionRef> = scope_value
+            .get("session_ref")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| {
+                PortError::permission_required(format!("grant.session_ref: {error}"))
+            })?;
+        let scope = GrantScope {
+            environment_id: EnvironmentId::new(environment).map_err(|error| {
+                PortError::permission_required(format!("grant.environment_id: {error}"))
+            })?,
+            installation_id: scope_value
+                .get("installation_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            engine_id: scope_value
+                .get("engine_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+            session_ref,
+            task_id: scope_value
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string),
+        };
+        scope.validate()?;
+        if !bindings.iter().any(|binding| {
+            binding.environment_id == scope.environment_id
+                && scope
+                    .installation_id
+                    .as_deref()
+                    .map(|value| value == binding.installation_id)
+                    .unwrap_or(true)
+                && scope
+                    .engine_id
+                    .as_deref()
+                    .map(|value| value == binding.engine_id)
+                    .unwrap_or(true)
+        }) {
+            return Err(PortError::permission_required(
+                "grant scope не соответствует ни одному operator binding",
+            ));
+        }
+        let expires_ms = item
+            .get("expires_at_unix_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| PortError::permission_required("grant.expires_at_unix_ms обязателен"))?;
+        let expires_at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(expires_ms);
+        if expires_at <= now {
+            return Err(PortError::permission_required(format!(
+                "grant {id} уже истёк"
+            )));
+        }
+        grants.push(Grant {
+            id: id.to_string(),
+            permission: permission.to_string(),
+            scope,
+            expires_at,
+        });
+    }
+    if let Some(server) = value.get("mcp_server").and_then(serde_json::Value::as_str) {
+        if !std::path::Path::new(server).is_file() {
+            return Err(PortError::permission_required(format!(
+                "mcp_server не файл: {server}"
+            )));
+        }
+        state.set_r7_mcp_server(PathBuf::from(server));
+    }
+    if value
+        .get("fixture_approvals")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        state.enable_r7_fixture_approvals();
+    }
+    state.set_r7_bindings(bindings);
+    state.set_r7_environments(environments);
+    state.set_r7_grants(GrantStore::from(grants));
+    Ok(())
 }
