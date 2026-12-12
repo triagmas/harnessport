@@ -944,9 +944,12 @@ async fn r7_attachment_idle_expiry_cleans_process_without_poll() {
         r#"{"max_events":10}"#,
     )
     .await;
+    // 404 (а не 403) доказывает, что handle уже удалён reaper-ом: 403 выдаёт
+    // собственная expiry-проверка poll, то есть без этого различия тест не
+    // подтверждал бы cleanup без poll.
     assert!(
-        poll.starts_with("HTTP/1.1 403") || poll.starts_with("HTTP/1.1 404"),
-        "истёкший attachment должен быть очищен без poll: {poll}"
+        poll.starts_with("HTTP/1.1 404"),
+        "attachment должен быть удалён reaper-ом до первого poll: {poll}"
     );
     // Слот освобождён: новый attach при новой (истёкшей) политике не проверяем,
     // но отсутствие BUSY подтверждает cleanup.
