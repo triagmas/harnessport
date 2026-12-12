@@ -34,9 +34,19 @@
 
 Code SHA **`44ac66e`** (Windows gate `F:\_tmp\r7review6win-final.log`).
 
-- Linux `cargo test --workspace`: **286 passed, 0 failed**.
-- Linux clippy `-D warnings`, fmt check: 0.
-- Linux Node adapters + scanner: **84/84**; catalog **8/8**; OCR clean.
+Commands were rerun with the exit status of the tool itself recorded (no pipe
+into `grep`/`head`), on the tree of `44ac66e` / evidence HEAD `5462478`:
+
+- `cargo test --workspace` → **rc 0**, 286 passed, 0 failed.
+- `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0** (stderr
+  `Finished dev profile`), captured in `/tmp/r7clippy6.log`.
+- `cargo fmt --all -- --check` → **rc 0** (`/tmp/r7fmt6.log`).
+- Node adapters + scanner `node --test …`: **84/84**.
+- `node daemon/test/catalog.mjs`: **8/8**.
+- `node tools/scan-secrets.mjs --ocr`: no token matches, no key patterns.
+
+Earlier reports of clippy/fmt came from a pipeline whose exit status belonged to
+`grep`, so they were not authoritative; the rerun above replaces them.
 - Windows `cargo test --workspace`: **230 passed, 0 failed**.
 - Windows Node adapters: **81 passed, 0 failed, 2 skipped**.
 
