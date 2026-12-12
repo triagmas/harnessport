@@ -917,7 +917,9 @@ async fn r7_attachments_have_core_owned_handles_and_free_terminal_slots() {
 async fn r7_attachment_idle_expiry_cleans_process_without_poll() {
     let dir = TempDir::new();
     let mut short = environment_scope("session.watch");
-    short.expires_at = SystemTime::now() + Duration::from_secs(1);
+    // Запас на холодный старт adapter-процесса (Windows CI ~1s), чтобы attach
+    // успевал пройти до expiry, а reaper затем очистил его без poll.
+    short.expires_at = SystemTime::now() + Duration::from_secs(3);
     let (address, token) = start(
         &dir.0,
         GrantStore::from(vec![environment_scope("session.read"), short]),
@@ -934,7 +936,7 @@ async fn r7_attachment_idle_expiry_cleans_process_without_poll() {
             .as_str()
             .expect("id")
             .to_string();
-    tokio::time::sleep(Duration::from_millis(1400)).await;
+    tokio::time::sleep(Duration::from_millis(3600)).await;
     let poll = post(
         address,
         &format!("/v1/sessions/{id}/poll"),
