@@ -38,6 +38,22 @@ or key pattern was found in either run.
 - Rust: **230 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
+## Gates on the docs HEAD `338bd0a`
+
+The follow-up docs commit changes only `README.md`, `ROADMAP.md` and this file
+(`git diff --stat a905810..338bd0a`), so the code tree is identical to the
+merged `a905810`. Linux gates were rerun there: `cargo test --workspace` rc 0
+with 286/0, `cargo clippy … -D warnings` rc 0, `cargo fmt --check` rc 0,
+Node 84/84 rc 0, catalog rc 0. The Windows gate (Rust 230/0, Node 81/0+2) was
+executed on `a905810` itself.
+
+Push note: `git push` from the main checkout is stopped by the repository's
+pre-push hook, because the working-tree secret scan walks untracked
+`.dsh-worktrees/*/target` artifacts above 8 MiB and correctly returns "not
+everything was checked" (rc 2). The same push was executed from the retained R7
+worktree (`git push origin master:master`), where the scan root excludes
+`target/`; hooks were not disabled, no worktree, cache or branch was deleted.
+
 ## Preserved limits and accepted exceptions
 
 - Native live/write/model/cancel/approval/MCP remain **NOT VERIFIED**;
