@@ -55,12 +55,13 @@
 
 ## Verification
 
-Code SHA **`PENDING`** (Windows gate `F:\_tmp\r7review4win-final.log`).
+Code SHA **`98491ff`** (Windows gate `F:\_tmp\r7review4win-final2.log`).
 
 - Linux `cargo test --workspace`: **281 passed, 0 failed**.
-- Windows `cargo test --workspace`: **PENDING**.
+- Windows `cargo test --workspace`: **225 passed, 0 failed**.
 - Linux clippy `-D warnings`, fmt check: 0.
 - Linux Node adapters + scanner: **84/84**; catalog **8/8**; OCR clean.
+- Windows Node adapters: **81 passed, 0 failed, 2 skipped**.
 
 ## Limits (unchanged)
 
