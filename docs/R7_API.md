@@ -134,7 +134,12 @@ One `PolicySnapshot` reads the covering binding, the covering grant with its
 expiry and the policy generation under a single config lock; it is the only
 authorization input for discovery, task send, session history, attachment setup
 and MCP provision setup. It is rechecked after every await/IPC (expiry compared
-at check time, exact binding, generation). Discovery stages sessions and
+at check time, exact binding, generation). For discovery the snapshot is taken
+per configured binding and identifies it by environment + installation + engine
++ manifest under the same lock; the environment-wide `session.read` grant is an
+authorization scope, never an installation identity. Discovery rejects a
+replaced binding before it launches the adapter and publishes the snapshot's own
+binding. Discovery stages sessions and
 commits them under the same config lock together with `discovered`, so a
 revoked or expired discovery leaves no new Registry sessions and publishes
 nothing.

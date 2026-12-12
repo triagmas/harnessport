@@ -356,20 +356,30 @@ impl CoreState {
     /// `discovered` выполняются под тем же config lock: отозванный/истёкший
     /// discovery не оставляет новых сессий.
     pub async fn discover_r7(&self) -> Result<(), PortError> {
-        let (bindings, environments) = {
+        let (bindings, environments, generation) = {
             let config = self.r7_config.lock().expect("r7 config");
-            (config.bindings.clone(), config.environments.clone())
+            (
+                config.bindings.clone(),
+                config.environments.clone(),
+                config.generation,
+            )
         };
         let mut staged = Vec::new();
         for binding in bindings {
-            let scope = GrantScope {
-                environment_id: binding.environment_id.clone(),
-                installation_id: None,
-                engine_id: None,
-                session_ref: None,
-                task_id: None,
-            };
-            let snapshot = policy_snapshot(self, "session.read", &scope)?;
+            // Policy generation обязана совпадать со снимком инвентаря: замена
+            // binding/grant до запуска адаптера не должна запускать старый manifest.
+            if policy_generation(self) != generation {
+                return Err(PortError::permission_required(
+                    "policy discovery изменился до запуска адаптера; binding отклонён",
+                ));
+            }
+            let snapshot = binding_snapshot(self, &binding, "session.read")?;
+            if snapshot.generation != generation || !snapshot_valid(self, &snapshot) {
+                return Err(PortError::permission_required(
+                    "discovery binding/grant устарел до запуска адаптера",
+                ));
+            }
+            let binding = snapshot.binding.clone();
             let mut adapter = self
                 .start_adapter_from_manifest_path(&binding.manifest)
                 .await?;
@@ -446,6 +456,11 @@ impl CoreState {
                 ));
             }
             staged.push((snapshot, capabilities, sessions));
+        }
+        if policy_generation(self) != generation {
+            return Err(PortError::permission_required(
+                "policy discovery изменился до публикации; результат отклонён",
+            ));
         }
         // Фиксация: registry и r7 state под одним config lock, expiry
         // проверяется в момент записи, поэтому revoke/expiry не оставляют
@@ -858,6 +873,51 @@ fn policy_snapshot(
             ),
             permission: permission.to_string(),
             scope: scope.clone(),
+            expires_at,
+        },
+    })
+}
+
+/// Snapshot для конкретной установки: под одним config lock выбирается
+/// точный binding (environment+installation+engine+manifest), а grant остаётся
+/// environment-scoped разрешением. Первый binding окружения не подставляется.
+fn binding_snapshot(
+    state: &CoreState,
+    binding: &WatchBinding,
+    permission: &str,
+) -> Result<PolicySnapshot, PortError> {
+    let scope = GrantScope {
+        environment_id: binding.environment_id.clone(),
+        installation_id: None,
+        engine_id: None,
+        session_ref: None,
+        task_id: None,
+    };
+    scope.validate()?;
+    let now = SystemTime::now();
+    let config = state.r7_config.lock().expect("r7 config");
+    let Some(exact) = config
+        .bindings
+        .iter()
+        .find(|candidate| same_binding(candidate, binding))
+        .cloned()
+    else {
+        return Err(PortError::permission_required(
+            "discovery binding устарел/заменён; установка не запускалась",
+        ));
+    };
+    let Some(expires_at) = config.grants.expiry_for(permission, &scope, now) else {
+        return Err(PortError::permission_required(format!(
+            "нет действующего scoped grant {permission}"
+        )));
+    };
+    Ok(PolicySnapshot {
+        generation: config.generation,
+        binding: exact,
+        grant: Grant {
+            id: format!("r7-{permission}-{}", binding.installation_id),
+            permission: permission.to_string(),
+            scope,
             expires_at,
         },
     })
@@ -2881,5 +2941,114 @@ mod send_correlation_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod discovery_binding_tests {
+    use super::*;
+    use harnessport_protocol::identity::EnvironmentId;
+
+    fn test_base() -> std::path::PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                return std::path::PathBuf::from(profile).join(".harnessport-r7-tests");
+            }
+        }
+        std::env::temp_dir()
+    }
+
+    fn env_scope() -> GrantScope {
+        GrantScope {
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: None,
+            engine_id: None,
+            session_ref: None,
+            task_id: None,
+        }
+    }
+
+    fn binding(dir: &std::path::Path, installation: &str, manifest: &str) -> WatchBinding {
+        WatchBinding {
+            manifest: dir.join(manifest),
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: installation.to_string(),
+            engine_id: "r7-fixture".to_string(),
+        }
+    }
+
+    #[test]
+    fn exact_snapshot_rejects_replaced_binding_before_spawn() {
+        let dir = test_base().join(format!(
+            "harnessport-r7-binding-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("permissions");
+        }
+        let state = CoreState::new(&dir).expect("state");
+        let original = binding(&dir, "inst-a", "a.json");
+        let replacement = binding(&dir, "inst-b", "b.json");
+        state.set_r7_bindings(vec![original.clone()]);
+        state.set_r7_grants(GrantStore::from(vec![Grant {
+            id: "r7-session.read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: env_scope(),
+            expires_at: SystemTime::now() + Duration::from_secs(60),
+        }]));
+        let snapshot = binding_snapshot(&state, &original, "session.read").expect("snapshot");
+        assert!(same_binding(&snapshot.binding, &original));
+        assert!(snapshot_valid(&state, &snapshot));
+        state.set_r7_bindings(vec![replacement]);
+        assert!(
+            binding_snapshot(&state, &original, "session.read").is_err(),
+            "заменённый binding не должен получать snapshot"
+        );
+        assert!(!snapshot_valid(&state, &snapshot));
+    }
+
+    #[test]
+    fn environment_grant_does_not_substitute_installation_identity() {
+        let dir = test_base().join(format!(
+            "harnessport-r7-binding-id-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("permissions");
+        }
+        let state = CoreState::new(&dir).expect("state");
+        let first = binding(&dir, "inst-a", "a.json");
+        let second = binding(&dir, "inst-b", "b.json");
+        state.set_r7_bindings(vec![first.clone(), second.clone()]);
+        state.set_r7_grants(GrantStore::from(vec![Grant {
+            id: "r7-session.read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: env_scope(),
+            expires_at: SystemTime::now() + Duration::from_secs(60),
+        }]));
+        let second_snapshot =
+            binding_snapshot(&state, &second, "session.read").expect("second snapshot");
+        assert!(
+            same_binding(&second_snapshot.binding, &second),
+            "snapshot должен быть привязан к запрошенной установке, а не к первой в окружении"
+        );
+        assert!(!same_binding(&second_snapshot.binding, &first));
     }
 }

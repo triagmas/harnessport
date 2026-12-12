@@ -6,6 +6,9 @@ import { appendFileSync } from 'node:fs'
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
 const BAD_SESSION = process.env.R7_FIXTURE_BAD_SESSION || ''
+const INSTALLATION = process.env.R7_FIXTURE_INSTALLATION || 'r7-install'
+const ENGINE = process.env.R7_FIXTURE_ENGINE || 'r7-fixture'
+const SESSION = process.env.R7_FIXTURE_SESSION || 'ses_r7'
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
 const LIST_DELAY = Number(process.env.R7_FIXTURE_LIST_DELAY_MS || 0)
 const HISTORY_DELAY = Number(process.env.R7_FIXTURE_HISTORY_DELAY_MS || 0)
@@ -16,8 +19,8 @@ const attachments = new Map()
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n')
 const error = (id, code, message) => respond(id, { error: { code, message } })
 const sessionRef = () => ({
-  installation: { environment_id: 'env-r7', engine_id: 'r7-fixture', installation_id: 'r7-install' },
-  native_session_id: 'ses_r7',
+  installation: { environment_id: 'env-r7', engine_id: ENGINE, installation_id: INSTALLATION },
+  native_session_id: SESSION,
   project_id: 'proj-r7',
 })
 

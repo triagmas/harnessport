@@ -1425,3 +1425,124 @@ async fn r7_history_snapshot_blocks_delayed_result_after_revoke() {
         "403 должен приходить из post-IPC snapshot-проверки: {response}"
     );
 }
+
+fn installation_binding(
+    dir: &std::path::Path,
+    installation: &str,
+    session_id: &str,
+    list_delay_ms: u64,
+) -> WatchBinding {
+    let manifest_dir = dir.join(installation);
+    std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+    WatchBinding {
+        manifest: manifest_with_env(
+            &manifest_dir,
+            true,
+            false,
+            None,
+            None,
+            &[
+                ("R7_FIXTURE_INSTALLATION", &format!("{installation:?}")),
+                ("R7_FIXTURE_SESSION", &format!("{session_id:?}")),
+                ("R7_FIXTURE_LIST_DELAY_MS", &list_delay_ms.to_string()),
+            ],
+        ),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: installation.to_string(),
+        engine_id: "r7-fixture".to_string(),
+    }
+}
+
+fn discovery_env(state: &CoreState, bindings: Vec<WatchBinding>) {
+    state.set_r7_bindings(bindings);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+}
+
+#[tokio::test]
+async fn r7_discovery_two_installations_in_one_environment_are_distinct() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    discovery_env(
+        &state,
+        vec![
+            installation_binding(&dir.0, "inst-a", "ses-a", 0),
+            installation_binding(&dir.0, "inst-b", "ses-b", 0),
+        ],
+    );
+    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.discover_r7().await.expect("discovery");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let value: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let items = value["items"].as_array().expect("items");
+    assert_eq!(
+        items.len(),
+        2,
+        "две независимые установки одного окружения должны попасть в engines: {engines}"
+    );
+    for (installation, session_id) in [("inst-a", "ses-a"), ("inst-b", "ses-b")] {
+        let engine = items
+            .iter()
+            .find(|item| item["installation_id"] == installation)
+            .unwrap_or_else(|| panic!("установка {installation} отсутствует: {engines}"));
+        assert_eq!(
+            engine["sessions"][0]["installation"]["installation_id"], installation,
+            "{engines}"
+        );
+        assert_eq!(
+            engine["sessions"][0]["native_session_id"], session_id,
+            "{engines}"
+        );
+    }
+    let stored = state
+        .registry
+        .lock()
+        .expect("registry")
+        .list_sessions()
+        .expect("sessions");
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let installations: Vec<&str> = stored
+        .iter()
+        .map(|record| record.session.installation.installation_id.as_str())
+        .collect();
+    assert!(installations.contains(&"inst-a") && installations.contains(&"inst-b"));
+}
+
+#[tokio::test]
+async fn r7_discovery_replaced_binding_is_rejected_without_publication() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let original = installation_binding(&dir.0, "inst-a", "ses-a", 900);
+    discovery_env(&state, vec![original]);
+    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let control = state.clone();
+    let worker = tokio::spawn(async move { state.discover_r7().await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    control.set_r7_bindings(vec![installation_binding(&dir.0, "inst-b", "ses-b", 0)]);
+    let error = worker
+        .await
+        .expect("join")
+        .expect_err("замена binding во время discovery должна отклонять результат");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired,
+        "{error:?}"
+    );
+    assert_no_unauthorized_discovery(&control, address, &token, "replaced-binding").await;
+}
