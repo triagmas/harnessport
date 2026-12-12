@@ -55,7 +55,7 @@
 
 ## Verification
 
-Code SHA **`98491ff`** (Windows gate `F:\_tmp\r7review4win-final2.log`).
+Code SHA **`d999ba4`** (Windows gate `F:\_tmp\r7review4win-final3.log`).
 
 - Linux `cargo test --workspace`: **281 passed, 0 failed**.
 - Windows `cargo test --workspace`: **225 passed, 0 failed**.
