@@ -38,14 +38,30 @@ or key pattern was found in either run.
 - Rust: **230 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
-## Gates on the docs HEAD `338bd0a`
+## Gates on docs commits (exact SHAs)
 
-The follow-up docs commit changes only `README.md`, `ROADMAP.md` and this file
-(`git diff --stat a905810..338bd0a`), so the code tree is identical to the
-merged `a905810`. Linux gates were rerun there: `cargo test --workspace` rc 0
-with 286/0, `cargo clippy … -D warnings` rc 0, `cargo fmt --check` rc 0,
-Node 84/84 rc 0, catalog rc 0. The Windows gate (Rust 230/0, Node 81/0+2) was
-executed on `a905810` itself.
+Run history, recorded precisely:
+
+- `a905810` (merged code): Linux Rust 286/0, clippy rc 0, fmt rc 0, Node 84/84,
+  catalog 8/8, OCR over tracked files rc 0; Windows Rust 230/0, Node 81/0+2.
+- `338bd0a` (README + ROADMAP + this evidence file): Linux `cargo test
+  --workspace` rc 0 with 286/0, clippy rc 0, fmt rc 0, Node 84/84 rc 0,
+  catalog rc 0.
+- `da60eef` (evidence file only): full Linux set rerun on exactly this SHA —
+  `cargo test --workspace` rc 0 with 286/0 (`/tmp/r7post3-test.log`), clippy rc 0
+  (`/tmp/r7post3-clippy.log`), fmt rc 0, Node 84/84 rc 0 (`/tmp/r7post3-node.log`),
+  catalog rc 0.
+
+Corrections and caveats:
+
+- `338bd0a` and `da60eef` change no product code; `git diff --stat
+  a905810..da60eef` lists only `README.md`, `ROADMAP.md` and this file.
+- The Windows gate was executed on `a905810` only; it was **not** rerun on the
+  docs commits, whose tree equals `a905810` outside documentation.
+- Any later commit that touches this file changes the SHA again; no gate is
+  claimed for such a SHA unless a run is recorded here.
+- An earlier report attributed the second Linux run to `da60eef` while it was
+  actually executed on `338bd0a`; the run list above supersedes that.
 
 Push note: `git push` from the main checkout is stopped by the repository's
 pre-push hook, because the working-tree secret scan walks untracked
