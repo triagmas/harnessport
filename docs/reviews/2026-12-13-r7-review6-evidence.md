@@ -1,0 +1,51 @@
+# R7 Backend API — review №6 closure evidence
+
+## Scope
+
+- PR #17 / Issue #16, branch `impl/r7-backend-api`; follow-up to review
+  `pullrequestreview-6313075936`. Two checks in discovery only; all accepted
+  components untouched.
+
+## Changes
+
+- After `start_adapter_from_manifest_path(...).await` and **before `detect`**,
+  the exact binding/grant/generation snapshot is revalidated. A policy change
+  during adapter start now aborts before `detect`, not after it.
+- The final generation check moved **inside** the commit's config lock:
+  `discovery_commit_valid` requires `config.generation == captured inventory
+  generation` and every staged snapshot to be valid at commit time. The
+  previous unlocked `policy_generation(self)` pre-check was removed, closing
+  the check-then-write window. This also covers an **empty inventory**: with no
+  bindings, a changed generation still rejects publication instead of writing
+  and publishing an empty result built on a stale capture.
+- Commit still holds registry → r7 → config locks, and expiry is evaluated at
+  commit time.
+
+## Regressions
+
+- `commit_generation_check_applies_to_empty_inventory` (unit): unchanged
+  generation accepts an empty commit; a later `set_r7_bindings` (generation
+  bump) rejects it even with nothing staged.
+- Existing review-5 regressions still cover replaced-binding denial, two
+  installations in one environment, expiry/revoke during delayed discovery and
+  delayed history revoke.
+
+## Verification
+
+Code SHA **`PENDING`** (Windows gate `F:\_tmp\r7review6win-final.log`).
+
+- Linux `cargo test --workspace`: **286 passed, 0 failed**.
+- Linux clippy `-D warnings`, fmt check: 0.
+- Linux Node adapters + scanner: **84/84**; catalog **8/8**; OCR clean.
+- Windows gate: **PENDING**.
+
+## Limits (unchanged)
+
+- Native live/write/model/cancel/approval/MCP **NOT VERIFIED**; controller
+  **UNSUPPORTED**, Bridge **NOT_INSTALLED**; fixture approvals/questions in memory.
+- Core↔echo is a bounded protocol fixture, not agent provisioning or full MCP
+  certification.
+- Registry writes are not a SQLite transaction; no rollback claim on arbitrary
+  DB write failure.
+- No native install/start/config/secret change, no paid request, no
+  cleanup/delete, no merge, no R1–R6 work, no R8/R9.

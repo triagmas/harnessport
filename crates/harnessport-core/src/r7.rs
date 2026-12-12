@@ -383,6 +383,14 @@ impl CoreState {
             let mut adapter = self
                 .start_adapter_from_manifest_path(&binding.manifest)
                 .await?;
+            // Запуск адаптера — await: policy могла измениться между стартом
+            // процесса и detect.
+            if !snapshot_valid(self, &snapshot) {
+                adapter.shutdown().await;
+                return Err(PortError::permission_required(
+                    "grant/policy discovery истёк после запуска адаптера; detect не выполняется",
+                ));
+            }
             let capabilities = match adapter.detect(binding.environment_id.clone()).await {
                 Ok(capabilities) => capabilities,
                 Err(error) => {
@@ -457,11 +465,6 @@ impl CoreState {
             }
             staged.push((snapshot, capabilities, sessions));
         }
-        if policy_generation(self) != generation {
-            return Err(PortError::permission_required(
-                "policy discovery изменился до публикации; результат отклонён",
-            ));
-        }
         // Фиксация: registry и r7 state под одним config lock, expiry
         // проверяется в момент записи, поэтому revoke/expiry не оставляют
         // неавторизованных строк.
@@ -470,12 +473,9 @@ impl CoreState {
         let mut r7 = self.r7.lock().expect("r7 state");
         let config = self.r7_config.lock().expect("r7 config");
         let now = SystemTime::now();
-        if staged
-            .iter()
-            .any(|(snapshot, ..)| !snapshot_valid_locked(&config, snapshot, now))
-        {
+        if !discovery_commit_valid(&config, generation, &staged, now) {
             return Err(PortError::permission_required(
-                "grant/policy discovery истёк до записи; сессии не сохранены",
+                "grant/binding/policy discovery истёк до записи; сессии не сохранены",
             ));
         }
         for environment in &environments {
@@ -921,6 +921,25 @@ fn binding_snapshot(
             expires_at,
         },
     })
+}
+
+/// Проверка фиксации discovery под уже взятым config lock: generation снимка
+/// инвентаря должна совпадать (в том числе для пустого inventory), а каждый
+/// staged snapshot остаётся действительным в момент записи.
+fn discovery_commit_valid(
+    config: &R7Config,
+    generation: u64,
+    staged: &[(
+        PolicySnapshot,
+        Vec<harnessport_protocol::capability::Capability>,
+        Vec<SessionRef>,
+    )],
+    now: SystemTime,
+) -> bool {
+    config.generation == generation
+        && staged
+            .iter()
+            .all(|(snapshot, ..)| snapshot_valid_locked(config, snapshot, now))
 }
 
 fn snapshot_valid_locked(config: &R7Config, snapshot: &PolicySnapshot, now: SystemTime) -> bool {
@@ -3009,6 +3028,37 @@ mod discovery_binding_tests {
             "заменённый binding не должен получать snapshot"
         );
         assert!(!snapshot_valid(&state, &snapshot));
+    }
+
+    #[test]
+    fn commit_generation_check_applies_to_empty_inventory() {
+        let dir = test_base().join(format!(
+            "harnessport-r7-binding-empty-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let state = CoreState::new(&dir).expect("state");
+        let generation = {
+            let config = state.r7_config.lock().expect("r7 config");
+            config.generation
+        };
+        let now = SystemTime::now();
+        {
+            let config = state.r7_config.lock().expect("r7 config");
+            assert!(
+                discovery_commit_valid(&config, generation, &[], now),
+                "пустой inventory при неизменной policy должен фиксироваться"
+            );
+        }
+        state.set_r7_bindings(Vec::new());
+        let config = state.r7_config.lock().expect("r7 config");
+        assert!(
+            !discovery_commit_valid(&config, generation, &[], now),
+            "смена generation должна отклонять публикацию даже при пустом inventory"
+        );
     }
 
     #[test]
