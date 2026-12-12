@@ -108,28 +108,42 @@ fn manifest(
     counter: Option<&std::path::Path>,
     bad_send: Option<&str>,
 ) -> PathBuf {
+    manifest_with_env(dir, send, accepted_only, counter, bad_send, &[])
+}
+
+fn manifest_with_env(
+    dir: &std::path::Path,
+    send: bool,
+    accepted_only: bool,
+    counter: Option<&std::path::Path>,
+    bad_send: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> PathBuf {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/r7-adapter.mjs");
     let wrapper = dir.join("mode-wrapper.mjs");
     let counter = counter
         .map(|path| path.display().to_string())
         .unwrap_or_default();
-    std::fs::write(
-        &wrapper,
-        format!(
-            "process.env.R7_FIXTURE_SEND = '{}';\nprocess.env.R7_FIXTURE_ACCEPTED_ONLY = '{}';\nprocess.env.R7_FIXTURE_BAD_SESSION = '{}';\nprocess.env.R7_SEND_COUNTER = {};\nawait import({});\n",
-            if send { "1" } else { "0" },
-            if accepted_only { "1" } else { "0" },
-            bad_send.unwrap_or(""),
-            serde_json::to_string(&counter).expect("json"),
-            serde_json::to_string(&format!(
-                "file:///{}",
-                fixture.display().to_string().replace('\\', "/")
-            ))
-            .expect("json")
-        ),
-    )
-    .expect("wrapper");
+    let mut lines = format!(
+        "process.env.R7_FIXTURE_SEND = '{}';\nprocess.env.R7_FIXTURE_ACCEPTED_ONLY = '{}';\nprocess.env.R7_FIXTURE_BAD_SESSION = '{}';\nprocess.env.R7_SEND_COUNTER = {};\n",
+        if send { "1" } else { "0" },
+        if accepted_only { "1" } else { "0" },
+        bad_send.unwrap_or(""),
+        serde_json::to_string(&counter).expect("json"),
+    );
+    for (key, value) in extra_env {
+        lines.push_str(&format!("process.env.{key} = {value};\n"));
+    }
+    lines.push_str(&format!(
+        "await import({});\n",
+        serde_json::to_string(&format!(
+            "file:///{}",
+            fixture.display().to_string().replace('\\', "/")
+        ))
+        .expect("json")
+    ));
+    std::fs::write(&wrapper, lines).expect("wrapper");
     let entry = serde_json::to_string(&wrapper.display().to_string()).expect("json");
     let path = dir.join("manifest.json");
     std::fs::write(
@@ -1220,4 +1234,189 @@ async fn r7_terminal_response_requires_full_matching_session_identity() {
         assert_eq!(value["state"], "unknown", "mode={mode}: {response}");
         assert!(value["result"].is_null(), "mode={mode}: {response}");
     }
+}
+
+fn env_scoped(permission: &str, expires_at: SystemTime) -> Grant {
+    let mut grant = environment_scope(permission);
+    grant.expires_at = expires_at;
+    grant
+}
+
+fn discover_state(dir: &std::path::Path, grants: GrantStore, list_delay_ms: u64) -> CoreState {
+    let state = CoreState::new(dir).expect("state");
+    let binding = WatchBinding {
+        manifest: manifest_with_env(
+            dir,
+            true,
+            false,
+            None,
+            None,
+            &[("R7_FIXTURE_LIST_DELAY_MS", &list_delay_ms.to_string())],
+        ),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+    state.set_r7_grants(grants);
+    state
+}
+
+async fn serve(state: CoreState) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    address
+}
+
+async fn assert_no_unauthorized_discovery(
+    state: &CoreState,
+    address: SocketAddr,
+    token: &str,
+    label: &str,
+) {
+    let sessions = state
+        .registry
+        .lock()
+        .expect("registry")
+        .list_sessions()
+        .expect("sessions");
+    assert!(
+        sessions.is_empty(),
+        "{label}: отклонённый discovery не должен писать сессии в Registry: {sessions:?}"
+    );
+    let engines = request(address, &get("/v1/engines", token)).await;
+    assert!(
+        engines.contains("\"items\":[]"),
+        "{label}: discovered не должен публиковать сессии: {engines}"
+    );
+}
+
+#[tokio::test]
+async fn r7_discovery_expiry_during_list_persists_nothing() {
+    let dir = TempDir::new();
+    let state = discover_state(
+        &dir.0,
+        GrantStore::from(vec![env_scoped(
+            "session.read",
+            SystemTime::now() + Duration::from_millis(400),
+        )]),
+        1200,
+    );
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let error = state
+        .discover_r7()
+        .await
+        .expect_err("expiry во время listSessions должен запретить discovery");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired,
+        "{error:?}"
+    );
+    assert_no_unauthorized_discovery(&state, address, &token, "expiry").await;
+}
+
+#[tokio::test]
+async fn r7_discovery_revoke_during_list_persists_nothing() {
+    let dir = TempDir::new();
+    let state = discover_state(
+        &dir.0,
+        GrantStore::from(vec![environment_scope("session.read")]),
+        800,
+    );
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let control = state.clone();
+    let worker = tokio::spawn(async move { state.discover_r7().await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    control.set_r7_grants(GrantStore::new());
+    let error = worker
+        .await
+        .expect("join")
+        .expect_err("revoke во время discovery должен запретить публикацию");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired,
+        "{error:?}"
+    );
+    assert_no_unauthorized_discovery(&control, address, &token, "revoke").await;
+}
+
+#[tokio::test]
+async fn r7_history_snapshot_blocks_delayed_result_after_revoke() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest: manifest_with_env(
+            &dir.0,
+            true,
+            false,
+            None,
+            None,
+            &[("R7_FIXTURE_HISTORY_DELAY_MS", "1200")],
+        ),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+    state.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.read"),
+    ]));
+    state.discover_r7().await.expect("discovery");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let control = state.clone();
+    let history_body = format!(
+        r#"{{"session_ref":{}}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let worker =
+        tokio::spawn(
+            async move { post(address, "/v1/sessions/history", &token, &history_body).await },
+        );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    control.set_r7_grants(GrantStore::new());
+    let response = worker.await.expect("history join");
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "отозванный snapshot не должен отдавать историю: {response}"
+    );
+    assert!(
+        !response.contains("fixture question"),
+        "сообщения истории утекли после revoke: {response}"
+    );
+    assert!(
+        response.contains("истёк во время history"),
+        "403 должен приходить из post-IPC snapshot-проверки: {response}"
+    );
 }

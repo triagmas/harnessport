@@ -626,18 +626,6 @@ impl CoreState {
         )
     }
 
-    pub(crate) fn r7_grant_expiry(
-        &self,
-        permission: &str,
-        scope: &GrantScope,
-    ) -> Option<std::time::SystemTime> {
-        self.r7_config.lock().expect("r7 config").grants.expiry_for(
-            permission,
-            scope,
-            std::time::SystemTime::now(),
-        )
-    }
-
     pub(crate) fn r7_binding_for(&self, session: &SessionRef) -> Option<WatchBinding> {
         self.r7_config
             .lock()

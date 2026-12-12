@@ -7,6 +7,8 @@ const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
 const BAD_SESSION = process.env.R7_FIXTURE_BAD_SESSION || ''
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
+const LIST_DELAY = Number(process.env.R7_FIXTURE_LIST_DELAY_MS || 0)
+const HISTORY_DELAY = Number(process.env.R7_FIXTURE_HISTORY_DELAY_MS || 0)
 const COUNTER = process.env.R7_SEND_COUNTER
 let sendCount = 0
 let attachmentCount = 0
@@ -34,16 +36,20 @@ rl.on('line', (line) => {
     ] })
   }
   if (method === 'listSessions') {
-    return respond(id, { result: { sessions: [sessionRef()] } })
+    const result = { sessions: [sessionRef()] }
+    if (LIST_DELAY > 0) return setTimeout(() => respond(id, { result }), LIST_DELAY)
+    return respond(id, { result })
   }
   if (method === 'getHistory') {
-    return respond(id, { result: {
+    const result = {
       session_ref: sessionRef(), source: 'r7-fixture',
       messages: [
         { id: 'm1', role: 'user', text: 'fixture question' },
         { id: 'm2', role: 'assistant', text: 'fixture answer' },
       ],
-    } })
+    }
+    if (HISTORY_DELAY > 0) return setTimeout(() => respond(id, { result }), HISTORY_DELAY)
+    return respond(id, { result })
   }
   if (method === 'sendMessage') {
     if (!SEND) return error(id, 'UNSUPPORTED', 'fixture send disabled')

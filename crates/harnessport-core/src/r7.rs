@@ -349,44 +349,27 @@ fn auth(state: &CoreState, headers: &HeaderMap) -> Result<(), Response> {
 impl CoreState {
     /// Реальная adapter discovery: detect + listSessions для каждого
     /// operator binding. Ничего не создаёт по caller-supplied ref.
+    ///
+    /// Каждый binding авторизуется согласованным policy snapshot (binding +
+    /// покрывающий grant + expiry + generation под одним lock). Snapshot
+    /// перепроверяется после каждого await, а записи в Registry и публикация
+    /// `discovered` выполняются под тем же config lock: отозванный/истёкший
+    /// discovery не оставляет новых сессий.
     pub async fn discover_r7(&self) -> Result<(), PortError> {
-        let (bindings, environments, generation) = {
+        let (bindings, environments) = {
             let config = self.r7_config.lock().expect("r7 config");
-            (
-                config.bindings.clone(),
-                config.environments.clone(),
-                config.generation,
-            )
+            (config.bindings.clone(), config.environments.clone())
         };
-        {
-            let registry = self.registry_handle();
-            let registry = registry.lock().expect("registry");
-            for environment in &environments {
-                registry
-                    .upsert_environment(environment)
-                    .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-            }
-        }
-        let mut discovered = Vec::new();
+        let mut staged = Vec::new();
         for binding in bindings {
-            let discovery_scope = GrantScope {
+            let scope = GrantScope {
                 environment_id: binding.environment_id.clone(),
                 installation_id: None,
                 engine_id: None,
                 session_ref: None,
                 task_id: None,
             };
-            let Some(expiry) = self.r7_grant_expiry("session.read", &discovery_scope) else {
-                return Err(PortError::permission_required(
-                    "для discovery нужен operator grant session.read на environment",
-                ));
-            };
-            let discovery_grant = Grant {
-                id: format!("r7-discovery-{}", binding.environment_id),
-                permission: "session.read".to_string(),
-                scope: discovery_scope.clone(),
-                expires_at: expiry,
-            };
+            let snapshot = policy_snapshot(self, "session.read", &scope)?;
             let mut adapter = self
                 .start_adapter_from_manifest_path(&binding.manifest)
                 .await?;
@@ -400,15 +383,15 @@ impl CoreState {
                     ));
                 }
             };
-            if !grant_live(self, &discovery_grant) {
+            if !snapshot_valid(self, &snapshot) {
                 adapter.shutdown().await;
                 return Err(PortError::permission_required(
-                    "grant discovery истёк после detect",
+                    "grant/policy discovery истёк после detect",
                 ));
             }
             adapter = adapter.with_policy(
                 CapabilitySet::from(capabilities.clone()),
-                GrantStore::from([discovery_grant.clone()]),
+                GrantStore::from([snapshot.grant.clone()]),
             );
             let sessions = match adapter.list_sessions(binding.environment_id.clone()).await {
                 Ok(value) => {
@@ -450,36 +433,57 @@ impl CoreState {
                     ));
                 }
             };
-            if !grant_live(self, &discovery_grant) {
+            if !snapshot_valid(self, &snapshot) {
                 adapter.shutdown().await;
                 return Err(PortError::permission_required(
-                    "grant discovery истёк во время listSessions",
+                    "grant/policy discovery истёк во время listSessions",
                 ));
             }
             adapter.shutdown().await;
-            {
-                let registry = self.registry_handle();
-                let registry = registry.lock().expect("registry");
-                for session in &sessions {
-                    registry
-                        .upsert_session(session, "discovered")
-                        .map_err(|error| {
-                            PortError::new(ErrorCode::EngineError, error.to_string())
-                        })?;
-                }
+            if !snapshot_valid(self, &snapshot) {
+                return Err(PortError::permission_required(
+                    "grant/policy discovery истёк во время shutdown; результат отброшен",
+                ));
             }
-            discovered.push(DiscoveredEngine {
-                binding,
-                capabilities,
-                sessions,
-            });
+            staged.push((snapshot, capabilities, sessions));
         }
-        if policy_generation(self) != generation {
+        // Фиксация: registry и r7 state под одним config lock, expiry
+        // проверяется в момент записи, поэтому revoke/expiry не оставляют
+        // неавторизованных строк.
+        let registry = self.registry_handle();
+        let registry = registry.lock().expect("registry");
+        let mut r7 = self.r7.lock().expect("r7 state");
+        let config = self.r7_config.lock().expect("r7 config");
+        let now = SystemTime::now();
+        if staged
+            .iter()
+            .any(|(snapshot, ..)| !snapshot_valid_locked(&config, snapshot, now))
+        {
             return Err(PortError::permission_required(
-                "policy discovery изменился до публикации результата",
+                "grant/policy discovery истёк до записи; сессии не сохранены",
             ));
         }
-        self.r7.lock().expect("r7 state").discovered = discovered;
+        for environment in &environments {
+            registry
+                .upsert_environment(environment)
+                .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        }
+        for (_, _, sessions) in &staged {
+            for session in sessions {
+                registry
+                    .upsert_session(session, "discovered")
+                    .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+            }
+        }
+        r7.discovered = staged
+            .into_iter()
+            .map(|(snapshot, capabilities, sessions)| DiscoveredEngine {
+                binding: snapshot.binding,
+                capabilities,
+                sessions,
+            })
+            .collect();
+        drop(config);
         Ok(())
     }
 
@@ -787,22 +791,88 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-fn operator_grant(
+/// Согласованный снимок operator-policy: binding, покрывающий grant с его
+/// expiry и generation читаются под одним lock конфигурации, поэтому их нельзя
+/// скомбинировать из разных состояний policy.
+#[derive(Debug, Clone)]
+struct PolicySnapshot {
+    generation: u64,
+    binding: WatchBinding,
+    grant: Grant,
+}
+
+fn same_binding(left: &WatchBinding, right: &WatchBinding) -> bool {
+    left.manifest == right.manifest
+        && left.environment_id == right.environment_id
+        && left.installation_id == right.installation_id
+        && left.engine_id == right.engine_id
+}
+
+/// Один снимок: binding + покрывающий grant + expiry + generation.
+fn policy_snapshot(
     state: &CoreState,
     permission: &str,
-    session: &SessionRef,
-) -> Result<Grant, PortError> {
-    let scope = session_scope(session);
+    scope: &GrantScope,
+) -> Result<PolicySnapshot, PortError> {
     scope.validate()?;
-    let expires_at = state.r7_grant_expiry(permission, &scope).ok_or_else(|| {
-        PortError::permission_required(format!("нет действующего scoped grant {permission}"))
-    })?;
-    Ok(Grant {
-        id: format!("r7-{permission}-{}", session.native_session_id),
-        permission: permission.to_string(),
-        scope,
-        expires_at,
+    let now = SystemTime::now();
+    let config = state.r7_config.lock().expect("r7 config");
+    let Some(binding) = config
+        .bindings
+        .iter()
+        .find(|binding| {
+            binding.environment_id == scope.environment_id
+                && scope
+                    .installation_id
+                    .as_ref()
+                    .map(|value| value == &binding.installation_id)
+                    .unwrap_or(true)
+                && scope
+                    .engine_id
+                    .as_ref()
+                    .map(|value| value == &binding.engine_id)
+                    .unwrap_or(true)
+        })
+        .cloned()
+    else {
+        return Err(PortError::unsupported(
+            "operator binding для этой установки не сконфигурирован",
+        ));
+    };
+    let Some(expires_at) = config.grants.expiry_for(permission, scope, now) else {
+        return Err(PortError::permission_required(format!(
+            "нет действующего scoped grant {permission}"
+        )));
+    };
+    Ok(PolicySnapshot {
+        generation: config.generation,
+        binding,
+        grant: Grant {
+            id: format!(
+                "r7-{permission}-{}",
+                scope
+                    .session_ref
+                    .as_ref()
+                    .map(|session| session.native_session_id.clone())
+                    .unwrap_or_else(|| scope.environment_id.to_string())
+            ),
+            permission: permission.to_string(),
+            scope: scope.clone(),
+            expires_at,
+        },
     })
+}
+
+fn snapshot_valid_locked(config: &R7Config, snapshot: &PolicySnapshot, now: SystemTime) -> bool {
+    snapshot.grant.expires_at > now
+        && config.generation == snapshot.generation
+        && config
+            .bindings
+            .iter()
+            .any(|binding| same_binding(binding, &snapshot.binding))
+        && config
+            .grants
+            .allows(&snapshot.grant.permission, &snapshot.grant.scope, now)
 }
 
 fn grant_live(state: &CoreState, grant: &Grant) -> bool {
@@ -813,18 +883,12 @@ fn policy_generation(state: &CoreState) -> u64 {
     state.r7_config.lock().expect("r7 config").generation
 }
 
-fn same_binding(left: &WatchBinding, right: &WatchBinding) -> bool {
-    left.manifest == right.manifest
-        && left.environment_id == right.environment_id
-        && left.installation_id == right.installation_id
-        && left.engine_id == right.engine_id
-}
-
-fn binding_still_current(state: &CoreState, session: &SessionRef, binding: &WatchBinding) -> bool {
-    state
-        .r7_binding_for(session)
-        .map(|current| same_binding(&current, binding))
-        .unwrap_or(false)
+/// Повторная проверка после await/IPC: expiry проверяется в момент вызова, а
+/// generation гарантирует, что grant/binding не были заменены.
+fn snapshot_valid(state: &CoreState, snapshot: &PolicySnapshot) -> bool {
+    let now = SystemTime::now();
+    let config = state.r7_config.lock().expect("r7 config");
+    snapshot_valid_locked(&config, snapshot, now)
 }
 
 fn approval_scope(session: &SessionRef, task_id: Option<&String>) -> GrantScope {
@@ -879,16 +943,13 @@ async fn create_task(
             error.to_string(),
         ));
     }
-    let Some(binding) = state.r7_binding_for(&body.session_ref) else {
-        return fail(PortError::unsupported(
-            "operator binding для этой установки не сконфигурирован",
-        ));
-    };
-    let grant = match operator_grant(&state, "session.send", &body.session_ref) {
-        Ok(grant) => grant,
+    let snapshot = match policy_snapshot(&state, "session.send", &session_scope(&body.session_ref))
+    {
+        Ok(snapshot) => snapshot,
         Err(error) => return fail_adapter(error),
     };
-    let generation = policy_generation(&state);
+    let binding = snapshot.binding.clone();
+    let grant = snapshot.grant.clone();
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -1009,10 +1070,7 @@ async fn create_task(
             };
         }
     };
-    if !grant_live(&state, &grant)
-        || !binding_still_current(&state, &body.session_ref, &binding)
-        || policy_generation(&state) != generation
-    {
+    if !snapshot_valid(&state, &snapshot) {
         adapter.shutdown().await;
         let error = PortError::permission_required("grant/binding/policy истёк после detect");
         let _ = fail_task_transition(&state, &record.task, &error);
@@ -1084,10 +1142,7 @@ async fn create_task(
         )
         .await;
     adapter.shutdown().await;
-    if !grant_live(&state, &grant)
-        || !binding_still_current(&state, &body.session_ref, &binding)
-        || policy_generation(&state) != generation
-    {
+    if !snapshot_valid(&state, &snapshot) {
         let error = PortError::permission_required(
             "grant/binding/policy истёк во время send; исход не выдан как успех",
         );
@@ -1339,11 +1394,13 @@ async fn session_history(
             "сессия не найдена discovery",
         ));
     }
-    let grant = match operator_grant(&state, "session.read", &body.session_ref) {
-        Ok(grant) => grant,
+    let snapshot = match policy_snapshot(&state, "session.read", &session_scope(&body.session_ref))
+    {
+        Ok(snapshot) => snapshot,
         Err(error) => return fail_adapter(error),
     };
-    let generation = policy_generation(&state);
+    let grant = snapshot.grant.clone();
+    let binding = snapshot.binding.clone();
     let mut adapter = match state
         .start_adapter_from_manifest_path(&binding.manifest)
         .await
@@ -1358,9 +1415,7 @@ async fn session_history(
             return fail_adapter(error);
         }
     };
-    if !grant_live(&state, &grant)
-        || !binding_still_current(&state, &body.session_ref, &binding)
-        || policy_generation(&state) != generation
+    if !snapshot_valid(&state, &snapshot)
         || !capabilities
             .iter()
             .any(|capability| capability.name == "session.read" && capability.supported)
@@ -1376,10 +1431,7 @@ async fn session_history(
     );
     let result = adapter.get_history(body.session_ref.clone()).await;
     adapter.shutdown().await;
-    if !grant_live(&state, &grant)
-        || !binding_still_current(&state, &body.session_ref, &binding)
-        || policy_generation(&state) != generation
-    {
+    if !snapshot_valid(&state, &snapshot) {
         return fail(PortError::permission_required(
             "grant/binding/policy истёк во время history; результат не выдан",
         ));
@@ -1459,11 +1511,12 @@ async fn attach_session(
     if let Err(response) = auth(&state, &headers) {
         return response;
     }
-    let Some(binding) = state.r7_binding_for(&body.session_ref) else {
-        return fail(PortError::unsupported(
-            "operator binding не сконфигурирован",
-        ));
+    let snapshot = match policy_snapshot(&state, "session.watch", &session_scope(&body.session_ref))
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fail_adapter(error),
     };
+    let binding = snapshot.binding.clone();
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -1479,10 +1532,7 @@ async fn attach_session(
             "сессия не найдена discovery",
         ));
     }
-    let grant = match operator_grant(&state, "session.watch", &body.session_ref) {
-        Ok(grant) => grant,
-        Err(error) => return fail_adapter(error),
-    };
+    let grant = snapshot.grant.clone();
     // Слот резервируется до любого spawn; permit освобождается при любом выходе.
     let permit = match state.r7_attachment_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
@@ -1493,7 +1543,6 @@ async fn attach_session(
             ));
         }
     };
-    let generation = state.r7_config.lock().expect("r7 config").generation;
     let mut adapter = match state
         .start_adapter_from_manifest_path(&binding.manifest)
         .await
@@ -1515,12 +1564,10 @@ async fn attach_session(
         adapter.shutdown().await;
         return fail(PortError::unsupported("адаптер не заявил session.attach"));
     }
-    if !grant_live(&state, &grant)
-        || state.r7_config.lock().expect("r7 config").generation != generation
-    {
+    if !snapshot_valid(&state, &snapshot) {
         adapter.shutdown().await;
         return fail(PortError::permission_required(
-            "grant/policy изменился во время attach setup",
+            "grant/binding/policy изменился во время attach setup",
         ));
     }
     adapter = adapter.with_policy(
@@ -1550,13 +1597,11 @@ async fn attach_session(
             "attach без attachment_id",
         ));
     };
-    if !grant_live(&state, &grant)
-        || state.r7_config.lock().expect("r7 config").generation != generation
-    {
+    if !snapshot_valid(&state, &snapshot) {
         let _ = adapter.detach_attachment(&adapter_id).await;
         adapter.shutdown().await;
         return fail(PortError::permission_required(
-            "grant/policy истёк во время attach",
+            "grant/binding/policy истёк во время attach",
         ));
     }
     let http_handle = format!(
@@ -1574,7 +1619,7 @@ async fn attach_session(
             expires_at: grant.expires_at,
             adapter_id: adapter_id.clone(),
             grant,
-            generation,
+            generation: snapshot.generation,
             _permit: permit,
         },
     );
@@ -2373,11 +2418,13 @@ async fn provision(
             "session_ref невалиден",
         ));
     }
-    let Some(binding) = state.r7_binding_for(&body.session_ref) else {
-        return fail(PortError::unsupported(
-            "operator binding не сконфигурирован",
-        ));
+    let mut requested_scope = session_scope(&body.session_ref);
+    requested_scope.task_id = body.task_id.clone();
+    let snapshot = match policy_snapshot(&state, "tool.provide", &requested_scope) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return fail(error),
     };
+    let binding = snapshot.binding.clone();
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -2412,13 +2459,8 @@ async fn provision(
             }
         }
     }
-    let mut scope = session_scope(&body.session_ref);
-    scope.task_id = body.task_id.clone();
-    let Some(expires_at) = state.r7_grant_expiry("tool.provide", &scope) else {
-        return fail(PortError::permission_required(
-            "нет действующего scoped grant tool.provide",
-        ));
-    };
+    let scope = requested_scope;
+    let expires_at = snapshot.grant.expires_at;
     let Some(program) = state.r7_mcp_server() else {
         return fail(PortError::unsupported(
             "MCP server не сконфигурирован оператором; provisioning недоступен",
@@ -2434,7 +2476,7 @@ async fn provision(
             ));
         }
     };
-    let generation = state.r7_config.lock().expect("r7 config").generation;
+    let generation = snapshot.generation;
     let now = SystemTime::now();
     let lease = now + Duration::from_millis(body.ttl_ms);
     let expires_at = lease.min(expires_at);
@@ -2483,11 +2525,7 @@ async fn provision(
             "MCP tools/list не соответствует bounded echo schema",
         ));
     }
-    if deadline <= Instant::now()
-        || state.r7_config.lock().expect("r7 config").generation != generation
-        || !state.r7_grant_allows("tool.provide", &scope)
-        || state.r7_binding_for(&body.session_ref).is_none()
-    {
+    if deadline <= Instant::now() || !snapshot_valid(&state, &snapshot) {
         client.shutdown().await;
         return fail(PortError::permission_required(
             "grant/binding/policy истёк во время MCP handshake",

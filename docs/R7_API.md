@@ -128,6 +128,17 @@ bounded echo schema/result are validated, and broken sessions are removed. The
 public mutable config handle is gone; only controlled policy replacement changes
 grants, bumping a generation checked by in-flight admission/poll/call.
 
+## Policy snapshot
+
+One `PolicySnapshot` reads the covering binding, the covering grant with its
+expiry and the policy generation under a single config lock; it is the only
+authorization input for discovery, task send, session history, attachment setup
+and MCP provision setup. It is rechecked after every await/IPC (expiry compared
+at check time, exact binding, generation). Discovery stages sessions and
+commits them under the same config lock together with `discovered`, so a
+revoked or expired discovery leaves no new Registry sessions and publishes
+nothing.
+
 ## Permissions and identity
 
 - Operator grant is narrowed to its actual expiry; no fresh/longer grant is
