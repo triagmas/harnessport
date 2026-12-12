@@ -2988,13 +2988,8 @@ mod discovery_binding_tests {
                 .map(|value| value.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .expect("permissions");
-        }
+        // Каталог создаёт CoreState с нужными правами/ACL; предварительное
+        // создание на Windows даёт наследуемый DACL и отвергается.
         let state = CoreState::new(&dir).expect("state");
         let original = binding(&dir, "inst-a", "a.json");
         let replacement = binding(&dir, "inst-b", "b.json");
@@ -3026,13 +3021,8 @@ mod discovery_binding_tests {
                 .map(|value| value.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .expect("permissions");
-        }
+        // Каталог создаёт CoreState с нужными правами/ACL; предварительное
+        // создание на Windows даёт наследуемый DACL и отвергается.
         let state = CoreState::new(&dir).expect("state");
         let first = binding(&dir, "inst-a", "a.json");
         let second = binding(&dir, "inst-b", "b.json");
