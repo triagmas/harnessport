@@ -35,11 +35,15 @@
 Code SHA **`44ac66e`** (Windows gate `F:\_tmp\r7review6win-final.log`).
 
 Commands were rerun with the exit status of the tool itself recorded (no pipe
-into `grep`/`head`), on the tree of `44ac66e` / evidence HEAD `5462478`:
+into `grep`/`head`):
 
-- `cargo test --workspace` → **rc 0**, 286 passed, 0 failed.
+- `cargo test --workspace` on HEAD `bb056d2` (tree identical to code SHA
+  `44ac66e`; later commits touch docs only) → **rc 0**, 286 passed, 0 failed,
+  log `/tmp/r7test-head-bb056d2.log`. An earlier explicit run on the same source
+  (`/tmp/r7review6a.log`) also returned rc 0 and 286/0.
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0** (stderr
-  `Finished dev profile`), captured in `/tmp/r7clippy6.log`.
+  `Finished dev profile`), captured in `/tmp/r7clippy6.log`, on the tree of
+  `44ac66e` / HEAD `5462478`.
 - `cargo fmt --all -- --check` → **rc 0** (`/tmp/r7fmt6.log`).
 - Node adapters + scanner `node --test …`: **84/84**.
 - `node daemon/test/catalog.mjs`: **8/8**.
