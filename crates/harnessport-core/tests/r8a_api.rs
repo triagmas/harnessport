@@ -101,6 +101,19 @@ impl ContainerExecutor for FixtureExecutor {
     }
 }
 
+struct SlowExecutor {
+    inner: FixtureExecutor,
+    delay: tokio::time::Duration,
+}
+
+#[async_trait]
+impl ContainerExecutor for SlowExecutor {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.execute(plan).await
+    }
+}
+
 fn inventory() -> InventorySnapshot {
     InventorySnapshot {
         environments: Vec::new(),
@@ -702,4 +715,45 @@ async fn r8a_stop_and_remove_require_approve_with_digest() {
     assert!(state.r8a_snapshot().sandboxes.is_empty());
     let plans = executor.plans.lock().expect("plans");
     assert_eq!(plans.len(), 4, "create + start + stop + remove");
+}
+
+#[tokio::test]
+async fn r8a_concurrent_approve_executes_once() {
+    let dir = TempDir::new();
+    let executor = Arc::new(SlowExecutor {
+        inner: FixtureExecutor::default(),
+        delay: tokio::time::Duration::from_millis(150),
+    });
+    let (state, address, token) =
+        start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-race"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let path = format!("/v1/sandboxes/{id}/approve");
+    let raw_first = send("POST", &path, &token, &approve);
+    let raw_second = send("POST", &path, &token, &approve);
+    let (first, second) = tokio::join!(request(address, &raw_first), request(address, &raw_second));
+    let ok = [&first, &second]
+        .iter()
+        .filter(|r| r.starts_with("HTTP/1.1 200"))
+        .count();
+    let conflict = [&first, &second]
+        .iter()
+        .filter(|r| r.starts_with("HTTP/1.1 409"))
+        .count();
+    assert_eq!(ok, 1, "ровно один approve исполняется: {first} {second}");
+    assert_eq!(conflict, 1, "второй получает 409: {first} {second}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
 }

@@ -79,6 +79,10 @@ pub struct CoreState {
     pub(crate) r8a: Arc<Mutex<r8a::R8aState>>,
     /// R8a operator configuration.
     pub(crate) r8a_config: Arc<Mutex<r8a::R8aConfig>>,
+    /// Сериализация approve по sandbox id: проверка состояния и запись
+    /// результата не должны пересекаться с исполнением.
+    pub(crate) r8a_sandbox_locks:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -415,6 +419,7 @@ impl CoreState {
             state_dir: Arc::new(state_dir.to_path_buf()),
             r8a: Arc::new(Mutex::new(r8a::R8aState::load(state_dir)?)),
             r8a_config: Arc::new(Mutex::new(r8a::R8aConfig::default())),
+            r8a_sandbox_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
 

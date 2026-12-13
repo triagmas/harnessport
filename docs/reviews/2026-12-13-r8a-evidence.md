@@ -89,6 +89,9 @@ socket).
   digest сверяется, create идёт как `create`+`start` (`planned → created →
   running`), stop — `created/running → stopped`, remove — удаление owned
   контейнера и записи; повторный/чужой digest отклоняется до исполнения.
+- Approve-мутации сериализованы по sandbox id: два параллельных approve с одним
+  digest исполняются один раз, второй получает `409` (регрессия
+  `r8a_concurrent_approve_executes_once` с медленным executor).
 - `POST /{id}/stop` и `DELETE /{id}` только планируют и возвращают
   `plan`+`plan_digest`; предупреждение `harnessportd` и docs описывают одну и ту
   же политику: каждая контейнерная мутация — только через approve.

@@ -873,6 +873,10 @@ async fn approve_sandbox(
     if let Err(response) = auth(&state, &headers) {
         return response;
     }
+    // Сериализация по sandbox id: два параллельных approve с одним digest не
+    // должны оба пройти проверку состояния до записи результата.
+    let lock = state.r8a_sandbox_lock(&id).await;
+    let _guard = lock.lock().await;
     let config = state.r8a_config.lock().expect("r8a config").clone();
     let sandbox = {
         let r8a = state.r8a.lock().expect("r8a");
@@ -1068,6 +1072,15 @@ impl CoreState {
     /// Снимок R8a-состояния.
     pub fn r8a_snapshot(&self) -> R8aState {
         self.r8a.lock().expect("r8a").clone()
+    }
+
+    /// Возвращает lock конкретного sandbox для сериализации мутаций.
+    pub(crate) async fn r8a_sandbox_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.r8a_sandbox_locks.lock().await;
+        locks
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Инспекция плана без выполнения (read-only).
