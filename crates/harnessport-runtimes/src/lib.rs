@@ -720,6 +720,7 @@ pub enum NetworkMode {
 
 /// Разрешённый mount в sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileMount {
     /// Разрешённый operator-каталог.
     pub source: PathBuf,
@@ -738,6 +739,7 @@ pub struct MountPolicy {
 
 /// ExecutionProfile owned sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionProfile {
     /// Идентификатор профиля (operator-defined).
     pub id: String,
@@ -1116,5 +1118,74 @@ impl ContainerExecutor for ApprovalGatedExecutor {
                 plan.command_line()
             ),
         ))
+    }
+}
+
+/// Исполнитель, который реально запускает ровно переданный argv через
+/// инжектируемый `CommandRunner`. Создаётся только при явном operator-opt-in;
+/// по умолчанию используется `ApprovalGatedExecutor`.
+pub struct OperatorExecutor<R: CommandRunner + Clone> {
+    runner: R,
+    timeout: Duration,
+    max_bytes: usize,
+}
+
+impl<R: CommandRunner + Clone> OperatorExecutor<R> {
+    /// Создаёт executor с ограниченным таймаутом и размером вывода.
+    pub fn new(runner: R) -> Self {
+        Self {
+            runner,
+            timeout: Duration::from_secs(120),
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+#[async_trait]
+impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<R> {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        let Some((executable, argv)) = plan.argv.split_first() else {
+            return Err(PortError::invalid_input("план не содержит executable"));
+        };
+        if executable.contains('/') || executable.contains('\\') || executable.contains("..") {
+            return Err(PortError::invalid_input(
+                "executable в плане должен быть именем из PATH",
+            ));
+        }
+        let arguments: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let output = self
+            .runner
+            .run(
+                std::path::Path::new(executable),
+                &arguments,
+                self.timeout,
+                self.max_bytes,
+            )
+            .await?;
+        if output.status != 0 {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("runtime {executable} завершился с кодом {}", output.status),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let container_id = match plan.action {
+            PlanAction::Create => {
+                let id = stdout.lines().last().unwrap_or("").trim().to_string();
+                if id.is_empty() || !id.chars().all(|symbol| symbol.is_ascii_alphanumeric()) {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "runtime не вернул container id",
+                    ));
+                }
+                Some(id)
+            }
+            _ => plan.container_id.clone(),
+        };
+        Ok(ActionOutcome {
+            action: plan.action,
+            container_id,
+            detail: format!("{executable} {:?}: ok", plan.action),
+        })
     }
 }

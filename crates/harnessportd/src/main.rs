@@ -71,6 +71,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let mut watch_installation: Option<String> = None;
     let mut watch_engine: Option<String> = None;
     let mut r7_config: Option<PathBuf> = None;
+    let mut r8a_config: Option<PathBuf> = None;
     let mut arguments = std::iter::once(first)
         .chain(rest)
         .filter(|item| !item.is_empty());
@@ -107,6 +108,15 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                     )
                 })?;
                 r7_config = Some(PathBuf::from(value));
+            }
+            "--r8a-config" => {
+                let value = arguments.next().ok_or_else(|| {
+                    PortError::new(
+                        harnessport_protocol::errors::ErrorCode::EngineError,
+                        "--r8a-config требует путь",
+                    )
+                })?;
+                r8a_config = Some(PathBuf::from(value));
             }
             "--watch-manifest" => {
                 let value = arguments.next().ok_or_else(|| {
@@ -202,6 +212,16 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                 harnessport_protocol::errors::ErrorCode::EngineError,
                 "watch-конфигурация неполная: нужны --watch-manifest, --watch-environment, --watch-installation",
             ));
+        }
+    }
+    if let Some(path) = r8a_config {
+        let (config, real) = harnessportd::load_r8a_config(&path)?;
+        state.set_r8a_config(config);
+        if real {
+            eprintln!(
+                "r8a: включено реальное исполнение согласованных планов (allow_real_execution=true); \
+                 каждая мутация требует approve с точным plan_digest"
+            );
         }
     }
     if let Err(error) = harnessportd::refresh_inventory(&state).await {

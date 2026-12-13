@@ -6,7 +6,9 @@ use harnessport_environments::local::{EngineCandidate, FsProbe, LocalProvider};
 use harnessport_environments::wsl::WslProvider;
 use harnessport_protocol::errors::PortError;
 use harnessport_protocol::identity::HostOs;
-use harnessport_runtimes::{CliRuntimeProvider, RuntimeKind, RuntimeProvider};
+use harnessport_runtimes::{
+    ApprovalGatedExecutor, CliRuntimeProvider, OperatorExecutor, RuntimeKind, RuntimeProvider,
+};
 use std::path::PathBuf;
 
 /// Заполняет инвентарь Core при старте демона (read-only, без запуска движков).
@@ -399,5 +401,198 @@ impl harnessport_environments::wsl::ConnectorSpawner for NoSpawner {
             harnessport_protocol::errors::ErrorCode::Unsupported,
             "doctor не запускает connector",
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R8a operator configuration.
+// ---------------------------------------------------------------------------
+
+use harnessport_core::r8a::{ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant};
+use harnessport_protocol::errors::ErrorCode;
+use serde::Deserialize;
+
+/// Файл operator-конфигурации R8a (`--r8a-config`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct R8aConfigFile {
+    /// Корни, разрешённые для mounts.
+    #[serde(default)]
+    pub mount_roots: Vec<PathBuf>,
+    /// Разрешённые ExecutionProfile.
+    #[serde(default)]
+    pub profiles: Vec<ExecutionProfile>,
+    /// Явные grants.
+    #[serde(default)]
+    pub grants: Vec<R8aGrantFile>,
+    /// Явный opt-in на реальное исполнение согласованных планов.
+    #[serde(default)]
+    pub allow_real_execution: bool,
+}
+
+/// Grant в operator-конфигурации.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct R8aGrantFile {
+    /// Одно из разрешённых действий R8a.
+    pub permission: String,
+    /// Среда.
+    pub environment_id: String,
+    /// Контейнер (external).
+    #[serde(default)]
+    pub container_id: Option<String>,
+    /// Task-scope.
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+const R8A_PERMISSIONS: [&str; 6] = [
+    "container.probe",
+    "container.attach",
+    "sandbox.create",
+    "sandbox.approve",
+    "sandbox.stop",
+    "sandbox.remove",
+];
+
+/// Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
+/// останавливает daemon. Возвращает `(config, real_execution_enabled)`.
+pub fn load_r8a_config(path: &std::path::Path) -> Result<(R8aConfig, bool), PortError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        PortError::new(
+            ErrorCode::EngineError,
+            format!("r8a-config {}: {error}", path.display()),
+        )
+    })?;
+    let file: R8aConfigFile = serde_json::from_slice(&bytes).map_err(|error| {
+        PortError::new(
+            ErrorCode::EngineError,
+            format!("r8a-config {}: {error}", path.display()),
+        )
+    })?;
+    let mount_policy = MountPolicy {
+        allowed_roots: file.mount_roots.clone(),
+    };
+    for profile in &file.profiles {
+        profile.validate(&mount_policy).map_err(|error| {
+            PortError::new(
+                error.code,
+                format!("профиль {}: {}", profile.id, error.message),
+            )
+        })?;
+    }
+    let mut grants = Vec::with_capacity(file.grants.len());
+    for grant in &file.grants {
+        if !R8A_PERMISSIONS.contains(&grant.permission.as_str()) {
+            return Err(PortError::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "разрешённые R8a permissions: {}",
+                    R8A_PERMISSIONS.join(", ")
+                ),
+            ));
+        }
+        let environment = harnessport_protocol::identity::EnvironmentId::new(&grant.environment_id)
+            .map_err(|error| {
+                PortError::new(
+                    ErrorCode::EngineError,
+                    format!("grant environment_id: {error}"),
+                )
+            })?;
+        grants.push(RuntimeGrant {
+            permission: grant.permission.clone(),
+            environment_id: environment,
+            container_id: grant.container_id.clone(),
+            task_id: grant.task_id.clone(),
+        });
+    }
+    let executor: std::sync::Arc<dyn harnessport_runtimes::ContainerExecutor> =
+        if file.allow_real_execution {
+            std::sync::Arc::new(OperatorExecutor::new(SystemCommandRunner))
+        } else {
+            std::sync::Arc::new(ApprovalGatedExecutor)
+        };
+    Ok((
+        R8aConfig {
+            executor,
+            mount_policy,
+            profiles: file.profiles,
+            grants,
+        },
+        file.allow_real_execution,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "harnessport-r8a-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&path).expect("dir");
+        path
+    }
+
+    const IMAGE: &str = "ghcr.io/acme/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn valid_config_loads_gated_by_default() {
+        let dir = temp_dir();
+        let path = dir.join("r8a.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"mount_roots":["/mnt/f/_Project"],"profiles":[{{"id":"sandbox-basic","image":"{IMAGE}","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true}}],"grants":[{{"permission":"sandbox.create","environment_id":"env-host"}}]}}"#
+            ),
+        )
+        .expect("write");
+        let (config, real) = load_r8a_config(&path).expect("config");
+        assert!(!real, "реальное исполнение по умолчанию запрещено");
+        assert_eq!(config.profiles.len(), 1);
+        assert_eq!(config.grants.len(), 1);
+    }
+
+    #[test]
+    fn real_execution_requires_explicit_opt_in() {
+        let dir = temp_dir();
+        let path = dir.join("r8a.json");
+        std::fs::write(&path, r#"{"allow_real_execution":true}"#).expect("write");
+        let (_config, real) = load_r8a_config(&path).expect("config");
+        assert!(real);
+    }
+
+    #[test]
+    fn root_profile_and_unknown_fields_fail_closed() {
+        let dir = temp_dir();
+        let path = dir.join("root.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"profiles":[{{"id":"bad","image":"{IMAGE}","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"0:0","mounts":[],"writable_root":true}}]}}"#
+            ),
+        )
+        .expect("write");
+        let error = load_r8a_config(&path).expect_err("root");
+        assert_eq!(error.code, ErrorCode::PermissionRequired);
+
+        let unknown = dir.join("unknown.json");
+        std::fs::write(&unknown, r#"{"unknown":1}"#).expect("write");
+        assert!(load_r8a_config(&unknown).is_err());
+
+        let bad_permission = dir.join("perm.json");
+        std::fs::write(
+            &bad_permission,
+            r#"{"grants":[{"permission":"container.destroy","environment_id":"env-host"}]}"#,
+        )
+        .expect("write");
+        let error = load_r8a_config(&bad_permission).expect_err("permission");
+        assert_eq!(error.code, ErrorCode::Unsupported);
     }
 }

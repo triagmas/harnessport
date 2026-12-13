@@ -127,6 +127,7 @@ fn grants() -> Vec<RuntimeGrant> {
         "container.probe",
         "container.attach",
         "sandbox.create",
+        "sandbox.approve",
         "sandbox.stop",
         "sandbox.remove",
     ]
@@ -330,7 +331,8 @@ async fn r8a_sandbox_create_is_idempotent_and_validates_profile() {
     let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-1"}"#;
     let first = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
     assert!(first.starts_with("HTTP/1.1 200"), "{first}");
-    assert!(first.contains("\"state\":\"running\""), "{first}");
+    assert!(first.contains("\"state\":\"planned\""), "{first}");
+    assert!(first.contains("\"approval_required\":true"), "{first}");
     let replay = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
     assert!(replay.contains("\"replayed\":true"), "{replay}");
     let conflict = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-other","request_key":"req-1"}"#;
@@ -355,13 +357,30 @@ async fn r8a_gated_executor_returns_approval_with_exact_plan() {
     .await;
     let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-approval"}"#;
     let response = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
-    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    assert!(response.contains("APPROVAL_REQUIRED"), "{response}");
-    assert!(response.contains("docker create"), "{response}");
-    assert!(response.contains("--network none"), "{response}");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let created: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    let digest = created["plan_digest"].as_str().expect("digest").to_string();
+    let id = created["sandbox"]["id"].as_str().expect("id").to_string();
+    assert!(response.contains("\"--network\",\"none\""), "{response}");
     let snapshot = state.r8a_snapshot();
-    let sandbox = snapshot.sandboxes.values().next().expect("planned sandbox");
-    assert_eq!(sandbox.state, SandboxState::Planned);
+    assert_eq!(snapshot.sandboxes[&id].state, SandboxState::Planned);
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let gated = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(gated.starts_with("HTTP/1.1 403"), "{gated}");
+    assert!(gated.contains("APPROVAL_REQUIRED"), "{gated}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
 }
 
 #[tokio::test]
@@ -371,17 +390,37 @@ async fn r8a_restart_marks_owned_sandbox_interrupted() {
     let (state, address, token) =
         start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
     let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-restart"}"#;
-    let response = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let approved = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
     let _ = state;
     let restarted = CoreState::new(&dir.0).expect("reopen");
     let snapshot = restarted.r8a_snapshot();
     assert_eq!(snapshot.recovered, 1);
-    assert_eq!(
-        snapshot.sandboxes.values().next().expect("sandbox").state,
-        SandboxState::Interrupted
-    );
-    let _ = address;
+    assert_eq!(snapshot.sandboxes[&id].state, SandboxState::Interrupted);
 }
 
 #[tokio::test]
@@ -418,5 +457,134 @@ async fn r8a_denies_when_grant_absent_and_rejects_root_profile() {
             .expect("error")
             .code,
         "{rejected}"
+    );
+}
+
+#[tokio::test]
+async fn r8a_approve_executes_exact_saved_plan_and_updates_ownership() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-approve"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
+    assert!(
+        executor.plans.lock().expect("plans").is_empty(),
+        "create не исполняется"
+    );
+
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let bad = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            r#"{"environment_id":"env-host","plan_digest":"deadbeef"}"#,
+        ),
+    )
+    .await;
+    assert!(bad.starts_with("HTTP/1.1 403"), "{bad}");
+    assert!(
+        executor.plans.lock().expect("plans").is_empty(),
+        "чужой digest не исполняется"
+    );
+
+    let approved = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
+    let snapshot = state.r8a_snapshot();
+    let sandbox = &snapshot.sandboxes[&id];
+    assert_eq!(sandbox.state, SandboxState::Running, "{approved}");
+    assert!(sandbox.container_id.is_some());
+    {
+        let plans = executor.plans.lock().expect("plans");
+        assert_eq!(plans.len(), 2, "create + start ровно один раз");
+        assert_eq!(plans[0].action, PlanAction::Create);
+        assert_eq!(plans[1].action, PlanAction::Start);
+    }
+
+    let replay = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(replay.starts_with("HTTP/1.1 409"), "{replay}");
+    assert_eq!(executor.plans.lock().expect("plans").len(), 2);
+}
+
+#[tokio::test]
+async fn r8a_approve_requires_grant() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token) =
+        start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-nogrant"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    state.set_r8a_config(harnessport_core::r8a::R8aConfig {
+        executor: Arc::new(FixtureExecutor::default()),
+        mount_policy: harnessport_core::r8a::MountPolicy::default(),
+        profiles: vec![profile("sandbox-basic")],
+        grants: grants()
+            .into_iter()
+            .filter(|grant| grant.permission != "sandbox.approve")
+            .collect(),
+    });
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
     );
 }

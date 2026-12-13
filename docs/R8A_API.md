@@ -37,6 +37,7 @@ Status: **implemented at contract level, actual runtime gate BLOCKED** — эт�
 | GET | `/v1/execution-profiles` | разрешённые профили и allowlist mounts |
 | POST/GET | `/v1/sandboxes` | создание (idempotent по `request_key`) / список |
 | GET/DELETE | `/v1/sandboxes/{id}` | чтение / удаление записи или owned контейнера |
+| POST | `/v1/sandboxes/{id}/approve` | исполнение точного сохранённого плана по `plan_digest` |
 | POST | `/v1/sandboxes/{id}/stop` | остановка owned sandbox |
 
 Все ответы помечены `"native": "NOT_VERIFIED"` там, где это относится к
@@ -52,9 +53,13 @@ Status: **implemented at contract level, actual runtime gate BLOCKED** — эт�
 
 - Реальное создание/остановка/удаление контейнеров и `exec`-probe требуют
   отдельного согласования точного плана (см. `docs/R8A_CONTAINERS.md`).
-- Исполнение согласованного плана и применение результата к ownership-записям
-  **не реализованы**: production-executor всегда возвращает `APPROVAL_REQUIRED`,
-  sandbox остаётся `planned`, reconciliation отсутствует. 
+- `POST /v1/sandboxes` только планирует; исполнение — `approve` с точным
+  `plan_digest`, которое выполняет сохранённый argv и обновляет ownership
+  (`planned → created → running`). При дефолтном `ApprovalGatedExecutor` approve
+  возвращает `APPROVAL_REQUIRED`; реальное исполнение возможно только при
+  `--r8a-config` с `"allow_real_execution": true` и на хосте с runtime.
+- `stop`/`remove` исполняются настроенным executor-ом и в дефолтной
+  конфигурации также возвращают `APPROVAL_REQUIRED` с планом.
 - Docker Desktop host-network и кросс-контекстная дедупликация Windows/WSL
   демонов не проверены; не заявляются.
 - Native engine provisioning внутри контейнера не реализовано.

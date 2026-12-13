@@ -75,16 +75,29 @@ path is not `Path::is_absolute` on Windows, so the forbidden-host-path check now
 runs before the absolute-path check (both platforms reject the docker/podman
 socket).
 
-## Не реализовано в R8a (явно)
+## Approval-путь и operator-конфигурация (реализовано)
 
-- Исполнение согласованного плана: production `ApprovalGatedExecutor` всегда
-  возвращает `APPROVAL_REQUIRED`; approve-маршрута и применения результата к
-  ownership-файлу нет, sandbox остаётся `planned`. Внешнее ручное выполнение
-  argv не наблюдается Core (reconciliation отсутствует). Сценарий B в части
-  реального lifecycle — UNIMPLEMENTED.
-- Operator-конфигурация R8a (profiles/grants/mount roots) в `harnessportd`
-  пока не задаётся CLI/env: конфиг выставляется только программно (state setter);
-  для реального развёртывания нужен отдельный operator-путь.
+- `POST /v1/sandboxes` только планирует: durable запись `planned`, точный
+  `plan_digest`; ни один runtime-вызов не выполняется.
+- `POST /v1/sandboxes/{id}/approve` (grant `sandbox.approve`, Task-scope)
+  исполняет ровно сохранённый план: digest сверяется, `create`+`start`
+  выполняются, ownership переходит `planned → created → running`, `container_id`
+  записывается; повторный approve из `running` — `409`.
+- `--r8a-config <json>`: `mount_roots`, `profiles`, `grants`,
+  `allow_real_execution`; неизвестные поля/невалидные профили/чужие permissions —
+  fail-closed. При `allow_real_execution=true` используется `OperatorExecutor`
+  (argv без shell, timeout 120s, ≤1 MiB), иначе `ApprovalGatedExecutor`, и
+  approve возвращает `APPROVAL_REQUIRED`.
+
+## Не реализовано / не проверено (явно)
+
+- Реальное исполнение approve-пути на docker/podman: на хосте нет runtime,
+  поэтому **NOT VERIFIED**; fixtures проверяют исполнение, переходы ownership и
+  отказ по digest.
+- Reconciliation с ручным исполнением вне Core (оператор запустил argv сам)
+  отсутствует: ownership меняется только через approve Core.
+- `stop`/`remove` в дефолтной конфигурации возвращают `APPROVAL_REQUIRED`;
+  реально исполняются только при `allow_real_execution=true`.
 
 ## Not verified / limits
 

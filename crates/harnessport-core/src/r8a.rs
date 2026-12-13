@@ -25,6 +25,7 @@ use harnessport_runtimes::{
 pub use harnessport_runtimes::{ExecutionProfile, MountPolicy, ProfileMount};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -185,6 +186,12 @@ pub struct OwnedSandbox {
     pub owner_start: u64,
     /// Состояние.
     pub state: SandboxState,
+    /// Сохранённый точный план создания (для approve-пути).
+    #[serde(default)]
+    pub plan: Option<ActionPlan>,
+    /// Digest сохранённого плана.
+    #[serde(default)]
+    pub plan_digest: Option<String>,
     /// Создан (unix ms).
     pub created_at_ms: u64,
 }
@@ -241,6 +248,16 @@ impl R8aState {
                 PortError::new(ErrorCode::EngineError, format!("r8a-owned.json: {error}"))
             })
     }
+}
+
+fn plan_digest(plan: &ActionPlan) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{:?}", plan.kind).as_bytes());
+    hasher.update(b"|");
+    hasher.update(format!("{:?}", plan.action).as_bytes());
+    hasher.update(b"|");
+    hasher.update(plan.command_line().as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 fn now_ms() -> u64 {
@@ -310,6 +327,7 @@ pub fn routes() -> Router<CoreState> {
             get(get_sandbox).delete(remove_sandbox),
         )
         .route("/v1/sandboxes/{id}/stop", post(stop_sandbox))
+        .route("/v1/sandboxes/{id}/approve", post(approve_sandbox))
 }
 
 async fn providers(State(state): State<CoreState>, headers: HeaderMap) -> Response {
@@ -628,90 +646,41 @@ async fn create_sandbox(
         container_id: None,
         summary: "create owned sandbox".to_string(),
     };
-    let create_outcome = config.executor.execute(&plan).await.and_then(|outcome| {
-        if outcome.action != PlanAction::Create {
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                "executor вернул чужое действие",
-            ));
-        }
-        Ok(outcome)
-    });
-    match create_outcome {
-        Ok(outcome) => {
-            let container_id = outcome.container_id.clone();
-            let mut sandbox = OwnedSandbox {
-                id: id.clone(),
-                runtime: format!("{runtime:?}").to_lowercase(),
-                container_id: container_id.clone(),
-                request_key: body.request_key.clone(),
-                profile_id: profile.id.clone(),
-                task_id: body.task_id.clone(),
-                owner_pid: std::process::id(),
-                owner_start: owner_start(),
-                state: SandboxState::Created,
-                created_at_ms: now_ms(),
-            };
-            if let Some(container_id) = container_id {
-                let start = sandbox_start_plan(runtime, &container_id);
-                if let Ok(start_outcome) = config.executor.execute(&start).await {
-                    if start_outcome.action == PlanAction::Start {
-                        sandbox.state = SandboxState::Running;
-                    }
-                }
-            }
-            let mut r8a = state.r8a.lock().expect("r8a");
-            r8a.request_keys
-                .insert(body.request_key.clone(), id.clone());
-            r8a.sandboxes.insert(id.clone(), sandbox.clone());
-            let directory = state.state_dir.as_ref().clone();
-            if let Err(error) = r8a.save(&directory) {
-                return fail(error);
-            }
-            Json(json!({
-                "sandbox": sandbox,
-                "plan": plan,
-                "native": "NOT_VERIFIED"
-            }))
-            .into_response()
-        }
-        Err(error) => {
-            let sandbox = OwnedSandbox {
-                id: id.clone(),
-                runtime: format!("{runtime:?}").to_lowercase(),
-                container_id: None,
-                request_key: body.request_key.clone(),
-                profile_id: profile.id.clone(),
-                task_id: body.task_id.clone(),
-                owner_pid: std::process::id(),
-                owner_start: owner_start(),
-                state: SandboxState::Planned,
-                created_at_ms: now_ms(),
-            };
-            {
-                let mut r8a = state.r8a.lock().expect("r8a");
-                r8a.request_keys
-                    .insert(body.request_key.clone(), id.clone());
-                r8a.sandboxes.insert(id.clone(), sandbox.clone());
-                let directory = state.state_dir.as_ref().clone();
-                let _ = r8a.save(&directory);
-            }
-            if error.code == ErrorCode::ApprovalRequired {
-                return (
-                    status_for(error.code),
-                    Json(json!({
-                        "sandbox": sandbox,
-                        "plan": plan,
-                        "approval_required": true,
-                        "error": error,
-                        "native": "NOT_VERIFIED"
-                    })),
-                )
-                    .into_response();
-            }
-            fail(error)
+    // Создание только планирует: исполнение — исключительно через approve с
+    // точным plan_digest, чтобы ownership-запись всегда соответствовала argv.
+    let digest = plan_digest(&plan);
+    let sandbox = OwnedSandbox {
+        id: id.clone(),
+        runtime: format!("{runtime:?}").to_lowercase(),
+        container_id: None,
+        request_key: body.request_key.clone(),
+        profile_id: profile.id.clone(),
+        task_id: body.task_id.clone(),
+        owner_pid: std::process::id(),
+        owner_start: owner_start(),
+        state: SandboxState::Planned,
+        plan: Some(plan.clone()),
+        plan_digest: Some(digest.clone()),
+        created_at_ms: now_ms(),
+    };
+    {
+        let mut r8a = state.r8a.lock().expect("r8a");
+        r8a.request_keys
+            .insert(body.request_key.clone(), id.clone());
+        r8a.sandboxes.insert(id.clone(), sandbox.clone());
+        let directory = state.state_dir.as_ref().clone();
+        if let Err(error) = r8a.save(&directory) {
+            return fail(error);
         }
     }
+    Json(json!({
+        "sandbox": sandbox,
+        "plan": plan,
+        "plan_digest": digest,
+        "approval_required": true,
+        "native": "NOT_VERIFIED"
+    }))
+    .into_response()
 }
 
 async fn get_sandbox(
@@ -879,6 +848,137 @@ async fn remove_sandbox(
     }
 }
 
+#[derive(Deserialize)]
+struct ApproveRequest {
+    environment_id: String,
+    plan_digest: String,
+}
+
+/// Approve-путь: исполняет ровно сохранённый план создания этого sandbox и
+/// применяет результат к ownership-записи. Привязан к Task через grant
+/// `sandbox.approve` и к точному digest плана.
+async fn approve_sandbox(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ApproveRequest>,
+) -> Response {
+    if let Err(response) = auth(&state, &headers) {
+        return response;
+    }
+    let config = state.r8a_config.lock().expect("r8a config").clone();
+    let sandbox = {
+        let r8a = state.r8a.lock().expect("r8a");
+        r8a.sandboxes.get(&id).cloned()
+    };
+    let Some(sandbox) = sandbox else {
+        return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
+    };
+    if !owned_by_current(&sandbox) {
+        return fail(PortError::new(
+            ErrorCode::Conflict,
+            "sandbox принадлежит другому Core",
+        ));
+    }
+    let Ok(environment) = EnvironmentId::new(&body.environment_id) else {
+        return fail(PortError::invalid_input("environment_id невалиден"));
+    };
+    if !config.granted(
+        "sandbox.approve",
+        &environment,
+        None,
+        sandbox.task_id.as_deref(),
+    ) {
+        return fail(PortError::permission_required(
+            "нужен scoped grant sandbox.approve",
+        ));
+    }
+    if sandbox.state != SandboxState::Planned {
+        return fail(PortError::new(
+            ErrorCode::Conflict,
+            "approve допускается только из состояния planned",
+        ));
+    }
+    let Some(plan) = sandbox.plan.clone() else {
+        return fail(PortError::new(
+            ErrorCode::Conflict,
+            "у sandbox нет сохранённого плана",
+        ));
+    };
+    let digest = plan_digest(&plan);
+    if digest != body.plan_digest || sandbox.plan_digest.as_deref() != Some(digest.as_str()) {
+        return fail(PortError::permission_required(
+            "plan_digest не совпадает с сохранённым планом; исполнение отклонено",
+        ));
+    }
+    let create_outcome = match config.executor.execute(&plan).await {
+        Ok(outcome) => outcome,
+        Err(error) if error.code == ErrorCode::ApprovalRequired => {
+            return (
+                status_for(error.code),
+                Json(json!({
+                    "plan": plan,
+                    "plan_digest": digest,
+                    "approval_required": true,
+                    "error": error,
+                    "native": "NOT_VERIFIED"
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => return fail(error),
+    };
+    if create_outcome.action != PlanAction::Create {
+        return fail(PortError::new(
+            ErrorCode::EngineError,
+            "executor вернул чужое действие",
+        ));
+    }
+    let mut updated = sandbox.clone();
+    updated.container_id = create_outcome.container_id.clone();
+    updated.state = SandboxState::Created;
+    if let Some(container_id) = create_outcome.container_id.clone() {
+        let start = sandbox_start_plan(
+            match parse_runtime(&sandbox.runtime) {
+                Ok(runtime) => runtime,
+                Err(error) => return fail(error),
+            },
+            &container_id,
+        );
+        match config.executor.execute(&start).await {
+            Ok(outcome) if outcome.action == PlanAction::Start => {
+                updated.state = SandboxState::Running;
+            }
+            Ok(_) => {
+                return fail(PortError::new(
+                    ErrorCode::EngineError,
+                    "executor вернул чужое действие",
+                ));
+            }
+            Err(error) => {
+                let mut r8a = state.r8a.lock().expect("r8a");
+                r8a.sandboxes.insert(id.clone(), updated.clone());
+                let directory = state.state_dir.as_ref().clone();
+                let _ = r8a.save(&directory);
+                return fail(error);
+            }
+        }
+    }
+    let mut r8a = state.r8a.lock().expect("r8a");
+    r8a.sandboxes.insert(id.clone(), updated.clone());
+    let directory = state.state_dir.as_ref().clone();
+    if let Err(error) = r8a.save(&directory) {
+        return fail(error);
+    }
+    Json(json!({
+        "sandbox": updated,
+        "plan_digest": digest,
+        "executed": true,
+        "native": "NOT_VERIFIED"
+    }))
+    .into_response()
+}
+
 fn parse_runtime(value: &str) -> Result<RuntimeKind, PortError> {
     match value {
         "docker" => Ok(RuntimeKind::Docker),
@@ -1001,6 +1101,8 @@ mod tests {
                 owner_pid: 999_999,
                 owner_start: 1,
                 state: SandboxState::Running,
+                plan: None,
+                plan_digest: None,
                 created_at_ms: 1,
             },
         );
