@@ -52,6 +52,9 @@ Status: **implemented at contract level, actual runtime gate BLOCKED** — эт�
 
 - Реальное создание/остановка/удаление контейнеров и `exec`-probe требуют
   отдельного согласования точного плана (см. `docs/R8A_CONTAINERS.md`).
+- Исполнение согласованного плана и применение результата к ownership-записям
+  **не реализованы**: production-executor всегда возвращает `APPROVAL_REQUIRED`,
+  sandbox остаётся `planned`, reconciliation отсутствует. 
 - Docker Desktop host-network и кросс-контекстная дедупликация Windows/WSL
   демонов не проверены; не заявляются.
 - Native engine provisioning внутри контейнера не реализовано.

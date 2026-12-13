@@ -75,6 +75,17 @@ path is not `Path::is_absolute` on Windows, so the forbidden-host-path check now
 runs before the absolute-path check (both platforms reject the docker/podman
 socket).
 
+## Не реализовано в R8a (явно)
+
+- Исполнение согласованного плана: production `ApprovalGatedExecutor` всегда
+  возвращает `APPROVAL_REQUIRED`; approve-маршрута и применения результата к
+  ownership-файлу нет, sandbox остаётся `planned`. Внешнее ручное выполнение
+  argv не наблюдается Core (reconciliation отсутствует). Сценарий B в части
+  реального lifecycle — UNIMPLEMENTED.
+- Operator-конфигурация R8a (profiles/grants/mount roots) в `harnessportd`
+  пока не задаётся CLI/env: конфиг выставляется только программно (state setter);
+  для реального развёртывания нужен отдельный operator-путь.
+
 ## Not verified / limits
 
 - Actual docker/podman discovery, create/start/stop/remove, `exec` probe, and
