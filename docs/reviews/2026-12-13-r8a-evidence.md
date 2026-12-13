@@ -43,7 +43,7 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, this branch)
+## Verification (Linux, code SHA `b3d9763`)
 
 Commands with their own exit codes (no pipe masking):
 
@@ -62,6 +62,18 @@ New R8a tests:
   grant-denied attach, observe-only attach/detach, probe plan with no executor
   call, idempotent create + profile conflict, approval gating with exact plan,
   restart → `interrupted`, root-profile rejection.
+
+## Verification (Windows, code SHA `b3d9763`)
+
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=b3d9763…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win2.log`).
+- Rust: **240 passed, 0 failed**.
+- Node adapters: **81 passed, 0 failed, 2 skipped**.
+
+One Windows-only defect found and fixed before the green run: a POSIX socket
+path is not `Path::is_absolute` on Windows, so the forbidden-host-path check now
+runs before the absolute-path check (both platforms reject the docker/podman
+socket).
 
 ## Not verified / limits
 
