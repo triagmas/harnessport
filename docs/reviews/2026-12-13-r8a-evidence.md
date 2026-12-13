@@ -43,7 +43,7 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `e551a6e`)
+## Verification (Linux, code SHA `7bd5d2f`)
 
 Commands with their own exit codes (no pipe masking):
 
@@ -81,10 +81,10 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `e551a6e`)
+## Verification (Windows, code SHA `7bd5d2f`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=e551a6e…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win9.log`).
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=7bd5d2f…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win10.log`).
 - Rust: **254 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
@@ -138,8 +138,9 @@ socket).
   declares `requires_runtime` and approve fails closed with `501` when the CLI
   is absent; scenario docs now state A = recipe only, B = fixtures only,
   C = observe/probe plan only.
-- **Tests:** 16 `r8a_api` cases (concurrent create, concurrent approve with
-  recorded executor calls, ambiguous create, environment substitution, writable
+- **Tests:** 16 `r8a_api` cases; concurrent create runs on a 4-worker runtime
+  with a server-side barrier before the ownership lock (one insert + one replay),
+  concurrent approve is multi-threaded with recorded executor calls, ambiguous create, environment substitution, writable
   mount grant, remote endpoint, stop/remove approve, recovery) + unit tests for
   broad/comma/missing mounts and `executing` recovery.
 
