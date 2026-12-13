@@ -943,18 +943,20 @@ fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), Port
             source.display()
         )));
     }
-    if !source.is_absolute() {
-        return Err(PortError::unsupported(
-            "mount source должен быть абсолютным",
-        ));
-    }
-    // Broad roots запрещены даже если operator явно их указал.
+    // Broad roots проверяются до платформенной абсолютности: "/" не absolute
+    // на Windows, но всё равно запрещён.
+    let normalized = source.to_string_lossy().replace('\\', "/");
     for root in BROAD_ROOTS {
-        if source == std::path::Path::new(root) {
+        if normalized == root {
             return Err(PortError::permission_required(format!(
                 "слишком широкий mount root: {root}"
             )));
         }
+    }
+    if !source.is_absolute() {
+        return Err(PortError::unsupported(
+            "mount source должен быть абсолютным",
+        ));
     }
     let metadata = std::fs::symlink_metadata(source).map_err(|error| {
         PortError::unsupported(format!("mount source {}: {error}", source.display()))
