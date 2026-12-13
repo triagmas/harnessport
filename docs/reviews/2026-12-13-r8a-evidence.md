@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `6dd9c80`)
+## Verification (Linux, code SHA `bb8ce90`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 301 passed, 0 failed.
+- `cargo test --workspace` → **rc 0**, 303 passed, 0 failed.
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**.
@@ -68,11 +68,11 @@ New R8a tests:
   explicit `allow_real_execution`, root profile/unknown field/foreign
   permission fail-closed).
 
-## Verification (Windows, code SHA `6dd9c80`)
+## Verification (Windows, code SHA `bb8ce90`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=6dd9c80…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win3.log`).
-- Rust: **245 passed, 0 failed**.
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=bb8ce90…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win4.log`).
+- Rust: **247 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
 One Windows-only defect found and fixed before the green run: a POSIX socket
