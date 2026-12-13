@@ -803,7 +803,6 @@ async fn r8a_concurrent_create_same_key_is_atomic() {
         replayed, 1,
         "ровно один вставляет запись, второй получает replay"
     );
-    state.set_r8a_create_barrier(None);
 }
 
 struct AmbiguousExecutor {

@@ -811,13 +811,16 @@ async fn create_sandbox(
         created_at_ms: now_ms(),
     };
     // Test-only: оба запроса доходят до границы create до захвата lock.
-    let barrier = state
-        .r8a_create_barrier
-        .lock()
-        .expect("r8a barrier")
-        .clone();
-    if let Some(barrier) = barrier {
-        barrier.wait().await;
+    #[cfg(test)]
+    {
+        let barrier = state
+            .r8a_create_barrier
+            .lock()
+            .expect("r8a barrier")
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
     }
     // Compare + insert + persist — одна атомарная секция под общим lock.
     let mut r8a = state.r8a.lock().expect("r8a");
@@ -1417,8 +1420,8 @@ fn fnv1a(value: &str) -> String {
 impl CoreState {
     /// Test-only: барьер, который оба параллельных create проходят до захвата
     /// общего lock. Позволяет детерминированно проверить атомарность.
-    #[doc(hidden)]
-    pub fn set_r8a_create_barrier(&self, barrier: Option<Arc<tokio::sync::Barrier>>) {
+    #[cfg(test)]
+    pub(crate) fn set_r8a_create_barrier(&self, barrier: Option<Arc<tokio::sync::Barrier>>) {
         *self.r8a_create_barrier.lock().expect("r8a barrier") = barrier;
     }
 
@@ -1568,6 +1571,83 @@ mod tests {
             loaded.sandboxes["sbx-exec"].state,
             SandboxState::Interrupted
         );
+    }
+
+    struct NoopExecutor;
+
+    #[async_trait::async_trait]
+    impl ContainerExecutor for NoopExecutor {
+        async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+            Ok(ActionOutcome {
+                action: plan.action,
+                container_id: Some("ctr-test".to_string()),
+                detail: "noop".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_create_is_atomic_under_barrier() {
+        use axum::extract::State;
+        let directory = std::env::temp_dir().join(format!(
+            "harnessport-r8a-race-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state = CoreState::new(&directory).expect("state");
+        let environment = EnvironmentId::new("env-host").expect("env");
+        state.set_r8a_config(R8aConfig {
+            executor: Arc::new(NoopExecutor),
+            mount_policy: MountPolicy::default(),
+            profiles: vec![ExecutionProfile::basic(format!(
+                "ghcr.io/acme/sandbox@sha256:{}",
+                "a".repeat(64)
+            ))],
+            grants: vec![RuntimeGrant {
+                permission: "sandbox.create".to_string(),
+                environment_id: environment.clone(),
+                container_id: None,
+                task_id: None,
+            }],
+        });
+        state.set_r8a_create_barrier(Some(Arc::new(tokio::sync::Barrier::new(2))));
+        let token = std::fs::read_to_string(directory.join("api-token"))
+            .expect("token")
+            .trim()
+            .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let body = || CreateSandboxRequest {
+            runtime: "docker".to_string(),
+            environment_id: "env-host".to_string(),
+            profile_id: "sandbox-basic".to_string(),
+            request_key: "req-unit-race".to_string(),
+            task_id: None,
+        };
+        let first = create_sandbox(State(state.clone()), headers.clone(), Json(body()));
+        let second = create_sandbox(State(state.clone()), headers, Json(body()));
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        let first_body = axum::body::to_bytes(first.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let second_body = axum::body::to_bytes(second.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let first: serde_json::Value = serde_json::from_slice(&first_body).expect("json");
+        let second: serde_json::Value = serde_json::from_slice(&second_body).expect("json");
+        assert_eq!(first["sandbox"]["id"], second["sandbox"]["id"]);
+        let replayed = [&first, &second]
+            .iter()
+            .filter(|value| value["replayed"] == true)
+            .count();
+        assert_eq!(replayed, 1, "ровно один insert и один replay");
+        assert_eq!(state.r8a_snapshot().sandboxes.len(), 1);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

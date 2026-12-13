@@ -80,6 +80,7 @@ pub struct CoreState {
     /// R8a operator configuration.
     pub(crate) r8a_config: Arc<Mutex<r8a::R8aConfig>>,
     /// Test-only барьер на границе create (детерминированная гонка).
+    #[cfg(test)]
     pub(crate) r8a_create_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
 
@@ -417,6 +418,7 @@ impl CoreState {
             state_dir: Arc::new(state_dir.to_path_buf()),
             r8a: Arc::new(Mutex::new(r8a::R8aState::load(state_dir)?)),
             r8a_config: Arc::new(Mutex::new(r8a::R8aConfig::default())),
+            #[cfg(test)]
             r8a_create_barrier: Arc::new(Mutex::new(None)),
         })
     }
