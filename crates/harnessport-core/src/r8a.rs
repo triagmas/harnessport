@@ -1018,9 +1018,28 @@ async fn remove_sandbox(
         ));
     }
     if sandbox.container_id.is_none() {
-        // Cleanup-only: удаляем незапущенную запись; tombstone по request_key
-        // остаётся, повторное создание с тем же ключом запрещено.
+        // Cleanup-only, но только для записи, которая точно не запускалась:
+        // состояние перепроверяется под общим lock (клон мог устареть), а
+        // Interrupted без ID — это неизвестный результат, его сохраняем.
         let mut r8a = state.r8a.lock().expect("r8a");
+        let Some(current) = r8a.sandboxes.get(&id) else {
+            return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
+        };
+        if current.container_id.is_some()
+            || current.state == SandboxState::Executing
+            || current.environment_id != sandbox.environment_id
+        {
+            return fail(PortError::new(
+                ErrorCode::Conflict,
+                "состояние изменилось: удаление записи отклонено",
+            ));
+        }
+        if !matches!(current.state, SandboxState::Planned | SandboxState::Stopped) {
+            return fail(PortError::new(
+                ErrorCode::Conflict,
+                "Interrupted/неизвестный ресурс требует reconciliation, а не cleanup",
+            ));
+        }
         r8a.sandboxes.remove(&id);
         let directory = state.state_dir.as_ref().clone();
         if let Err(error) = r8a.save(&directory) {
@@ -1106,17 +1125,12 @@ async fn approve_sandbox(
         return fail(error);
     }
     if config.executor.requires_runtime() {
-        let runtime = match parse_runtime(&sandbox.runtime) {
-            Ok(runtime) => runtime,
-            Err(error) => return fail(error),
-        };
-        let availability = runtime_availability(runtime);
-        if !availability.available {
-            return fail(PortError::new(
-                ErrorCode::NotVerified,
-                format!("runtime {runtime:?} недоступен: {}", availability.detail),
-            ));
-        }
+        // Реальное исполнение заблокировано до сертификации runtime: никаких
+        // вызовов процесса, независимо от наличия CLI в PATH.
+        return fail(PortError::new(
+            ErrorCode::NotVerified,
+            "реальное исполнение заблокировано до сертификации runtime",
+        ));
     }
     // Атомарный claim: ровно один approve переводит запись в Executing.
     let previous_state = {
@@ -1151,7 +1165,9 @@ async fn approve_sandbox(
     let plan = match action_plan(&sandbox, action) {
         Ok(plan) => plan,
         Err(error) => {
-            set_state(&state, &id, previous_state);
+            if let Err(error) = set_state(&state, &id, previous_state) {
+                return fail(error);
+            }
             return fail(error);
         }
     };
@@ -1162,7 +1178,9 @@ async fn approve_sandbox(
         match binder(plan, &sandbox.endpoint) {
             Ok(plan) => plan,
             Err(error) => {
-                set_state(&state, &id, previous_state);
+                if let Err(error) = set_state(&state, &id, previous_state) {
+                    return fail(error);
+                }
                 return fail(error);
             }
         }
@@ -1180,7 +1198,9 @@ async fn approve_sandbox(
         _ => true,
     };
     if !plan_matches || digest != body.plan_digest {
-        set_state(&state, &id, previous_state);
+        if let Err(error) = set_state(&state, &id, previous_state) {
+            return fail(error);
+        }
         return fail(PortError::permission_required(
             "plan_digest не совпадает с точным сохранённым планом",
         ));
@@ -1188,7 +1208,9 @@ async fn approve_sandbox(
     let outcome = match config.executor.execute(&plan).await {
         Ok(outcome) => outcome,
         Err(error) if error.code == ErrorCode::ApprovalRequired => {
-            set_state(&state, &id, previous_state);
+            if let Err(error) = set_state(&state, &id, previous_state) {
+                return fail(error);
+            }
             return (
                 status_for(error.code),
                 Json(json!({
@@ -1204,7 +1226,9 @@ async fn approve_sandbox(
         Err(error) => {
             // Неоднозначный исход: не откатываем и не повторяем; запись
             // помечается interrupted до ручной сверки.
-            set_state(&state, &id, SandboxState::Interrupted);
+            if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                return fail(error);
+            }
             return fail(error);
         }
     };
@@ -1214,7 +1238,9 @@ async fn approve_sandbox(
         _ => PlanAction::Remove,
     };
     if outcome.action != expected {
-        set_state(&state, &id, SandboxState::Interrupted);
+        if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+            return fail(error);
+        }
         return fail(PortError::new(
             ErrorCode::EngineError,
             "executor вернул чужое действие",
@@ -1223,7 +1249,9 @@ async fn approve_sandbox(
     match action {
         "create" => {
             let Some(container_id) = outcome.container_id.clone() else {
-                set_state(&state, &id, SandboxState::Interrupted);
+                if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                    return fail(error);
+                }
                 return fail(PortError::new(
                     ErrorCode::EngineError,
                     "create не вернул container id: результат неизвестен",
@@ -1231,7 +1259,9 @@ async fn approve_sandbox(
             };
             let mut updated = sandbox.clone();
             updated.container_id = Some(container_id.clone());
-            updated.state = SandboxState::Created;
+            // Claim продолжается до завершения start: конкурентные stop/remove
+            // не могут захватить запись, пока start в полёте.
+            updated.state = SandboxState::Executing;
             {
                 let mut r8a = state.r8a.lock().expect("r8a");
                 r8a.sandboxes.insert(id.clone(), updated.clone());
@@ -1240,19 +1270,30 @@ async fn approve_sandbox(
                     return fail(error);
                 }
             }
-            // Повторная проверка политики перед start: конфиг мог измениться.
             let config = state.r8a_config.lock().expect("r8a config").clone();
+            if config.executor.requires_runtime() {
+                if let Err(error) = set_state(&state, &id, SandboxState::Created) {
+                    return fail(error);
+                }
+                return fail(PortError::new(
+                    ErrorCode::NotVerified,
+                    "реальное исполнение заблокировано до сертификации runtime",
+                ));
+            }
             if let Err(error) = policy_allows(&config, &updated, "create") {
+                if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                    return fail(save_error);
+                }
                 return fail(error);
             }
-            let start = match action_plan(&updated, "stop") {
-                Ok(_) => sandbox_start_plan(
-                    parse_runtime(&updated.runtime).unwrap_or(RuntimeKind::Docker),
-                    &container_id,
-                ),
+            let runtime = match parse_runtime(&updated.runtime) {
+                Ok(runtime) => runtime,
                 Err(error) => return fail(error),
             };
-            let start = match binder(start, &updated.endpoint) {
+            let start = match binder(
+                sandbox_start_plan(runtime, &container_id),
+                &updated.endpoint,
+            ) {
                 Ok(plan) => plan,
                 Err(error) => return fail(error),
             };
@@ -1273,11 +1314,39 @@ async fn approve_sandbox(
                     }))
                     .into_response()
                 }
-                Ok(_) => fail(PortError::new(
-                    ErrorCode::EngineError,
-                    "executor вернул чужое действие",
-                )),
-                Err(error) => fail(error),
+                Ok(_) => {
+                    if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                        return fail(error);
+                    }
+                    fail(PortError::new(
+                        ErrorCode::EngineError,
+                        "executor вернул чужое действие на start",
+                    ))
+                }
+                Err(error) if error.code == ErrorCode::ApprovalRequired => {
+                    // Доказанный отказ до dispatch: контейнер создан, но не
+                    // запущен; ownership сохраняется как created.
+                    if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                        return fail(save_error);
+                    }
+                    (
+                        status_for(error.code),
+                        Json(json!({
+                            "plan": start,
+                            "approval_required": true,
+                            "error": error,
+                            "native": "NOT_VERIFIED"
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(error) => {
+                    // Неопределённый исход start: сохраняем Interrupted и ID.
+                    if let Err(save_error) = set_state(&state, &id, SandboxState::Interrupted) {
+                        return fail(save_error);
+                    }
+                    fail(error)
+                }
             }
         }
         "stop" => {
@@ -1384,13 +1453,13 @@ fn policy_allows(
     Ok(())
 }
 
-fn set_state(state: &CoreState, id: &str, next: SandboxState) {
+fn set_state(state: &CoreState, id: &str, next: SandboxState) -> Result<(), PortError> {
     let mut r8a = state.r8a.lock().expect("r8a");
     if let Some(sandbox) = r8a.sandboxes.get_mut(id) {
         sandbox.state = next;
     }
     let directory = state.state_dir.as_ref().clone();
-    let _ = r8a.save(&directory);
+    r8a.save(&directory)
 }
 
 fn parse_runtime(value: &str) -> Result<RuntimeKind, PortError> {

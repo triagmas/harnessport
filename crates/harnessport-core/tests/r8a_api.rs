@@ -987,3 +987,207 @@ async fn r8a_rejects_remote_runtime_endpoint() {
     .await;
     assert!(probe.starts_with("HTTP/1.1 501"), "{probe}");
 }
+
+struct GatedExecutor {
+    plans: Mutex<Vec<ActionPlan>>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    ambiguous_start: bool,
+}
+
+#[async_trait]
+impl ContainerExecutor for GatedExecutor {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        self.plans.lock().expect("plans").push(plan.clone());
+        match plan.action {
+            PlanAction::Create => Ok(ActionOutcome {
+                action: PlanAction::Create,
+                container_id: Some("ctr-gated".to_string()),
+                detail: "create".to_string(),
+            }),
+            PlanAction::Start => {
+                self.started.notify_waiters();
+                if self.ambiguous_start {
+                    return Err(PortError::new(ErrorCode::Timeout, "start ответ потерян"));
+                }
+                self.release.notified().await;
+                Ok(ActionOutcome {
+                    action: PlanAction::Start,
+                    container_id: Some("ctr-gated".to_string()),
+                    detail: "start".to_string(),
+                })
+            }
+            other => Ok(ActionOutcome {
+                action: other,
+                container_id: Some("ctr-gated".to_string()),
+                detail: "other".to_string(),
+            }),
+        }
+    }
+}
+
+async fn create_planned(address: SocketAddr, token: &str, key: &str) -> (String, String) {
+    let create = format!(
+        r#"{{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"{key}"}}"#
+    );
+    let response = request(address, &send("POST", "/v1/sandboxes", token, &create)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    (
+        body["sandbox"]["id"].as_str().expect("id").to_string(),
+        body["plan_digest"].as_str().expect("digest").to_string(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_start_in_flight_blocks_stop_and_remove() {
+    let dir = TempDir::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let executor = Arc::new(GatedExecutor {
+        plans: Mutex::new(Vec::new()),
+        started: started.clone(),
+        release: release.clone(),
+        ambiguous_start: false,
+    });
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let (id, digest) = create_planned(address, &token, "req-gate").await;
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let token_for_task = token.clone();
+    let id_for_task = id.clone();
+    let approve_task = tokio::spawn(async move {
+        request(
+            address,
+            &send(
+                "POST",
+                &format!("/v1/sandboxes/{id_for_task}/approve"),
+                &token_for_task,
+                &approve,
+            ),
+        )
+        .await
+    });
+    started.notified().await;
+    let stop = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    let remove = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 409"), "{stop}");
+    assert!(remove.starts_with("HTTP/1.1 409"), "{remove}");
+    release.notify_waiters();
+    let approved = approve_task.await.expect("approve task");
+    assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
+
+    // дождаться завершения approve после stop/remove-проверок
+    let snapshot = state.r8a_snapshot();
+    assert_eq!(snapshot.sandboxes[&id].state, SandboxState::Running);
+    let plans = executor.plans.lock().expect("plans");
+    assert_eq!(plans.len(), 2, "stop/remove не вызвали executor: {plans:?}");
+}
+
+#[tokio::test]
+async fn r8a_ambiguous_start_keeps_interrupted_and_container_id() {
+    let dir = TempDir::new();
+    let executor = Arc::new(GatedExecutor {
+        plans: Mutex::new(Vec::new()),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        ambiguous_start: true,
+    });
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let (id, digest) = create_planned(address, &token, "req-amb").await;
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let raw = send(
+        "POST",
+        &format!("/v1/sandboxes/{id}/approve"),
+        &token,
+        &approve,
+    );
+    let response = request(address, &raw).await;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    let snapshot = state.r8a_snapshot();
+    let sandbox = &snapshot.sandboxes[&id];
+    assert_eq!(sandbox.state, SandboxState::Interrupted);
+    assert_eq!(sandbox.container_id.as_deref(), Some("ctr-gated"));
+}
+
+struct RealRuntimeExecutor {
+    calls: AtomicU64,
+}
+
+#[async_trait]
+impl ContainerExecutor for RealRuntimeExecutor {
+    fn requires_runtime(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(ActionOutcome {
+            action: plan.action,
+            container_id: Some("must-not-happen".to_string()),
+            detail: "forbidden".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn r8a_real_executor_is_blocked_before_any_call() {
+    let dir = TempDir::new();
+    let executor = Arc::new(RealRuntimeExecutor {
+        calls: AtomicU64::new(0),
+    });
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let (id, digest) = create_planned(address, &token, "req-real").await;
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let response = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
+}

@@ -37,8 +37,9 @@ NOT VERIFIED**. Fixture coverage is not a native evidence.
   must not be symlinks, must not contain `,` or `..`, must not be broad roots,
   must canonicalize inside an operator root, and target only `/workspace` or
   `/data`; writable mounts additionally require `sandbox.mount_write`.
-- The real executor reports `requires_runtime`; approve fails closed (501) when
-  the CLI is absent. The default executor always returns `APPROVAL_REQUIRED`.
+- The real executor reports `requires_runtime`; approve refuses it with `501`
+  before any process call. Real execution is blocked until runtime certification;
+  the default executor always returns `APPROVAL_REQUIRED`.
 
 ## Routes
 

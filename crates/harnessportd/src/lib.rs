@@ -7,7 +7,7 @@ use harnessport_environments::wsl::WslProvider;
 use harnessport_protocol::errors::PortError;
 use harnessport_protocol::identity::HostOs;
 use harnessport_runtimes::{
-    ApprovalGatedExecutor, CliRuntimeProvider, OperatorExecutor, RuntimeKind, RuntimeProvider,
+    ApprovalGatedExecutor, CliRuntimeProvider, RuntimeKind, RuntimeProvider,
 };
 use std::path::PathBuf;
 
@@ -507,12 +507,17 @@ pub fn load_r8a_config(path: &std::path::Path) -> Result<(R8aConfig, bool), Port
             task_id: grant.task_id.clone(),
         });
     }
+    if file.allow_real_execution {
+        // Реальное исполнение заблокировано до отдельной сертификации runtime:
+        // наличие CLI/сокета не доказывает capabilities, ownership и enforcement.
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "allow_real_execution=true заблокировано до сертификации runtime; \
+             используйте план/approve с default ApprovalGatedExecutor",
+        ));
+    }
     let executor: std::sync::Arc<dyn harnessport_runtimes::ContainerExecutor> =
-        if file.allow_real_execution {
-            std::sync::Arc::new(OperatorExecutor::new(SystemCommandRunner))
-        } else {
-            std::sync::Arc::new(ApprovalGatedExecutor)
-        };
+        std::sync::Arc::new(ApprovalGatedExecutor);
     Ok((
         R8aConfig {
             executor,
@@ -555,18 +560,18 @@ mod tests {
         )
         .expect("write");
         let (config, real) = load_r8a_config(&path).expect("config");
-        assert!(!real, "реальное исполнение по умолчанию запрещено");
+        assert!(!real, "реальное исполнение заблокировано");
         assert_eq!(config.profiles.len(), 1);
         assert_eq!(config.grants.len(), 1);
     }
 
     #[test]
-    fn real_execution_requires_explicit_opt_in() {
+    fn real_execution_is_blocked_until_certified() {
         let dir = temp_dir();
         let path = dir.join("r8a.json");
         std::fs::write(&path, r#"{"allow_real_execution":true}"#).expect("write");
-        let (_config, real) = load_r8a_config(&path).expect("config");
-        assert!(real);
+        let error = load_r8a_config(&path).expect_err("blocked");
+        assert_eq!(error.code, ErrorCode::NotVerified);
     }
 
     #[test]

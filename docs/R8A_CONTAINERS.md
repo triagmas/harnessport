@@ -34,10 +34,13 @@ executed. Fixtures validate the contract, not the runtime.
    and ownership PID/start prevents adoption.
 
 Executor choice: default `ApprovalGatedExecutor` refuses every mutation
-(`APPROVAL_REQUIRED`); `OperatorExecutor` runs the approved argv without shell
-(timeout 120 s, output ≤1 MiB) and is enabled only by
-`--r8a-config` with `"allow_real_execution": true`; it fails closed (501) if the
-runtime CLI is missing. No runtime call is made by this repository's tests.
+(`APPROVAL_REQUIRED`). Real execution is **blocked until runtime certification**:
+`--r8a-config` with `"allow_real_execution": true` is rejected at load with
+`NOT_VERIFIED`, and any programmatically configured executor that declares
+`requires_runtime` is refused with `501` before dispatch (including the start
+step after a config change). Availability in PATH is not treated as proof of
+capabilities, daemon ownership or enforcement. Plans and the fixture executor
+remain available; no runtime call is made by this repository's tests.
 
 ## Operator configuration
 
@@ -48,7 +51,7 @@ runtime CLI is missing. No runtime call is made by this repository's tests.
   "mount_roots": ["/mnt/f/_Project"],
   "profiles": [{"id":"sandbox-basic","image":"repo@sha256:<64 hex>","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true}],
   "grants": [{"permission":"sandbox.create","environment_id":"env-host"}],
-  "allow_real_execution": false
+  "allow_real_execution": false  // true отклоняется: real execution BLOCKED
 }
 ```
 

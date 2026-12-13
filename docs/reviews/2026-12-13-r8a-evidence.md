@@ -166,6 +166,27 @@ split into two critical sections? Experiment on the local closure commit:
   `#[cfg(test)]` + `pub(crate)`; `cargo check -p harnessport-core` passes
   without the symbol, so the barrier is absent from the production API.
 
+## Final safety closure (review №2)
+
+- **Claim covers create+start:** after create the record stays `executing` with
+  the persisted container id; competing `stop`/`remove` see `409` while start is
+  in flight (deterministic gated-executor test). `created/running/stopped` are
+  the only claimable resolved states.
+- **Ambiguous start:** timeout/lost response/foreign start action → `interrupted`
+  with the container id preserved; a proven pre-dispatch `APPROVAL_REQUIRED`
+  leaves `created`. `set_state` now propagates save errors instead of ignoring
+  them.
+- **Remove revalidates under the lock:** a stale clone cannot delete a newer
+  `executing` record; cleanup-only deletion is limited to `planned`/`stopped`
+  without container id; `interrupted` without id is kept for reconciliation.
+- **Real execution blocked:** `--r8a-config` with `allow_real_execution=true` is
+  rejected with `NOT_VERIFIED`; any executor with `requires_runtime` is refused
+  with `501` before dispatch (create and start), so zero process calls occur.
+  Plans/fixture executor are unchanged.
+- **Tests:** recorder asserted in the concurrent-approve test (`create`+`start`
+  exactly once); new gated-executor handshake, ambiguous-start and
+  blocked-real-executor tests (19 `r8a_api` cases total).
+
 ## Не реализовано / не проверено (явно)
 
 - Реальное исполнение approve-пути на docker/podman: на хосте нет runtime,
