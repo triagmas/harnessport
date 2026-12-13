@@ -837,6 +837,17 @@ fn validate_pinned_image(image: &str) -> Result<(), PortError> {
 
 fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), PortError> {
     let source = &mount.source;
+    // Запрещённые пути проверяются до платформенной абсолютности: на Windows
+    // POSIX-путь вида /var/run/docker.sock не absolute, но всё равно запрещён.
+    if FORBIDDEN_HOST_PATHS
+        .iter()
+        .any(|forbidden| source.starts_with(forbidden))
+    {
+        return Err(PortError::permission_required(format!(
+            "запрещённый host path: {}",
+            source.display()
+        )));
+    }
     if !source.is_absolute()
         || source
             .components()
@@ -856,15 +867,6 @@ fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), Port
         return Err(PortError::invalid_input(
             "target допускается только /workspace или /data",
         ));
-    }
-    if FORBIDDEN_HOST_PATHS
-        .iter()
-        .any(|forbidden| source.starts_with(forbidden))
-    {
-        return Err(PortError::permission_required(format!(
-            "запрещённый host path: {}",
-            source.display()
-        )));
     }
     let allowed = policy
         .allowed_roots
