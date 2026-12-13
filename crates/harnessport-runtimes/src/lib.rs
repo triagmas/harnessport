@@ -653,6 +653,47 @@ const FORBIDDEN_HOST_PATHS: [&str; 6] = [
     "/run/user",
 ];
 
+/// Pinned локальный endpoint для runtime; remote endpoints запрещены.
+pub fn local_endpoint(kind: RuntimeKind) -> Result<String, PortError> {
+    match kind {
+        RuntimeKind::Docker => {
+            #[cfg(windows)]
+            {
+                Ok("npipe:////./pipe/docker_engine".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("unix:///var/run/docker.sock".to_string())
+            }
+        }
+        RuntimeKind::Podman => {
+            #[cfg(windows)]
+            {
+                Err(PortError::unsupported(
+                    "podman endpoint не сконфигурирован: нужен явный локальный socket",
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(std::env::var("HARNESSPORT_PODMAN_SOCKET")
+                    .ok()
+                    .filter(|value| is_local_endpoint(value))
+                    .unwrap_or_else(|| "unix:///run/podman/podman.sock".to_string()))
+            }
+        }
+    }
+}
+
+/// Разрешены только локальные unix/npipe endpoints.
+pub fn is_local_endpoint(endpoint: &str) -> bool {
+    let endpoint = endpoint.trim();
+    (endpoint.starts_with("unix:///") || endpoint.starts_with("npipe:////"))
+        && !endpoint.contains("..")
+        && !endpoint.contains("tcp://")
+        && !endpoint.contains("ssh://")
+        && endpoint.len() > 9
+}
+
 /// Доступность локального CLI конкретного runtime (только поиск в PATH).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeAvailability {
@@ -794,12 +835,7 @@ impl ExecutionProfile {
         if self.pids < 16 || self.pids > 4096 {
             return Err(PortError::invalid_input("pids вне 16..=4096"));
         }
-        let uid = self
-            .user
-            .split(':')
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or_else(|| PortError::invalid_input("user должен быть числовым uid[:gid]"))?;
+        let uid = parse_linux_id(&self.user, "user")?;
         if uid == 0 {
             return Err(PortError::permission_required("root-пользователь запрещён"));
         }
@@ -837,10 +873,67 @@ fn validate_pinned_image(image: &str) -> Result<(), PortError> {
     Ok(())
 }
 
+const BROAD_ROOTS: [&str; 8] = [
+    "/", "/home", "/root", "/etc", "/usr", "/var", "/var/run", "/run",
+];
+
+fn parse_linux_id(value: &str, field: &str) -> Result<u32, PortError> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part.chars().all(|symbol| symbol.is_ascii_digit())
+                || part.parse::<u32>().is_err()
+        })
+    {
+        return Err(PortError::invalid_input(format!(
+            "{field} должен быть числовым uid или uid:gid"
+        )));
+    }
+    parts[0]
+        .parse::<u32>()
+        .map_err(|_| PortError::invalid_input(format!("{field}: uid вне диапазона")))
+}
+
+fn reject_unsafe_path(path: &std::path::Path, label: &str) -> Result<(), PortError> {
+    let text = path.to_string_lossy();
+    if text.contains(',') {
+        return Err(PortError::invalid_input(format!(
+            "{label} не должен содержать запятую (неоднозначный mount CSV)"
+        )));
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(PortError::unsupported(format!("{label} содержит ..")));
+    }
+    Ok(())
+}
+
+fn canonical_root(root: &std::path::Path) -> Result<PathBuf, PortError> {
+    if !root.is_absolute() {
+        return Err(PortError::unsupported(
+            "operator mount root должен быть абсолютным",
+        ));
+    }
+    std::fs::canonicalize(root).map_err(|error| {
+        PortError::unsupported(format!("operator mount root {}: {error}", root.display()))
+    })
+}
+
 fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), PortError> {
     let source = &mount.source;
-    // Запрещённые пути проверяются до платформенной абсолютности: на Windows
-    // POSIX-путь вида /var/run/docker.sock не absolute, но всё равно запрещён.
+    reject_unsafe_path(source, "mount source")?;
+    reject_unsafe_path(&mount.target, "mount target")?;
+    if mount.target != std::path::Path::new("/workspace")
+        && mount.target != std::path::Path::new("/data")
+    {
+        return Err(PortError::invalid_input(
+            "target допускается только /workspace или /data",
+        ));
+    }
     if FORBIDDEN_HOST_PATHS
         .iter()
         .any(|forbidden| source.starts_with(forbidden))
@@ -850,37 +943,52 @@ fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), Port
             source.display()
         )));
     }
-    if !source.is_absolute()
-        || source
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(PortError::new(
-            ErrorCode::Unsupported,
-            format!(
-                "mount source должен быть абсолютным без ..: {}",
-                source.display()
-            ),
+    if !source.is_absolute() {
+        return Err(PortError::unsupported(
+            "mount source должен быть абсолютным",
         ));
     }
-    if mount.target != std::path::Path::new("/workspace")
-        && mount.target != std::path::Path::new("/data")
-    {
-        return Err(PortError::invalid_input(
-            "target допускается только /workspace или /data",
-        ));
+    // Broad roots запрещены даже если operator явно их указал.
+    for root in BROAD_ROOTS {
+        if source == std::path::Path::new(root) {
+            return Err(PortError::permission_required(format!(
+                "слишком широкий mount root: {root}"
+            )));
+        }
     }
-    let allowed = policy
+    let metadata = std::fs::symlink_metadata(source).map_err(|error| {
+        PortError::unsupported(format!("mount source {}: {error}", source.display()))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(PortError::permission_required(format!(
+            "mount source не должен быть симлинком: {}",
+            source.display()
+        )));
+    }
+    if !policy
         .allowed_roots
         .iter()
-        .any(|root| source.starts_with(root) && root.is_absolute());
-    if !allowed {
+        .any(|root| source.starts_with(root))
+    {
         return Err(PortError::permission_required(format!(
             "mount вне operator-allowlist: {}",
             source.display()
         )));
     }
-    Ok(())
+    // Каноническая проверка: symlink/reparse внутри пути не должен вывести за
+    // пределы доверенного корня.
+    let canonical = std::fs::canonicalize(source).map_err(|error| {
+        PortError::unsupported(format!("mount source {}: {error}", source.display()))
+    })?;
+    for root in &policy.allowed_roots {
+        if canonical.starts_with(canonical_root(root)?) && canonical.starts_with(root) {
+            return Ok(());
+        }
+    }
+    Err(PortError::permission_required(format!(
+        "canonical mount вне operator-allowlist: {}",
+        canonical.display()
+    )))
 }
 
 /// Действие плана с контейнером.
@@ -967,11 +1075,18 @@ pub fn sandbox_create_argv(
     argv.push("--pids-limit".to_string());
     argv.push(profile.pids.to_string());
     argv.push("--cpus".to_string());
-    argv.push(format!("{:.1}", f64::from(profile.cpu_millis) / 1000.0));
+    argv.push(format!(
+        "{}.{:03}",
+        profile.cpu_millis / 1000,
+        profile.cpu_millis % 1000
+    ));
     argv.push("--memory".to_string());
     argv.push(format!("{}m", profile.memory_mb));
     argv.push("--tmpfs".to_string());
     argv.push("/tmp:rw,noexec,nosuid,nodev,size=64m".to_string());
+    // Образ обязан присутствовать локально: неявный pull запрещён.
+    argv.push("--pull".to_string());
+    argv.push("never".to_string());
     if !profile.writable_root {
         argv.push("--read-only".to_string());
     }
@@ -1101,6 +1216,12 @@ pub trait ContainerExecutor: Send + Sync {
     /// Выполняет ровно переданный план. Реализация обязана проверить, что
     /// план не был изменён и что операция разрешена.
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError>;
+
+    /// Требуется ли установленный runtime: настоящий executor обязан
+    /// проверять доступность до dispatch и падать fail-closed.
+    fn requires_runtime(&self) -> bool {
+        false
+    }
 }
 
 /// Реальный исполнитель R8a: никогда не выполняет мутирующие операции —
@@ -1143,6 +1264,10 @@ impl<R: CommandRunner + Clone> OperatorExecutor<R> {
 
 #[async_trait]
 impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<R> {
+    fn requires_runtime(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
         let Some((executable, argv)) = plan.argv.split_first() else {
             return Err(PortError::invalid_input("план не содержит executable"));

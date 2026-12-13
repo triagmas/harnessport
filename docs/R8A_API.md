@@ -1,66 +1,74 @@
-# R8a — local container runtimes API (implementation status)
+# R8a — local container runtimes API
 
-Status: **implemented at contract level, actual runtime gate BLOCKED** — этот
-исполнитель не имеет локальных `docker`/`podman`, поэтому native E2E не
-выполнялся и не заявляется. Fixture-контракты (оба провайдера, планы и отказы)
-покрыты тестами.
+Status: **implementation + fixture gate only**. Actual Docker/Podman A/B/C was
+not executed on this host (no runtime installed): native gate **BLOCKED /
+NOT VERIFIED**. Fixture coverage is not a native evidence.
 
-## Инварианты
+## Security invariants
 
-- Read-only инвентарь (`/v1/runtimes`, `/v1/runtimes/{kind}/containers`) никогда
-  не выполняет `exec`/`start`/`stop`; сырые inspect/env/mount-секреты наружу не
-  выходят.
-- Каждое мутирующее действие строится как точный argv-план (`ActionPlan`) и
-  исполняется только через `ContainerExecutor`. Реальный исполнитель
-  (`ApprovalGatedExecutor`) ничего не запускает: он возвращает
-  `APPROVAL_REQUIRED` с точной командой для отдельного согласования владельца.
-- External контейнер всегда `origin=external`, `control=observe`: stop/remove
-  для него API не предоставляет; attach/detach не меняет lifecycle.
-- Owned sandbox имеет durable ownership-запись (`r8a-owned.json` в state dir):
-  `owner_pid`, `owner_start`, `request_key`, `profile_id`, `task_id`. При
-  рестарте Core записи `created`/`running` помечаются `interrupted`.
-- ExecutionProfile: digest-pinned образ, `network=none`, non-root user,
-  cap-drop ALL, no-new-privileges, лимиты CPU/RAM/PIDs, mounts только из
-  operator-allowlist и только в `/workspace`/`/data`; docker/podman socket,
-  `/proc`, `/sys`, `/dev`, `/run/user` запрещены.
-- Гранты: `container.probe`, `container.attach`, `sandbox.create`,
-  `sandbox.stop`, `sandbox.remove` — scoped по environment, контейнеру и Task.
+- Read-only inventory never executes `exec/start/stop`; raw inspect/env/mount
+  data is never returned.
+- Every container mutation (`create`, `stop`, `remove`) is two-phase: the API
+  builds an exact plan + `plan_digest`; execution happens only via
+  `POST /v1/sandboxes/{id}/approve` with the matching digest and `action`.
+- The digest is canonical (length-delimited) over: runtime, action, environment,
+  pinned endpoint, Task, `request_key`, profile fingerprint, container id and
+  every argv element. A plan that differs in any field is refused before
+  dispatch.
+- Owned sandbox stores immutable identity: environment, runtime, local endpoint,
+  profile fingerprint, Task, request key. Authorization uses the stored values;
+  a caller-supplied environment that differs is refused.
+- Only local endpoints are accepted (`unix:///…`, `npipe:////…`); each plan is
+  bound to the endpoint via `-H`/`--url`. Remote endpoints are rejected.
+- Create is atomic (lookup + insert + persist under one lock); a removed
+  resource leaves a request-key tombstone, so the same key cannot silently
+  recreate it. Approve claims the record as `executing` under the shared lock;
+  a concurrent approve gets `409`.
+- Ambiguous executor outcome (timeout, lost response, foreign action, missing
+  container id) marks the sandbox `interrupted` and is never retried
+  automatically. Only a proven pre-dispatch refusal (`APPROVAL_REQUIRED`) rolls
+  the claim back.
+- On restart, `running`/`created`/`executing` records become `interrupted`;
+  operation additionally requires the same owner process identity, so a new Core
+  does not adopt them.
+- `ExecutionProfile`: digest-pinned image, numeric non-root uid[:gid],
+  `network=none`, `--pull never`, cap-drop ALL, no-new-privileges, PIDs/CPU/RAM
+  limits (CPU formatted with exact millisecond precision). Mounts must exist,
+  must not be symlinks, must not contain `,` or `..`, must not be broad roots,
+  must canonicalize inside an operator root, and target only `/workspace` or
+  `/data`; writable mounts additionally require `sandbox.mount_write`.
+- The real executor reports `requires_runtime`; approve fails closed (501) when
+  the CLI is absent. The default executor always returns `APPROVAL_REQUIRED`.
 
-## Маршруты
+## Routes
 
-| Метод | Путь | Назначение |
+| Method | Path | Purpose |
 |---|---|---|
-| GET | `/v1/runtime-providers` | матрица доступности docker/podman (только PATH, без запуска) |
-| GET | `/v1/runtimes/{docker\|podman}/containers` | санитизированный инвентарь external контейнеров |
-| POST | `/v1/containers/{id}/probe-plan` | точный read-only probe-план (`docker exec … --version`) |
-| POST/DELETE | `/v1/containers/{id}/attach` | observe-сессия / detach (lifecycle не меняется) |
-| GET | `/v1/execution-profiles` | разрешённые профили и allowlist mounts |
-| POST/GET | `/v1/sandboxes` | создание (idempotent по `request_key`) / список |
-| GET/DELETE | `/v1/sandboxes/{id}` | чтение / план удаления owned контейнера (нужен approve) |
-| POST | `/v1/sandboxes/{id}/approve` | исполнение точного плана (`action`: create/stop/remove) по `plan_digest` |
-| POST | `/v1/sandboxes/{id}/stop` | план остановки owned sandbox (нужен approve) |
+| GET | `/v1/runtime-providers` | Docker/Podman availability (PATH lookup only) |
+| GET | `/v1/runtimes/{docker\|podman}/containers` | sanitized external inventory |
+| POST | `/v1/containers/{id}/probe-plan` | exact read-only probe plan (only running, exact id, local endpoint) |
+| POST/DELETE | `/v1/containers/{id}/attach` | observe-only attach/detach (lifecycle untouched) |
+| GET | `/v1/execution-profiles` | configured profiles + mount roots |
+| POST | `/v1/sandboxes` | plan an owned sandbox (atomic, idempotent by `request_key`) |
+| GET | `/v1/sandboxes?environment_id=…` | scoped list |
+| GET | `/v1/sandboxes/{id}?environment_id=…` | scoped read |
+| POST | `/v1/sandboxes/{id}/stop` | stop plan (approve required) |
+| DELETE | `/v1/sandboxes/{id}` | remove plan / cleanup of unstarted record |
+| POST | `/v1/sandboxes/{id}/approve` | execute exact plan (`action`: create/stop/remove) |
 
-Все ответы помечены `"native": "NOT_VERIFIED"` там, где это относится к
-реальному runtime.
+## Errors
 
-## Ошибки
+`401` no token; `403` missing grant, environment mismatch, or
+`APPROVAL_REQUIRED` (body contains the exact plan); `409` state/idempotency/
+ownership conflict or tombstone; `501` runtime/profile unsupported or runtime
+not installed; `400` invalid input; `504` executor timeout after dispatch
+(record becomes `interrupted`).
 
-`401` — нет токена; `403` — нет grant или `APPROVAL_REQUIRED` (тело содержит
-точный план); `409` — конфликт идемпотентности или чужой owner; `501` —
-профиль/подкоманда не сконфигурированы; `400` — невалидный ввод.
+## Known limits (not implemented)
 
-## Ограничения
-
-- Реальное создание/остановка/удаление контейнеров и `exec`-probe требуют
-  отдельного согласования точного плана (см. `docs/R8A_CONTAINERS.md`).
-- `POST /v1/sandboxes`, `POST /{id}/stop`, `DELETE /{id}` только планируют —
-  возвращают `plan`+`plan_digest` и не меняют runtime/ownership.
-- Единственный путь исполнения — `POST /{id}/approve` с точным `plan_digest` и
-  `action` (`create`|`stop`|`remove`): create выполняется как `create`+`start`
-  (`planned → created → running`), stop — `created/running → stopped`, remove —
-  удаление owned контейнера и записи. При дефолтном `ApprovalGatedExecutor`
-  approve возвращает `APPROVAL_REQUIRED`; реальное исполнение возможно только при
-  `--r8a-config` с `"allow_real_execution": true` и на хосте с runtime.
-- Docker Desktop host-network и кросс-контекстная дедупликация Windows/WSL
-  демонов не проверены; не заявляются.
-- Native engine provisioning внутри контейнера не реализовано.
+- Task existence/registry lookup is not performed: Task scope is enforced only
+  against granted Task ids stored in ownership/grants.
+- No reconciliation of an `interrupted` record: operator must supply a new plan
+  (new `request_key`) after manual inspection.
+- Containerized scenario A is a recipe only; Docker Desktop host-network and
+  Windows/WSL daemon de-duplication are not claimed.

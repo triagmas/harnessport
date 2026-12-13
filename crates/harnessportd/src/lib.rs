@@ -446,13 +446,14 @@ pub struct R8aGrantFile {
     pub task_id: Option<String>,
 }
 
-const R8A_PERMISSIONS: [&str; 6] = [
+const R8A_PERMISSIONS: [&str; 7] = [
     "container.probe",
     "container.attach",
     "sandbox.create",
     "sandbox.approve",
     "sandbox.stop",
     "sandbox.remove",
+    "sandbox.mount_write",
 ];
 
 /// Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
