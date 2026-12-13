@@ -68,6 +68,19 @@ New R8a tests:
   explicit `allow_real_execution`, root profile/unknown field/foreign
   permission fail-closed).
 
+## Windows gate on the requested intermediate SHA `35a6ae7`
+
+Executed in a separate detached worktree
+(`.dsh-worktrees/worktree/impl/r8a-gate-35a6ae7`, HEAD `35a6ae7`) to gate exactly
+that commit, before the per-sandbox approve serialization:
+
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=35a6ae7…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win-35a6ae7.log`).
+- Rust: **246 passed, 0 failed**; Node adapters: **81 passed, 0 failed, 2 skipped**.
+
+The result is recorded for the requested SHA only; it does not substitute for
+the gates on the later code SHA.
+
 ## Verification (Windows, code SHA `bb8ce90`)
 
 - `F:\_tmp\r5win.ps1` wrapper: `SHA=bb8ce90…`, `WORKSPACE_EXIT=0`,
@@ -91,7 +104,8 @@ socket).
   контейнера и записи; повторный/чужой digest отклоняется до исполнения.
 - Approve-мутации сериализованы по sandbox id: два параллельных approve с одним
   digest исполняются один раз, второй получает `409` (регрессия
-  `r8a_concurrent_approve_executes_once` с медленным executor).
+  `r8a_concurrent_approve_executes_once` с медленным executor; тест проверяет
+  записанные вызовы: ровно create+start).
 - `POST /{id}/stop` и `DELETE /{id}` только планируют и возвращают
   `plan`+`plan_digest`; предупреждение `harnessportd` и docs описывают одну и ту
   же политику: каждая контейнерная мутация — только через approve.

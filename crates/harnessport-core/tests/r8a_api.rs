@@ -102,7 +102,7 @@ impl ContainerExecutor for FixtureExecutor {
 }
 
 struct SlowExecutor {
-    inner: FixtureExecutor,
+    inner: Arc<FixtureExecutor>,
     delay: tokio::time::Duration,
 }
 
@@ -720,8 +720,9 @@ async fn r8a_stop_and_remove_require_approve_with_digest() {
 #[tokio::test]
 async fn r8a_concurrent_approve_executes_once() {
     let dir = TempDir::new();
+    let recorder = Arc::new(FixtureExecutor::default());
     let executor = Arc::new(SlowExecutor {
-        inner: FixtureExecutor::default(),
+        inner: recorder.clone(),
         delay: tokio::time::Duration::from_millis(150),
     });
     let (state, address, token) =
