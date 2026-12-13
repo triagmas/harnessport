@@ -50,9 +50,11 @@ Commands with their own exit codes (no pipe masking):
 - `cargo test --workspace` → **rc 0**, 311 passed, 0 failed (`/tmp/r8a-test15.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
-- `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**.
-- `node daemon/test/catalog.mjs` → **8/8**.
-- `node tools/scan-secrets.mjs --ocr` → no token/key matches (tracked files).
+- Node/OCR were measured on `08857a8`, not re-run on `5b4a138` (the delta
+  `08857a8..5b4a138` is test-only: secure temp dir for the Windows smoke):
+  `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**;
+  `node daemon/test/catalog.mjs` → **8/8**; `node tools/scan-secrets.mjs --ocr`
+  → no token/key matches (tracked files).
 
 New R8a tests:
 
@@ -60,7 +62,8 @@ New R8a tests:
   mount), create argv isolation flags for both providers, restart recovery.
 - `crates/harnessport-core/tests/r8a_api.rs`: auth, provider matrix,
   grant-denied attach, observe-only attach/detach, probe plan with no executor
-  call, idempotent create + profile conflict, approval gating with exact plan,
+  call, idempotent create + profile conflict, create boundary smoke (not a
+  regression detector), approval gating with exact plan,
   approve executes the saved plan exactly once and updates ownership
   (`planned → running`), wrong digest and replay refusals, missing
   `sandbox.approve` grant, restart → `interrupted`, root-profile rejection.
