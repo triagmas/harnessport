@@ -588,3 +588,118 @@ async fn r8a_approve_requires_grant() {
         SandboxState::Planned
     );
 }
+
+#[tokio::test]
+async fn r8a_stop_and_remove_require_approve_with_digest() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-stop"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let approve_create = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let approved = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve_create,
+        ),
+    )
+    .await;
+    assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
+
+    // stop: plan only, no mutation until approve.
+    let stop = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 200"), "{stop}");
+    let stop_body: serde_json::Value = serde_json::from_str(body(&stop)).expect("json");
+    let stop_digest = stop_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
+    let stop_approve =
+        format!(r#"{{"environment_id":"env-host","plan_digest":"{stop_digest}","action":"stop"}}"#);
+    let stopped = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &stop_approve,
+        ),
+    )
+    .await;
+    assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Stopped
+    );
+
+    // remove: plan only, then approve removes the owned container record.
+    let remove = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(remove.starts_with("HTTP/1.1 200"), "{remove}");
+    let remove_body: serde_json::Value = serde_json::from_str(body(&remove)).expect("json");
+    let remove_digest = remove_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    assert!(state.r8a_snapshot().sandboxes.contains_key(&id));
+    let remove_approve = format!(
+        r#"{{"environment_id":"env-host","plan_digest":"{remove_digest}","action":"remove"}}"#
+    );
+    let removed = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &remove_approve,
+        ),
+    )
+    .await;
+    assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
+    assert!(state.r8a_snapshot().sandboxes.is_empty());
+    let plans = executor.plans.lock().expect("plans");
+    assert_eq!(plans.len(), 4, "create + start + stop + remove");
+}

@@ -27,22 +27,29 @@ Status: **implementation ready, actual runtime BLOCKED on this host**
 
 ## Approval и исполнение
 
-Жизненный цикл owned sandbox двухшаговый:
+Жизненный цикл owned sandbox двухшаговый для **каждой** контейнерной мутации
+(create/stop/remove):
 
 1. `POST /v1/sandboxes` (grant `sandbox.create`) **только планирует**: создаётся
    durable запись `planned`, возвращается точный `plan` и `plan_digest`; ни один
    процесс не запускается.
-2. `POST /v1/sandboxes/{id}/approve` (grant `sandbox.approve`, тот же Task)
-   исполняет **ровно сохранённый план** этого sandbox: тело обязано содержать
-   совпадающий `plan_digest`; при несовпадении исполнение отклоняется. Core
-   сверяет digest с сохранённым, выполняет `create`, затем `start`, и обновляет
-   ownership-запись (`planned → created → running`, `container_id` записан).
+2. `POST /v1/sandboxes/{id}/stop` и `DELETE /v1/sandboxes/{id}` (grant
+   `sandbox.stop`/`sandbox.remove`) **только строят план** и возвращают
+   `plan`+`plan_digest`; состояние не меняется.
+3. `POST /v1/sandboxes/{id}/approve` (grant `sandbox.approve`, тот же Task)
+   исполняет **ровно сохранённый или выведенный план** для `action`
+   (`create`|`stop`|`remove`, по умолчанию `create`): тело обязано содержать
+   совпадающий `plan_digest`, иначе исполнение отклоняется. Для `create` Core
+   выполняет `create`, затем `start` (`planned → created → running`,
+   `container_id` записан); для `stop` — `created/running → stopped`; для
+   `remove` — удаляет owned контейнер и ownership-запись.
 
 Кто именно исполняет, задаёт operator-конфигурация:
 
 - по умолчанию (`allow_real_execution` отсутствует/false) — `ApprovalGatedExecutor`:
   approve тоже возвращает `403 APPROVAL_REQUIRED` с точной командой, runtime не
-  вызывается;
+  вызывается; предупреждение при старте с `allow_real_execution=true` говорит
+  ровно об этом: каждая контейнерная мутация идёт только через approve с digest;
 - при `"allow_real_execution": true` — `OperatorExecutor`: агрированный план
   исполняется через ограниченный `CommandRunner` (argv без shell, timeout 120s,
   вывод ≤1 MiB), результат пишется в ownership-файл. Это единственный путь,

@@ -220,7 +220,8 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         if real {
             eprintln!(
                 "r8a: включено реальное исполнение согласованных планов (allow_real_execution=true); \
-                 каждая мутация требует approve с точным plan_digest"
+                 каждая контейнерная мутация (create/stop/remove) исполняется только через \
+                 approve с точным plan_digest"
             );
         }
     }

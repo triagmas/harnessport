@@ -36,9 +36,9 @@ Status: **implemented at contract level, actual runtime gate BLOCKED** — эт�
 | POST/DELETE | `/v1/containers/{id}/attach` | observe-сессия / detach (lifecycle не меняется) |
 | GET | `/v1/execution-profiles` | разрешённые профили и allowlist mounts |
 | POST/GET | `/v1/sandboxes` | создание (idempotent по `request_key`) / список |
-| GET/DELETE | `/v1/sandboxes/{id}` | чтение / удаление записи или owned контейнера |
-| POST | `/v1/sandboxes/{id}/approve` | исполнение точного сохранённого плана по `plan_digest` |
-| POST | `/v1/sandboxes/{id}/stop` | остановка owned sandbox |
+| GET/DELETE | `/v1/sandboxes/{id}` | чтение / план удаления owned контейнера (нужен approve) |
+| POST | `/v1/sandboxes/{id}/approve` | исполнение точного плана (`action`: create/stop/remove) по `plan_digest` |
+| POST | `/v1/sandboxes/{id}/stop` | план остановки owned sandbox (нужен approve) |
 
 Все ответы помечены `"native": "NOT_VERIFIED"` там, где это относится к
 реальному runtime.
@@ -53,13 +53,14 @@ Status: **implemented at contract level, actual runtime gate BLOCKED** — эт�
 
 - Реальное создание/остановка/удаление контейнеров и `exec`-probe требуют
   отдельного согласования точного плана (см. `docs/R8A_CONTAINERS.md`).
-- `POST /v1/sandboxes` только планирует; исполнение — `approve` с точным
-  `plan_digest`, которое выполняет сохранённый argv и обновляет ownership
-  (`planned → created → running`). При дефолтном `ApprovalGatedExecutor` approve
-  возвращает `APPROVAL_REQUIRED`; реальное исполнение возможно только при
+- `POST /v1/sandboxes`, `POST /{id}/stop`, `DELETE /{id}` только планируют —
+  возвращают `plan`+`plan_digest` и не меняют runtime/ownership.
+- Единственный путь исполнения — `POST /{id}/approve` с точным `plan_digest` и
+  `action` (`create`|`stop`|`remove`): create выполняется как `create`+`start`
+  (`planned → created → running`), stop — `created/running → stopped`, remove —
+  удаление owned контейнера и записи. При дефолтном `ApprovalGatedExecutor`
+  approve возвращает `APPROVAL_REQUIRED`; реальное исполнение возможно только при
   `--r8a-config` с `"allow_real_execution": true` и на хосте с runtime.
-- `stop`/`remove` исполняются настроенным executor-ом и в дефолтной
-  конфигурации также возвращают `APPROVAL_REQUIRED` с планом.
 - Docker Desktop host-network и кросс-контекстная дедупликация Windows/WSL
   демонов не проверены; не заявляются.
 - Native engine provisioning внутри контейнера не реализовано.

@@ -85,9 +85,13 @@ socket).
 - `POST /v1/sandboxes` только планирует: durable запись `planned`, точный
   `plan_digest`; ни один runtime-вызов не выполняется.
 - `POST /v1/sandboxes/{id}/approve` (grant `sandbox.approve`, Task-scope)
-  исполняет ровно сохранённый план: digest сверяется, `create`+`start`
-  выполняются, ownership переходит `planned → created → running`, `container_id`
-  записывается; повторный approve из `running` — `409`.
+  исполняет ровно план, соответствующий `action` (`create`/`stop`/`remove`):
+  digest сверяется, create идёт как `create`+`start` (`planned → created →
+  running`), stop — `created/running → stopped`, remove — удаление owned
+  контейнера и записи; повторный/чужой digest отклоняется до исполнения.
+- `POST /{id}/stop` и `DELETE /{id}` только планируют и возвращают
+  `plan`+`plan_digest`; предупреждение `harnessportd` и docs описывают одну и ту
+  же политику: каждая контейнерная мутация — только через approve.
 - `--r8a-config <json>`: `mount_roots`, `profiles`, `grants`,
   `allow_real_execution`; неизвестные поля/невалидные профили/чужие permissions —
   fail-closed. При `allow_real_execution=true` используется `OperatorExecutor`
@@ -101,8 +105,9 @@ socket).
   отказ по digest.
 - Reconciliation с ручным исполнением вне Core (оператор запустил argv сам)
   отсутствует: ownership меняется только через approve Core.
-- `stop`/`remove` в дефолтной конфигурации возвращают `APPROVAL_REQUIRED`;
-  реально исполняются только при `allow_real_execution=true`.
+- `stop`/`remove` исполняются тем же approve-путём; в дефолтной конфигурации
+  approve возвращает `APPROVAL_REQUIRED`, реально — только при
+  `allow_real_execution=true`.
 
 ## Not verified / limits
 

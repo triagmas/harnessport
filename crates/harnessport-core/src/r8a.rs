@@ -250,6 +250,33 @@ impl R8aState {
     }
 }
 
+fn action_plan(sandbox: &OwnedSandbox, action: &str) -> Result<ActionPlan, PortError> {
+    let runtime = parse_runtime(&sandbox.runtime)?;
+    match action {
+        "create" => sandbox
+            .plan
+            .clone()
+            .ok_or_else(|| PortError::new(ErrorCode::Conflict, "у sandbox нет сохранённого плана")),
+        "stop" => {
+            let container_id = sandbox
+                .container_id
+                .as_deref()
+                .ok_or_else(|| PortError::new(ErrorCode::Conflict, "sandbox без container_id"))?;
+            Ok(sandbox_stop_plan(runtime, container_id))
+        }
+        "remove" => {
+            let container_id = sandbox
+                .container_id
+                .as_deref()
+                .ok_or_else(|| PortError::new(ErrorCode::Conflict, "sandbox без container_id"))?;
+            Ok(sandbox_remove_plan(runtime, container_id))
+        }
+        other => Err(PortError::invalid_input(format!(
+            "action должен быть create|stop|remove, получено {other}"
+        ))),
+    }
+}
+
 fn plan_digest(plan: &ActionPlan) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{:?}", plan.kind).as_bytes());
@@ -714,7 +741,7 @@ async fn stop_sandbox(
         let r8a = state.r8a.lock().expect("r8a");
         r8a.sandboxes.get(&id).cloned()
     };
-    let Some(mut sandbox) = sandbox else {
+    let Some(sandbox) = sandbox else {
         return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
     };
     if !owned_by_current(&sandbox) {
@@ -736,34 +763,21 @@ async fn stop_sandbox(
             "нужен scoped grant sandbox.stop",
         ));
     }
-    let Some(container_id) = sandbox.container_id.clone() else {
+    if !matches!(sandbox.state, SandboxState::Created | SandboxState::Running) {
         return fail(PortError::new(
             ErrorCode::Conflict,
-            "sandbox без container_id",
+            "stop допускается только для created/running",
         ));
-    };
-    let runtime = match parse_runtime(&sandbox.runtime) {
-        Ok(runtime) => runtime,
-        Err(error) => return fail(error),
-    };
-    let plan = sandbox_stop_plan(runtime, &container_id);
-    match config.executor.execute(&plan).await {
-        Ok(outcome) if outcome.action == PlanAction::Stop => {
-            sandbox.state = SandboxState::Stopped;
-            let mut r8a = state.r8a.lock().expect("r8a");
-            r8a.sandboxes.insert(id, sandbox.clone());
-            let directory = state.state_dir.as_ref().clone();
-            if let Err(error) = r8a.save(&directory) {
-                return fail(error);
-            }
-            Json(json!({ "sandbox": sandbox, "plan": plan, "native": "NOT_VERIFIED" })).into_response()
-        }
-        Ok(_) => fail(PortError::new(ErrorCode::EngineError, "executor вернул чужое действие")),
-        Err(error) if error.code == ErrorCode::ApprovalRequired => (
-            status_for(error.code),
-            Json(json!({ "plan": plan, "approval_required": true, "error": error, "native": "NOT_VERIFIED" })),
-        )
-            .into_response(),
+    }
+    match action_plan(&sandbox, "stop") {
+        Ok(plan) => Json(json!({
+            "plan": plan,
+            "plan_digest": plan_digest(&plan),
+            "approval_required": true,
+            "sandbox_id": id,
+            "native": "NOT_VERIFIED"
+        }))
+        .into_response(),
         Err(error) => fail(error),
     }
 }
@@ -787,7 +801,7 @@ async fn remove_sandbox(
         let r8a = state.r8a.lock().expect("r8a");
         r8a.sandboxes.get(&id).cloned()
     };
-    let Some(mut sandbox) = sandbox else {
+    let Some(sandbox) = sandbox else {
         return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
     };
     if !owned_by_current(&sandbox) {
@@ -809,8 +823,8 @@ async fn remove_sandbox(
             "нужен scoped grant sandbox.remove",
         ));
     }
-    let Some(container_id) = sandbox.container_id.clone() else {
-        // План без исполнения: удаляем только запись.
+    if sandbox.container_id.is_none() {
+        // Записи без контейнера: удаление только ownership-записи, runtime нет.
         let mut r8a = state.r8a.lock().expect("r8a");
         r8a.sandboxes.remove(&id);
         r8a.request_keys.remove(&sandbox.request_key);
@@ -818,32 +832,23 @@ async fn remove_sandbox(
         if let Err(error) = r8a.save(&directory) {
             return fail(error);
         }
-        sandbox.state = SandboxState::Removed;
-        return Json(json!({ "sandbox": sandbox, "native": "NOT_VERIFIED" })).into_response();
-    };
-    let runtime = match parse_runtime(&sandbox.runtime) {
-        Ok(runtime) => runtime,
-        Err(error) => return fail(error),
-    };
-    let plan = sandbox_remove_plan(runtime, &container_id);
-    match config.executor.execute(&plan).await {
-        Ok(outcome) if outcome.action == PlanAction::Remove => {
-            sandbox.state = SandboxState::Removed;
-            let mut r8a = state.r8a.lock().expect("r8a");
-            r8a.sandboxes.remove(&id);
-            r8a.request_keys.remove(&sandbox.request_key);
-            let directory = state.state_dir.as_ref().clone();
-            if let Err(error) = r8a.save(&directory) {
-                return fail(error);
-            }
-            Json(json!({ "sandbox": sandbox, "removed": true, "native": "NOT_VERIFIED" })).into_response()
-        }
-        Ok(_) => fail(PortError::new(ErrorCode::EngineError, "executor вернул чужое действие")),
-        Err(error) if error.code == ErrorCode::ApprovalRequired => (
-            status_for(error.code),
-            Json(json!({ "plan": plan, "approval_required": true, "error": error, "native": "NOT_VERIFIED" })),
-        )
-            .into_response(),
+        return Json(json!({
+            "sandbox_id": id,
+            "removed": true,
+            "container_untouched": true,
+            "native": "NOT_VERIFIED"
+        }))
+        .into_response();
+    }
+    match action_plan(&sandbox, "remove") {
+        Ok(plan) => Json(json!({
+            "plan": plan,
+            "plan_digest": plan_digest(&plan),
+            "approval_required": true,
+            "sandbox_id": id,
+            "native": "NOT_VERIFIED"
+        }))
+        .into_response(),
         Err(error) => fail(error),
     }
 }
@@ -852,6 +857,8 @@ async fn remove_sandbox(
 struct ApproveRequest {
     environment_id: String,
     plan_digest: String,
+    #[serde(default)]
+    action: Option<String>,
 }
 
 /// Approve-путь: исполняет ровно сохранённый план создания этого sandbox и
@@ -893,25 +900,46 @@ async fn approve_sandbox(
             "нужен scoped grant sandbox.approve",
         ));
     }
-    if sandbox.state != SandboxState::Planned {
+    let action = body.action.as_deref().unwrap_or("create");
+    if action != "create" {
+        let required = match action {
+            "stop" => "sandbox.stop",
+            "remove" => "sandbox.remove",
+            _ => {
+                return fail(PortError::invalid_input(
+                    "action должен быть create|stop|remove",
+                ));
+            }
+        };
+        if !config.granted(required, &environment, None, sandbox.task_id.as_deref()) {
+            return fail(PortError::permission_required(format!(
+                "нужен scoped grant {required}"
+            )));
+        }
+    }
+    if action == "create" && sandbox.state != SandboxState::Planned {
         return fail(PortError::new(
             ErrorCode::Conflict,
-            "approve допускается только из состояния planned",
+            "create-approve допускается только из состояния planned",
         ));
     }
-    let Some(plan) = sandbox.plan.clone() else {
+    if action == "stop" && !matches!(sandbox.state, SandboxState::Created | SandboxState::Running) {
         return fail(PortError::new(
             ErrorCode::Conflict,
-            "у sandbox нет сохранённого плана",
+            "stop-approve допускается только для created/running",
         ));
+    }
+    let plan = match action_plan(&sandbox, action) {
+        Ok(plan) => plan,
+        Err(error) => return fail(error),
     };
     let digest = plan_digest(&plan);
-    if digest != body.plan_digest || sandbox.plan_digest.as_deref() != Some(digest.as_str()) {
+    if digest != body.plan_digest {
         return fail(PortError::permission_required(
-            "plan_digest не совпадает с сохранённым планом; исполнение отклонено",
+            "plan_digest не совпадает с точным планом; исполнение отклонено",
         ));
     }
-    let create_outcome = match config.executor.execute(&plan).await {
+    let outcome = match config.executor.execute(&plan).await {
         Ok(outcome) => outcome,
         Err(error) if error.code == ErrorCode::ApprovalRequired => {
             return (
@@ -928,41 +956,69 @@ async fn approve_sandbox(
         }
         Err(error) => return fail(error),
     };
-    if create_outcome.action != PlanAction::Create {
+    let expected = match action {
+        "create" => PlanAction::Create,
+        "stop" => PlanAction::Stop,
+        _ => PlanAction::Remove,
+    };
+    if outcome.action != expected {
         return fail(PortError::new(
             ErrorCode::EngineError,
             "executor вернул чужое действие",
         ));
     }
     let mut updated = sandbox.clone();
-    updated.container_id = create_outcome.container_id.clone();
-    updated.state = SandboxState::Created;
-    if let Some(container_id) = create_outcome.container_id.clone() {
-        let start = sandbox_start_plan(
-            match parse_runtime(&sandbox.runtime) {
-                Ok(runtime) => runtime,
-                Err(error) => return fail(error),
-            },
-            &container_id,
-        );
-        match config.executor.execute(&start).await {
-            Ok(outcome) if outcome.action == PlanAction::Start => {
-                updated.state = SandboxState::Running;
-            }
-            Ok(_) => {
-                return fail(PortError::new(
-                    ErrorCode::EngineError,
-                    "executor вернул чужое действие",
-                ));
-            }
-            Err(error) => {
-                let mut r8a = state.r8a.lock().expect("r8a");
-                r8a.sandboxes.insert(id.clone(), updated.clone());
-                let directory = state.state_dir.as_ref().clone();
-                let _ = r8a.save(&directory);
-                return fail(error);
+    match action {
+        "create" => {
+            updated.container_id = outcome.container_id.clone();
+            updated.state = SandboxState::Created;
+            if let Some(container_id) = outcome.container_id.clone() {
+                let start = sandbox_start_plan(
+                    match parse_runtime(&sandbox.runtime) {
+                        Ok(runtime) => runtime,
+                        Err(error) => return fail(error),
+                    },
+                    &container_id,
+                );
+                match config.executor.execute(&start).await {
+                    Ok(start_outcome) if start_outcome.action == PlanAction::Start => {
+                        updated.state = SandboxState::Running;
+                    }
+                    Ok(_) => {
+                        return fail(PortError::new(
+                            ErrorCode::EngineError,
+                            "executor вернул чужое действие",
+                        ));
+                    }
+                    Err(error) => {
+                        let mut r8a = state.r8a.lock().expect("r8a");
+                        r8a.sandboxes.insert(id.clone(), updated.clone());
+                        let directory = state.state_dir.as_ref().clone();
+                        let _ = r8a.save(&directory);
+                        return fail(error);
+                    }
+                }
             }
         }
+        "stop" => updated.state = SandboxState::Stopped,
+        _ => updated.state = SandboxState::Removed,
+    }
+    if action == "remove" {
+        let mut r8a = state.r8a.lock().expect("r8a");
+        r8a.sandboxes.remove(&id);
+        r8a.request_keys.remove(&sandbox.request_key);
+        let directory = state.state_dir.as_ref().clone();
+        if let Err(error) = r8a.save(&directory) {
+            return fail(error);
+        }
+        return Json(json!({
+            "sandbox": updated,
+            "plan_digest": digest,
+            "executed": true,
+            "removed": true,
+            "native": "NOT_VERIFIED"
+        }))
+        .into_response();
     }
     let mut r8a = state.r8a.lock().expect("r8a");
     r8a.sandboxes.insert(id.clone(), updated.clone());
