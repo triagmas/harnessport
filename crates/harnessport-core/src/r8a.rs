@@ -1589,6 +1589,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_create_boundary_smoke_one_insert() {
         use axum::extract::State;
+        #[cfg(windows)]
+        let directory = {
+            let base = std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".harnessport-r8a-tests");
+            if let Some(parent) = base.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let path = base.join(format!(
+                "harnessport-r8a-race-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            crate::win_acl::ensure_secure_dir(&path).expect("secure dir");
+            path
+        };
+        #[cfg(not(windows))]
         let directory = std::env::temp_dir().join(format!(
             "harnessport-r8a-race-{}-{}",
             std::process::id(),
