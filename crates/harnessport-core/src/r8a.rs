@@ -161,6 +161,8 @@ pub enum SandboxState {
     Stopped,
     /// Удалён.
     Removed,
+    /// Исполнение approve уже начато (атомарный claim).
+    Executing,
     /// Прерван перезапуском Core.
     Interrupted,
 }
@@ -853,6 +855,15 @@ async fn remove_sandbox(
     }
 }
 
+fn restore_state(state: &CoreState, id: &str, previous: SandboxState) {
+    let mut r8a = state.r8a.lock().expect("r8a");
+    if let Some(sandbox) = r8a.sandboxes.get_mut(id) {
+        sandbox.state = previous;
+    }
+    let directory = state.state_dir.as_ref().clone();
+    let _ = r8a.save(&directory);
+}
+
 #[derive(Deserialize)]
 struct ApproveRequest {
     environment_id: String,
@@ -943,9 +954,37 @@ async fn approve_sandbox(
             "plan_digest не совпадает с точным планом; исполнение отклонено",
         ));
     }
+    // Атомарный claim под общим std Mutex: только один approve переводит
+    // запись в Executing; параллельный увидит чужое состояние и получит 409.
+    {
+        let mut r8a = state.r8a.lock().expect("r8a");
+        let Some(current) = r8a.sandboxes.get(&id) else {
+            return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
+        };
+        let claimable = match action {
+            "create" => current.state == SandboxState::Planned,
+            "stop" => matches!(current.state, SandboxState::Created | SandboxState::Running),
+            _ => true,
+        };
+        if !claimable {
+            return fail(PortError::new(
+                ErrorCode::Conflict,
+                "approve уже выполнен или состояние изменилось",
+            ));
+        }
+        let mut claimed = current.clone();
+        claimed.state = SandboxState::Executing;
+        r8a.sandboxes.insert(id.clone(), claimed);
+        let directory = state.state_dir.as_ref().clone();
+        if let Err(error) = r8a.save(&directory) {
+            return fail(error);
+        }
+    }
+    let previous_state = sandbox.state;
     let outcome = match config.executor.execute(&plan).await {
         Ok(outcome) => outcome,
         Err(error) if error.code == ErrorCode::ApprovalRequired => {
+            restore_state(&state, &id, previous_state);
             return (
                 status_for(error.code),
                 Json(json!({
@@ -958,7 +997,10 @@ async fn approve_sandbox(
             )
                 .into_response();
         }
-        Err(error) => return fail(error),
+        Err(error) => {
+            restore_state(&state, &id, previous_state);
+            return fail(error);
+        }
     };
     let expected = match action {
         "create" => PlanAction::Create,
@@ -966,6 +1008,7 @@ async fn approve_sandbox(
         _ => PlanAction::Remove,
     };
     if outcome.action != expected {
+        restore_state(&state, &id, previous_state);
         return fail(PortError::new(
             ErrorCode::EngineError,
             "executor вернул чужое действие",
