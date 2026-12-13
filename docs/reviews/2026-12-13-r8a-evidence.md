@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `5b4a138`)
+## Verification (Linux, code SHA `6559cc4`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 311 passed, 0 failed (`/tmp/r8a-test15.log`).
+- `cargo test --workspace` → **rc 0**, 314 passed, 0 failed (`/tmp/r8a-t16.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - Node/OCR were measured on `08857a8`, not re-run on `5b4a138` (the delta
@@ -84,11 +84,11 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `5b4a138`)
+## Verification (Windows, code SHA `6559cc4`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=5b4a138…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win12.log`).
-- Rust: **255 passed, 0 failed**.
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=6559cc4…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win13.log`).
+- Rust: **258 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
 One Windows-only defect found and fixed before the green run: a POSIX socket
