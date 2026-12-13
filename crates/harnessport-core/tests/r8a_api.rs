@@ -777,7 +777,7 @@ async fn r8a_concurrent_approve_executes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r8a_concurrent_create_same_key_is_atomic() {
+async fn r8a_concurrent_create_same_key_smoke() {
     let dir = TempDir::new();
     let executor = Arc::new(FixtureExecutor::default());
     let (state, address, token) =

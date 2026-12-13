@@ -144,6 +144,23 @@ socket).
   mount grant, remote endpoint, stop/remove approve, recovery) + unit tests for
   broad/comma/missing mounts and `executing` recovery.
 
+## Mutation check of the create-race test (negative result)
+
+Requested check: does the concurrency regression fail if lookup and insert are
+split into two critical sections? Experiment on the local closure commit:
+
+- split into two `Mutex` sections (check, release, insert) → test **passed**;
+- same split with `tokio::task::yield_now()` between the sections → test
+  **passed**.
+- Cause: each critical section is still serialized; both handlers' window never
+  overlaps. Therefore the test is a **boundary smoke**, not regression
+  detection. Atomicity is guaranteed structurally by the single critical
+  section; no deterministic regression detector is claimed.
+- `#[cfg(test)]`-only barrier seam: on PR HEAD `c8b862c` it was still a
+  production-visible field plus a `pub fn` setter; the local closure makes the
+  field, initializer, setter and wait point `#[cfg(test)]`/`pub(crate)`, and the
+  push moves those fixes to PR HEAD.
+
 ## Не реализовано / не проверено (явно)
 
 - Реальное исполнение approve-пути на docker/podman: на хосте нет runtime,

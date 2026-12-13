@@ -1587,7 +1587,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_create_is_atomic_under_barrier() {
+    async fn concurrent_create_boundary_smoke_one_insert() {
         use axum::extract::State;
         let directory = std::env::temp_dir().join(format!(
             "harnessport-r8a-race-{}-{}",
@@ -1645,7 +1645,13 @@ mod tests {
             .iter()
             .filter(|value| value["replayed"] == true)
             .count();
-        assert_eq!(replayed, 1, "ровно один insert и один replay");
+        // Smoke: на границе create оба запроса доходят до lock. Это НЕ
+        // доказательство regression-детекции: при отсутствии await между
+        // проверкой и вставкой один хендлер успевает завершить обе секции.
+        assert_eq!(
+            replayed, 1,
+            "ровно один replay при двух параллельных create"
+        );
         assert_eq!(state.r8a_snapshot().sandboxes.len(), 1);
         let _ = std::fs::remove_dir_all(&directory);
     }
