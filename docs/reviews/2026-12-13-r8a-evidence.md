@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `7bd5d2f`)
+## Verification (Linux, code SHA `5b4a138`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 310 passed, 0 failed (`/tmp/r8a-test11.log`).
+- `cargo test --workspace` → **rc 0**, 311 passed, 0 failed (`/tmp/r8a-test15.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**.
@@ -81,11 +81,11 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `7bd5d2f`)
+## Verification (Windows, code SHA `5b4a138`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=7bd5d2f…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win10.log`).
-- Rust: **254 passed, 0 failed**.
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=5b4a138…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win12.log`).
+- Rust: **255 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
 One Windows-only defect found and fixed before the green run: a POSIX socket
@@ -156,10 +156,12 @@ split into two critical sections? Experiment on the local closure commit:
   overlaps. Therefore the test is a **boundary smoke**, not regression
   detection. Atomicity is guaranteed structurally by the single critical
   section; no deterministic regression detector is claimed.
-- `#[cfg(test)]`-only barrier seam: on PR HEAD `c8b862c` it was still a
-  production-visible field plus a `pub fn` setter; the local closure makes the
-  field, initializer, setter and wait point `#[cfg(test)]`/`pub(crate)`, and the
-  push moves those fixes to PR HEAD.
+- Barrier seam status: on PR HEAD `c8b862c` the field was production-visible
+  (`pub(crate)`) and the setter was `pub fn` (doc-hidden) — i.e. the barrier was
+  reachable in a non-test build. Pushed closure (`e6d50fa`, included in
+  `08857a8`/`5b4a138`) makes the field, initializer, setter and wait point
+  `#[cfg(test)]` + `pub(crate)`; `cargo check -p harnessport-core` passes
+  without the symbol, so the barrier is absent from the production API.
 
 ## Не реализовано / не проверено (явно)
 
