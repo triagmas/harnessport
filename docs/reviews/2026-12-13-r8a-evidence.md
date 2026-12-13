@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `9727685`)
+## Verification (Linux, code SHA `e551a6e`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 303 passed, 0 failed (`/tmp/r8a-test8.log`).
+- `cargo test --workspace` → **rc 0**, 310 passed, 0 failed (`/tmp/r8a-test11.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**.
@@ -81,11 +81,11 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `9727685`)
+## Verification (Windows, code SHA `e551a6e`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=9727685…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win6.log`).
-- Rust: **247 passed, 0 failed**.
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=e551a6e…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win9.log`).
+- Rust: **254 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
 One Windows-only defect found and fixed before the green run: a POSIX socket
@@ -118,6 +118,31 @@ socket).
   (argv без shell, timeout 120s, ≤1 MiB), иначе `ApprovalGatedExecutor`, и
   approve возвращает `APPROVAL_REQUIRED`.
 
+## Closure P1-01/02/03 (code `e551a6e`)
+
+- **P1-01:** create = atomic lookup+insert+persist; request-key tombstones block
+  recreation; approve claims `executing` under the shared lock; ambiguous
+  executor outcome (timeout/lost response/foreign action/no container id) →
+  `interrupted`, never auto-retried; container id persisted before start; policy
+  rechecked before start; `created/running/executing` recovery → `interrupted`
+  with owner PID/start guard; per-sandbox lock map removed.
+- **P1-02:** ownership persists environment, runtime, pinned local endpoint,
+  profile fingerprint, Task and request key; all checks use stored identity
+  (body environment mismatch is refused); canonical length-delimited digest over
+  scope+argv; create re-checks `sandbox.create`; attach/probe accept exact id
+  only, reject non-local endpoints; plans bound via `-H`/`--url`; scoped
+  list/get; writable mounts need `sandbox.mount_write`.
+- **P1-03:** mount sources must exist, be absolute, symlink-free, comma-free,
+  outside broad roots and canonicalize under an operator root; `--pull never`;
+  exact millisecond CPU formatting; strict numeric `uid[:gid]`; real executor
+  declares `requires_runtime` and approve fails closed with `501` when the CLI
+  is absent; scenario docs now state A = recipe only, B = fixtures only,
+  C = observe/probe plan only.
+- **Tests:** 16 `r8a_api` cases (concurrent create, concurrent approve with
+  recorded executor calls, ambiguous create, environment substitution, writable
+  mount grant, remote endpoint, stop/remove approve, recovery) + unit tests for
+  broad/comma/missing mounts and `executing` recovery.
+
 ## Не реализовано / не проверено (явно)
 
 - Реальное исполнение approve-пути на docker/podman: на хосте нет runtime,
@@ -128,6 +153,9 @@ socket).
 - `stop`/`remove` исполняются тем же approve-путём; в дефолтной конфигурации
   approve возвращает `APPROVAL_REQUIRED`, реально — только при
   `allow_real_execution=true`.
+- Task existence/registry lookup не реализован: Task scope проверяется только
+  по сохранённым grant/Task id. Reconciliation `interrupted`-записи вручную;
+  автоматического пере-исполнения нет.
 
 ## Not verified / limits
 
