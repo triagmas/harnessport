@@ -981,7 +981,7 @@ fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), Port
         PortError::unsupported(format!("mount source {}: {error}", source.display()))
     })?;
     for root in &policy.allowed_roots {
-        if canonical.starts_with(canonical_root(root)?) && canonical.starts_with(root) {
+        if canonical.starts_with(canonical_root(root)?) {
             return Ok(());
         }
     }
