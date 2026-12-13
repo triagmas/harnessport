@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `bb8ce90`)
+## Verification (Linux, code SHA `9727685`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 303 passed, 0 failed.
+- `cargo test --workspace` → **rc 0**, 303 passed, 0 failed (`/tmp/r8a-test8.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**.
@@ -81,10 +81,10 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `bb8ce90`)
+## Verification (Windows, code SHA `9727685`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=bb8ce90…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win4.log`).
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=9727685…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win6.log`).
 - Rust: **247 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
@@ -102,10 +102,13 @@ socket).
   digest сверяется, create идёт как `create`+`start` (`planned → created →
   running`), stop — `created/running → stopped`, remove — удаление owned
   контейнера и записи; повторный/чужой digest отклоняется до исполнения.
-- Approve-мутации сериализованы по sandbox id: два параллельных approve с одним
-  digest исполняются один раз, второй получает `409` (регрессия
-  `r8a_concurrent_approve_executes_once` с медленным executor; тест проверяет
-  записанные вызовы: ровно create+start).
+- Approve атомарно захватывает запись через state `executing` под общим std
+  Mutex; параллельный approve получает `409`, отказ executor-а (APPROVAL_REQUIRED)
+  возвращает запись в прежнее состояние. Один per-sandbox tokio lock оказался
+  недостаточен: Windows-гейт на `eeb4857` воспроизвёл двойное исполнение
+  (`ctr-1`/`ctr-2`), после чего добавлен атомарный claim (коммит `9727685`).
+  Регрессия `r8a_concurrent_approve_executes_once` проверяет записанные вызовы
+  executor-а: ровно create+start.
 - `POST /{id}/stop` и `DELETE /{id}` только планируют и возвращают
   `plan`+`plan_digest`; предупреждение `harnessportd` и docs описывают одну и ту
   же политику: каждая контейнерная мутация — только через approve.
