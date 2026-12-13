@@ -1,0 +1,422 @@
+//! R8a headless integration: local runtime providers, external observe/attach,
+//! ExecutionProfile validation, owned sandbox lifecycle and approval gating.
+//!
+//! Реальные docker/podman не вызываются: executor фиксирует точные планы.
+
+use async_trait::async_trait;
+use harnessport_core::api::{CoreState, InventorySnapshot, build_router};
+use harnessport_core::r8a::{ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant, SandboxState};
+use harnessport_protocol::errors::{ErrorCode, PortError};
+use harnessport_protocol::identity::EnvironmentId;
+use harnessport_runtimes::{
+    ActionOutcome, ActionPlan, ContainerCandidate, ContainerExecutor, ContainerState, Control,
+    Origin, PlanAction, RuntimeInventory, RuntimeKind,
+};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        #[cfg(windows)]
+        let base = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".harnessport-r8a-tests");
+        #[cfg(not(windows))]
+        let base = std::env::temp_dir();
+        let path = base.join(format!(
+            "harnessport-r8a-api-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        #[cfg(windows)]
+        {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("tmp parent");
+            }
+            harnessport_core::win_acl::ensure_secure_dir(&path).expect("secure dir");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&path).expect("tmp");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        }
+        Self(path)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn env() -> EnvironmentId {
+    EnvironmentId::new("env-host").expect("env")
+}
+
+fn profile(id: &str) -> ExecutionProfile {
+    let mut profile =
+        ExecutionProfile::basic(format!("ghcr.io/acme/sandbox@sha256:{}", "a".repeat(64)));
+    profile.id = id.to_string();
+    profile
+}
+
+#[derive(Default)]
+struct FixtureExecutor {
+    plans: Mutex<Vec<ActionPlan>>,
+    counter: Mutex<u32>,
+}
+
+#[async_trait]
+impl ContainerExecutor for FixtureExecutor {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        self.plans.lock().expect("plans").push(plan.clone());
+        if plan.action == PlanAction::Create {
+            let mut counter = self.counter.lock().expect("counter");
+            *counter += 1;
+            return Ok(ActionOutcome {
+                action: plan.action,
+                container_id: Some(format!("ctr-{counter}")),
+                detail: "fixture create".to_string(),
+            });
+        }
+        Ok(ActionOutcome {
+            action: plan.action,
+            container_id: plan.container_id.clone(),
+            detail: "fixture ok".to_string(),
+        })
+    }
+}
+
+fn inventory() -> InventorySnapshot {
+    InventorySnapshot {
+        environments: Vec::new(),
+        runtimes: RuntimeInventory {
+            runtimes: Vec::new(),
+            containers: vec![ContainerCandidate {
+                id: "abc123".to_string(),
+                name: "dsh-agent".to_string(),
+                image: "ghcr.io/acme/dsh:1".to_string(),
+                state: ContainerState::Running,
+                runtime_kind: RuntimeKind::Docker,
+                endpoint: "unix:///var/run/docker.sock".to_string(),
+                origin: Origin::External,
+                control: Control::Observe,
+                engine_candidates: vec!["dsh".to_string()],
+                labels: Default::default(),
+            }],
+        },
+    }
+}
+
+fn grants() -> Vec<RuntimeGrant> {
+    [
+        "container.probe",
+        "container.attach",
+        "sandbox.create",
+        "sandbox.stop",
+        "sandbox.remove",
+    ]
+    .into_iter()
+    .map(|permission| RuntimeGrant {
+        permission: permission.to_string(),
+        environment_id: env(),
+        container_id: None,
+        task_id: None,
+    })
+    .collect()
+}
+
+async fn start(
+    dir: &std::path::Path,
+    profile_list: Vec<ExecutionProfile>,
+    executor: Arc<dyn ContainerExecutor>,
+    grants: Vec<RuntimeGrant>,
+) -> (CoreState, SocketAddr, String) {
+    let state = CoreState::new(dir).expect("state");
+    state.set_inventory(inventory());
+    state.set_r8a_config(R8aConfig {
+        executor,
+        mount_policy: MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+        profiles: profile_list,
+        grants,
+    });
+    let token = std::fs::read_to_string(dir.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (state, address, token)
+}
+
+async fn request(address: SocketAddr, raw: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    let mut buffer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut buffer)).await;
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
+fn get(path: &str, token: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn send(method: &str, path: &str, token: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn body(response: &str) -> &str {
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or("")
+}
+
+#[tokio::test]
+async fn r8a_requires_auth_and_reports_provider_availability() {
+    let dir = TempDir::new();
+    let (_state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        Arc::new(FixtureExecutor::default()),
+        grants(),
+    )
+    .await;
+    let anonymous = request(address, &get("/v1/runtime-providers", "wrong")).await;
+    assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
+    let response = request(address, &get("/v1/runtime-providers", &token)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    let kinds: Vec<&str> = value["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["kind"].as_str().expect("kind"))
+        .collect();
+    assert!(
+        kinds.contains(&"docker") && kinds.contains(&"podman"),
+        "{response}"
+    );
+    assert!(response.contains("NOT_VERIFIED"), "{response}");
+}
+
+#[tokio::test]
+async fn r8a_external_attach_is_granted_and_observe_only() {
+    let dir = TempDir::new();
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        Arc::new(FixtureExecutor::default()),
+        Vec::new(),
+    )
+    .await;
+    let attach_body = r#"{"runtime":"docker","environment_id":"env-host"}"#;
+    let denied = request(
+        address,
+        &send("POST", "/v1/containers/abc123/attach", &token, attach_body),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+
+    state.set_r8a_config(R8aConfig {
+        executor: Arc::new(FixtureExecutor::default()),
+        mount_policy: MountPolicy::default(),
+        profiles: vec![profile("sandbox-basic")],
+        grants: grants(),
+    });
+    let attached = request(
+        address,
+        &send("POST", "/v1/containers/abc123/attach", &token, attach_body),
+    )
+    .await;
+    assert!(attached.starts_with("HTTP/1.1 200"), "{attached}");
+    assert!(attached.contains("lifecycle_untouched"), "{attached}");
+    assert_eq!(state.r8a_snapshot().attachments.len(), 1);
+
+    let detached = request(
+        address,
+        &send(
+            "POST",
+            "/v1/containers/abc123/attach",
+            &token,
+            r#"{"runtime":"docker","environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(detached.starts_with("HTTP/1.1 200"), "{detached}");
+    let _ = detach(address, &token).await;
+    assert!(state.r8a_snapshot().attachments.is_empty());
+}
+
+async fn detach(address: SocketAddr, token: &str) -> String {
+    let body = r#"{"runtime":"docker","environment_id":"env-host"}"#;
+    request(
+        address,
+        &send("DELETE", "/v1/containers/abc123/attach", token, body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn r8a_probe_plan_is_granted_but_never_executed() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let body = r#"{"environment_id":"env-host","engine":"dsh"}"#;
+    let response = request(
+        address,
+        &send("POST", "/v1/containers/abc123/probe-plan", &token, body),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"action\":\"probe\""), "{response}");
+    assert!(
+        response.contains("\"docker\",\"exec\",\"abc123\",\"dsh\",\"--version\""),
+        "{response}"
+    );
+    assert!(
+        response.contains("\"approval_required\":true"),
+        "{response}"
+    );
+    assert!(
+        executor.plans.lock().expect("plans").is_empty(),
+        "plan не исполняется"
+    );
+    let _ = state;
+}
+
+#[tokio::test]
+async fn r8a_sandbox_create_is_idempotent_and_validates_profile() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (_state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic"), profile("sandbox-other")],
+        executor,
+        grants(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-1"}"#;
+    let first = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    assert!(first.contains("\"state\":\"running\""), "{first}");
+    let replay = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(replay.contains("\"replayed\":true"), "{replay}");
+    let conflict = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-other","request_key":"req-1"}"#;
+    let conflict = request(address, &send("POST", "/v1/sandboxes", &token, conflict)).await;
+    assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
+
+    let bad = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"nope","request_key":"req-2"}"#;
+    let bad = request(address, &send("POST", "/v1/sandboxes", &token, bad)).await;
+    assert!(bad.starts_with("HTTP/1.1 501"), "{bad}");
+}
+
+#[tokio::test]
+async fn r8a_gated_executor_returns_approval_with_exact_plan() {
+    let dir = TempDir::new();
+    // Default executor: ApprovalGatedExecutor.
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        Arc::new(harnessport_runtimes::ApprovalGatedExecutor),
+        grants(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-approval"}"#;
+    let response = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("APPROVAL_REQUIRED"), "{response}");
+    assert!(response.contains("docker create"), "{response}");
+    assert!(response.contains("--network none"), "{response}");
+    let snapshot = state.r8a_snapshot();
+    let sandbox = snapshot.sandboxes.values().next().expect("planned sandbox");
+    assert_eq!(sandbox.state, SandboxState::Planned);
+}
+
+#[tokio::test]
+async fn r8a_restart_marks_owned_sandbox_interrupted() {
+    let dir = TempDir::new();
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token) =
+        start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-restart"}"#;
+    let response = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let _ = state;
+    let restarted = CoreState::new(&dir.0).expect("reopen");
+    let snapshot = restarted.r8a_snapshot();
+    assert_eq!(snapshot.recovered, 1);
+    assert_eq!(
+        snapshot.sandboxes.values().next().expect("sandbox").state,
+        SandboxState::Interrupted
+    );
+    let _ = address;
+}
+
+#[tokio::test]
+async fn r8a_denies_when_grant_absent_and_rejects_root_profile() {
+    let dir = TempDir::new();
+    let mut root = profile("sandbox-root");
+    root.user = "0:0".to_string();
+    let (_state, address, token) = start(
+        &dir.0,
+        vec![root],
+        Arc::new(FixtureExecutor::default()),
+        Vec::new(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-root","request_key":"req-denied"}"#;
+    let denied = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+
+    let dir2 = TempDir::new();
+    let mut root = profile("sandbox-root");
+    root.user = "0:0".to_string();
+    let (_state2, address2, token2) = start(
+        &dir2.0,
+        vec![root],
+        Arc::new(FixtureExecutor::default()),
+        grants(),
+    )
+    .await;
+    let rejected = request(address2, &send("POST", "/v1/sandboxes", &token2, create)).await;
+    assert!(rejected.starts_with("HTTP/1.1 403"), "{rejected}");
+    assert_eq!(
+        ErrorCode::PermissionRequired,
+        serde_json::from_str::<PortError>(body(&rejected))
+            .expect("error")
+            .code,
+        "{rejected}"
+    );
+}

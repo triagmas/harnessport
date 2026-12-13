@@ -9,6 +9,7 @@ use crate::events::{EventLog, RequestLedger, request_scope_key};
 use crate::grants::{Grant, GrantScope, GrantStore};
 use crate::ports::plugin::PluginPort;
 use crate::r7;
+use crate::r8a;
 use crate::registry::Registry;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -72,6 +73,12 @@ pub struct CoreState {
     pub(crate) r7_attachment_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) r7_attachment_counter: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) r7_mcp_slots: Arc<tokio::sync::Semaphore>,
+    /// Каталог состояния (ownership-записи R8a).
+    pub(crate) state_dir: Arc<std::path::PathBuf>,
+    /// R8a owned sandbox / external attachments.
+    pub(crate) r8a: Arc<Mutex<r8a::R8aState>>,
+    /// R8a operator configuration.
+    pub(crate) r8a_config: Arc<Mutex<r8a::R8aConfig>>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -405,6 +412,9 @@ impl CoreState {
             r7_attachment_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             r7_attachment_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             r7_mcp_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            state_dir: Arc::new(state_dir.to_path_buf()),
+            r8a: Arc::new(Mutex::new(r8a::R8aState::load(state_dir)?)),
+            r8a_config: Arc::new(Mutex::new(r8a::R8aConfig::default())),
         })
     }
 
@@ -701,6 +711,7 @@ pub fn build_router(state: CoreState) -> Router {
             get(request_status),
         )
         .merge(r7::router())
+        .merge(r8a::routes())
         .with_state(state)
 }
 

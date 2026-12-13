@@ -27,6 +27,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+async-trait = "0.1"
 rusqlite = { version = "0.37.0" }
 
 [features]

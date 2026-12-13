@@ -77,6 +77,11 @@
           "const": "NOT_VERIFIED",
           "description": "Возможность существует, но не подтверждена.",
           "type": "string"
+        },
+        {
+          "const": "APPROVAL_REQUIRED",
+          "description": "Действие требует отдельного явного согласования владельца.",
+          "type": "string"
         }
       ]
     }
