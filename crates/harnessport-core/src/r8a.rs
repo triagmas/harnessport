@@ -810,6 +810,15 @@ async fn create_sandbox(
         plan_digest: Some(digest.clone()),
         created_at_ms: now_ms(),
     };
+    // Test-only: оба запроса доходят до границы create до захвата lock.
+    let barrier = state
+        .r8a_create_barrier
+        .lock()
+        .expect("r8a barrier")
+        .clone();
+    if let Some(barrier) = barrier {
+        barrier.wait().await;
+    }
     // Compare + insert + persist — одна атомарная секция под общим lock.
     let mut r8a = state.r8a.lock().expect("r8a");
     if let Some(existing_id) = r8a.request_keys.get(&body.request_key) {
@@ -1406,6 +1415,13 @@ fn fnv1a(value: &str) -> String {
 
 /// Внутренние хелперы, доступные другим модулям крейта для тестов/injection.
 impl CoreState {
+    /// Test-only: барьер, который оба параллельных create проходят до захвата
+    /// общего lock. Позволяет детерминированно проверить атомарность.
+    #[doc(hidden)]
+    pub fn set_r8a_create_barrier(&self, barrier: Option<Arc<tokio::sync::Barrier>>) {
+        *self.r8a_create_barrier.lock().expect("r8a barrier") = barrier;
+    }
+
     /// Заменяет конфигурацию R8a (только operator/harness).
     pub fn set_r8a_config(&self, config: R8aConfig) {
         *self.r8a_config.lock().expect("r8a config") = config;

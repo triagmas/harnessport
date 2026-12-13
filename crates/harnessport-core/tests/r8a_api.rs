@@ -734,7 +734,7 @@ async fn r8a_stop_and_remove_require_approve_with_digest() {
     assert_eq!(plans.len(), 4, "create + start + stop + remove");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8a_concurrent_approve_executes_once() {
     let dir = TempDir::new();
     let recorder = Arc::new(FixtureExecutor::default());
@@ -776,7 +776,7 @@ async fn r8a_concurrent_approve_executes_once() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8a_concurrent_create_same_key_is_atomic() {
     let dir = TempDir::new();
     let executor = Arc::new(FixtureExecutor::default());
@@ -795,6 +795,15 @@ async fn r8a_concurrent_create_same_key_is_atomic() {
         "оба ответа про одну запись"
     );
     assert_eq!(state.r8a_snapshot().sandboxes.len(), 1);
+    let replayed = [&first_body, &second_body]
+        .iter()
+        .filter(|value| value["replayed"] == true)
+        .count();
+    assert_eq!(
+        replayed, 1,
+        "ровно один вставляет запись, второй получает replay"
+    );
+    state.set_r8a_create_barrier(None);
 }
 
 struct AmbiguousExecutor {
