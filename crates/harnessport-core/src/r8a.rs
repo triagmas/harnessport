@@ -1299,6 +1299,17 @@ async fn approve_sandbox(
             };
             match config.executor.execute(&start).await {
                 Ok(start_outcome) if start_outcome.action == PlanAction::Start => {
+                    // Успешный start обязан вернуть тот же container id; чужой
+                    // или отсутствующий id — неопределённый исход.
+                    if start_outcome.container_id.as_deref() != Some(container_id.as_str()) {
+                        if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                            return fail(error);
+                        }
+                        return fail(PortError::new(
+                            ErrorCode::EngineError,
+                            "start вернул чужой или отсутствующий container id; запись interrupted",
+                        ));
+                    }
                     updated.state = SandboxState::Running;
                     let mut r8a = state.r8a.lock().expect("r8a");
                     r8a.sandboxes.insert(id.clone(), updated.clone());

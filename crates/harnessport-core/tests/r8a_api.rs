@@ -774,6 +774,15 @@ async fn r8a_concurrent_approve_executes_once() {
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Running
     );
+    let plans = recorder.plans.lock().expect("plans");
+    assert_eq!(plans.len(), 2, "ровно create+start: {plans:?}");
+    assert_eq!(plans[0].action, PlanAction::Create);
+    assert_eq!(plans[1].action, PlanAction::Start);
+    assert_eq!(
+        plans[1].container_id.as_deref(),
+        state.r8a_snapshot().sandboxes[&id].container_id.as_deref(),
+        "start относится к тому же container id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1006,7 +1015,7 @@ impl ContainerExecutor for GatedExecutor {
                 detail: "create".to_string(),
             }),
             PlanAction::Start => {
-                self.started.notify_waiters();
+                self.started.notify_one();
                 if self.ambiguous_start {
                     return Err(PortError::new(ErrorCode::Timeout, "start ответ потерян"));
                 }
@@ -1073,7 +1082,9 @@ async fn r8a_start_in_flight_blocks_stop_and_remove() {
         )
         .await
     });
-    started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("start handshake");
     let stop = request(
         address,
         &send(
@@ -1096,8 +1107,11 @@ async fn r8a_start_in_flight_blocks_stop_and_remove() {
     .await;
     assert!(stop.starts_with("HTTP/1.1 409"), "{stop}");
     assert!(remove.starts_with("HTTP/1.1 409"), "{remove}");
-    release.notify_waiters();
-    let approved = approve_task.await.expect("approve task");
+    release.notify_one();
+    let approved = tokio::time::timeout(std::time::Duration::from_secs(5), approve_task)
+        .await
+        .expect("approve завершился")
+        .expect("approve task");
     assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
 
     // дождаться завершения approve после stop/remove-проверок
@@ -1190,4 +1204,77 @@ async fn r8a_real_executor_is_blocked_before_any_call() {
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Planned
     );
+}
+
+struct ForeignStartExecutor {
+    plans: Mutex<Vec<ActionPlan>>,
+    returned_id: Option<String>,
+}
+
+#[async_trait]
+impl ContainerExecutor for ForeignStartExecutor {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        self.plans.lock().expect("plans").push(plan.clone());
+        match plan.action {
+            PlanAction::Create => Ok(ActionOutcome {
+                action: PlanAction::Create,
+                container_id: Some("ctr-owned".to_string()),
+                detail: "create".to_string(),
+            }),
+            PlanAction::Start => Ok(ActionOutcome {
+                action: PlanAction::Start,
+                container_id: self.returned_id.clone(),
+                detail: "start".to_string(),
+            }),
+            other => Ok(ActionOutcome {
+                action: other,
+                container_id: Some("ctr-owned".to_string()),
+                detail: "other".to_string(),
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn r8a_start_with_foreign_or_missing_id_is_interrupted_preserving_owned_id() {
+    for returned in [Some("ctr-foreign".to_string()), None] {
+        let dir = TempDir::new();
+        let executor = Arc::new(ForeignStartExecutor {
+            plans: Mutex::new(Vec::new()),
+            returned_id: returned.clone(),
+        });
+        let (state, address, token) = start(
+            &dir.0,
+            vec![profile("sandbox-basic")],
+            executor.clone(),
+            grants(),
+        )
+        .await;
+        let (id, digest) = create_planned(address, &token, "req-foreign-start").await;
+        let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+        let response = request(
+            address,
+            &send(
+                "POST",
+                &format!("/v1/sandboxes/{id}/approve"),
+                &token,
+                &approve,
+            ),
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 502"),
+            "{returned:?}: {response}"
+        );
+        let snapshot = state.r8a_snapshot();
+        let sandbox = &snapshot.sandboxes[&id];
+        assert_eq!(sandbox.state, SandboxState::Interrupted, "{returned:?}");
+        assert_eq!(
+            sandbox.container_id.as_deref(),
+            Some("ctr-owned"),
+            "исходный owned container id сохранён"
+        );
+        let plans = executor.plans.lock().expect("plans");
+        assert_eq!(plans.len(), 2, "create+start без повтора");
+    }
 }
