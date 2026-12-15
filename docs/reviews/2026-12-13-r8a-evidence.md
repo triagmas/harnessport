@@ -50,11 +50,14 @@ Commands with their own exit codes (no pipe masking):
 - `cargo test --workspace` → **rc 0**, 315 passed, 0 failed (`/tmp/r8a-t18.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
-- Node/OCR were measured on `08857a8`, not re-run on `5b4a138` (the delta
-  `08857a8..5b4a138` is test-only: secure temp dir for the Windows smoke):
-  `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**;
+- **Linux-only** Node/OCR results, measured on `08857a8` and not re-run later
+  (the delta `08857a8..5b4a138` is test-only: secure temp dir for the Windows
+  smoke): `node --test adapters/… tools/scan-secrets.test.mjs` → **84/84**;
   `node daemon/test/catalog.mjs` → **8/8**; `node tools/scan-secrets.mjs --ocr`
   → no token/key matches (tracked files).
+- Windows Node adapters are recorded separately in the Windows section at
+  `b16842e` (`NODE_EXIT=0`, 81 passed, 0 failed, 2 skipped); they are not part
+  of the Linux 84/84 / 8/8 numbers above.
 
 New R8a tests:
 
