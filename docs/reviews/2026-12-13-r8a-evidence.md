@@ -227,3 +227,23 @@ split into two critical sections? Experiment on the local closure commit:
   endpoints (R8b), frontend (R9): not implemented/started.
 - Registry is not a transaction; ownership file is atomic-replace, not a DB
   transaction.
+
+
+## Final integration (post-merge, master)
+
+- Squash merge PR #19 → master `6da9341` (2026-12-15, review №4 ACCEPTED,
+  limited scope: planning/fixture foundation). Verified PR head
+  `7c34975a1ff4fff135162053c185856826f10d80`; code SHA `b16842e`; branch
+  `impl/r8a-local-containers` retained (not deleted).
+- Post-merge gates on `6da9341` (Linux): `cargo test --workspace` → **rc 0**,
+  315 passed, 0 failed; clippy/fmt rc 0; `node --test …` 84/84; catalog 8/8.
+- Post-merge gates on `6da9341` (Windows wrapper): Rust **259 passed, 0 failed**,
+  Node **81 passed, 0 failed, 2 skipped**, `WORKSPACE_EXIT=0`, `NODE_EXIT=0`
+  (`F:\_tmp\r8a-post-win.log`).
+- OCR: on a tracked-tree archive of `6da9341` → rc 0, no token/key matches
+  (3 screenshots). Running OCR in the master checkout returns rc 2 because the
+  scanner intentionally walks nested worktree `target/` artifacts >8 MiB
+  (pre-existing, preserved per owner instruction); no findings.
+- Real Docker/Podman execution remains blocked; runtime gate (A/B/C, native
+  runtime, Task registry integration, cross-process reconciliation) stays open
+  in Issue #18. **Not full R8a completion.**
