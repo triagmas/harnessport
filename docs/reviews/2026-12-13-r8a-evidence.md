@@ -43,11 +43,11 @@
   no-new-privileges, tmpfs `/tmp`, named state volume, no host home/socket
   mounts); loopback-only bind inside the container.
 
-## Verification (Linux, code SHA `126f603`)
+## Verification (Linux, code SHA `b16842e`)
 
 Commands with their own exit codes (no pipe masking):
 
-- `cargo test --workspace` → **rc 0**, 315 passed, 0 failed (`/tmp/r8a-t17.log`).
+- `cargo test --workspace` → **rc 0**, 315 passed, 0 failed (`/tmp/r8a-t18.log`).
 - `cargo clippy --workspace --all-targets -- -D warnings` → **rc 0**.
 - `cargo fmt --all -- --check` → **rc 0**.
 - Node/OCR were measured on `08857a8`, not re-run on `5b4a138` (the delta
@@ -84,10 +84,10 @@ that commit, before the per-sandbox approve serialization:
 The result is recorded for the requested SHA only; it does not substitute for
 the gates on the later code SHA.
 
-## Verification (Windows, code SHA `126f603`)
+## Verification (Windows, code SHA `b16842e`)
 
-- `F:\_tmp\r5win.ps1` wrapper: `SHA=126f603…`, `WORKSPACE_EXIT=0`,
-  `NODE_EXIT=0` (`F:\_tmp\r8a-win14.log`).
+- `F:\_tmp\r5win.ps1` wrapper: `SHA=b16842e…`, `WORKSPACE_EXIT=0`,
+  `NODE_EXIT=0` (`F:\_tmp\r8a-win15.log`).
 - Rust: **259 passed, 0 failed**.
 - Node adapters: **81 passed, 0 failed, 2 skipped**.
 
@@ -187,16 +187,17 @@ split into two critical sections? Experiment on the local closure commit:
   exactly once); new gated-executor handshake, ambiguous-start and
   blocked-real-executor tests (19 `r8a_api` cases total).
 
-## Closure №3 (code `126f603`)
+## Closure №3 (code `b16842e`)
 
 - Successful `start` must return the owned container id: foreign or missing id
   → `interrupted` with the original owned id preserved (targeted regression for
   both cases).
 - `r8a_concurrent_approve_executes_once` directly asserts recorded
   `create`+`start` exactly once and the matching container id.
-- Start-in-flight handshake uses `notify_one()` for both signals and bounded
-  waits (5 s), so an early signal is not lost and a regression fails instead of
-  hanging.
+- The out-of-scope handshake tweak (`notify_one`/timeouts in the start-in-flight
+  test) was reverted in `b16842e`; the PR carries exactly the two authorized
+  fixes. Known limitation: that helper test retains `notify_waiters()` and an
+  unbounded wait, deferred to a separate approved change.
 - Real execution remains blocked; no other components changed.
 
 ## Не реализовано / не проверено (явно)
