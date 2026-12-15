@@ -26,7 +26,7 @@
 | R5: OpenCode + Codex **MERGED** (`ce9b01a`) | Отдельные адаптеры тех же контрактов | Read-only Codex JSONL/ZSTD; OpenCode documented HTTP mock; attach/fallback/native E2E NOT VERIFIED | R1–R2 |
 | R6: Live Attach/Bridge **DONE** (observer-only) | Два интерфейса для одной сессии там, где API позволяет | Observer-only OpenCode SSE fixture; controller/Bridge UNSUPPORTED; native live NOT VERIFIED; merge `6b8345b` | R3–R5 |
 | R7: Task/Tools API **IMPLEMENTED (merged)** | Управление platform tasks, tool events и approvals | Headless клиент может маршрутизировать команды и наблюдать результаты, без frontend-specific логики | R1, R3–R6 |
-| R8a: Local Containers (v2 gate) | Docker/Podman Providers, attach существующих агентских контейнеров, sandbox новых задач и контейнерный Core | External attach без takeover/stop/remove; sandbox mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
+| R8a: Local Containers (v2 gate) **IMPLEMENTED (branch, runtime BLOCKED)** | Docker/Podman Providers, attach существующих агентских контейнеров, sandbox новых задач и контейнерный Core | External attach без takeover/stop/remove; sandbox mounts/rights/network/secrets/limits; standalone PASS | R1–R2, R3–R7 |
 | R8b: Remote (later) | SSH/remote hosts, remote containers, relay | Auth, identity, isolation, reconnection, no public exposure by default | R8a |
 | R9: New Frontend | Отдельная UX-концепция и настраиваемый UI | Дизайн утверждён, API integration tests и визуальная приёмка | R1–R7; UX согласовывается отдельно |
 
@@ -104,6 +104,8 @@ R3–R5 могут идти независимо после общего кон�
 **Gate:** headless API client проходит весь сценарий; ToolCatalog, native tool events и approvals доступны через Core API, а opt-in MCP provisioning проверен на поддерживаемом движке с тестами прав/отказов/отключения. Не обещать активный MCP для всех четырёх engines без доказательств. Дизайн экранов пока не требуется.
 
 ### R8a — Локальный контейнерный запуск (обязательный v2 gate)
+
+- **Реализовано в ветке `impl/r8a-local-containers` (2026-12-13):** провайдеры Docker/Podman (read-only инвентарь + exact plan), external observe/attach без изменения lifecycle, ExecutionProfile и owned sandbox с ownership/recovery, контейнерный recipe Core, API и security gates; fixtures — зелёные. Реальный runtime на хосте отсутствует: native E2E **NOT VERIFIED/BLOCKED** до отдельного согласования плана. Доказательства — `docs/reviews/2026-12-13-r8a-evidence.md`.
 
 - [ ] Runtime Provider API: Docker/Podman, capability negotiation, list/inspect existing containers (включая stopped), opt-in probe/attach/detach без владения lifecycle; отдельно — создание/запуск/наблюдение/остановка собственных sandbox environments. Другие runtimes через тот же SDK.
 - [ ] Три сценария: (A) упаковка/запуск Core внутри контейнера без опасных host mounts; (B) отдельный sandbox container для новой агентской задачи; (C) подключение уже существующего контейнера с агентом без пересоздания. Не смешивать B/C с live attach native сессии на host.

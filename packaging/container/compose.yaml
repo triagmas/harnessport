@@ -1,0 +1,22 @@
+# R8a scenario A. Запуск только после отдельного согласования; ничего не
+# монтируется из host home, docker/podman socket не передаётся.
+services:
+  core:
+    build:
+      context: ../..
+      dockerfile: packaging/container/Dockerfile
+    image: harnessport-core:r8a
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - core-state:/var/lib/harnessport
+    # Docker Desktop на Windows/macOS host-network НЕ поддерживается так же, как
+    # Linux; публикация порта к loopback внутри контейнера тоже не работает.
+    network_mode: host
+    restart: "no"
+volumes:
+  core-state:

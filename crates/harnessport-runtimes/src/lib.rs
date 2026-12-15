@@ -631,3 +631,688 @@ mod podman_transport_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// R8a: локальные runtime, execution profiles и планы действий с контейнерами.
+//
+// Контракт разделяет «построить точный план» и «выполнить»: CLI-провайдер
+// никогда не выполняет мутирующую операцию без отдельного согласования, а
+// возвращает типизированный APPROVAL_REQUIRED с точным argv.
+// ---------------------------------------------------------------------------
+
+/// Версия контракта R8a.
+pub const R8A_API_VERSION: &str = "r8a/1";
+
+/// Локальные root-каталоги, которые нельзя монтировать в sandbox.
+const FORBIDDEN_HOST_PATHS: [&str; 6] = [
+    "/proc",
+    "/sys",
+    "/dev",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/user",
+];
+
+/// Pinned локальный endpoint для runtime; remote endpoints запрещены.
+pub fn local_endpoint(kind: RuntimeKind) -> Result<String, PortError> {
+    match kind {
+        RuntimeKind::Docker => {
+            #[cfg(windows)]
+            {
+                Ok("npipe:////./pipe/docker_engine".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("unix:///var/run/docker.sock".to_string())
+            }
+        }
+        RuntimeKind::Podman => {
+            #[cfg(windows)]
+            {
+                Err(PortError::unsupported(
+                    "podman endpoint не сконфигурирован: нужен явный локальный socket",
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(std::env::var("HARNESSPORT_PODMAN_SOCKET")
+                    .ok()
+                    .filter(|value| is_local_endpoint(value))
+                    .unwrap_or_else(|| "unix:///run/podman/podman.sock".to_string()))
+            }
+        }
+    }
+}
+
+/// Разрешены только локальные unix/npipe endpoints.
+pub fn is_local_endpoint(endpoint: &str) -> bool {
+    let endpoint = endpoint.trim();
+    (endpoint.starts_with("unix:///") || endpoint.starts_with("npipe:////"))
+        && !endpoint.contains("..")
+        && !endpoint.contains("tcp://")
+        && !endpoint.contains("ssh://")
+        && endpoint.len() > 9
+}
+
+/// Доступность локального CLI конкретного runtime (только поиск в PATH).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAvailability {
+    /// Runtime.
+    pub kind: RuntimeKind,
+    /// Ожидаемый executable.
+    pub executable: String,
+    /// Найден в PATH.
+    pub available: bool,
+    /// Причина недоступности или пометка.
+    pub detail: String,
+    /// Что разрешено в R8a для external контейнеров.
+    pub external_control: String,
+    /// Что требуется для owned sandbox.
+    pub owned_sandbox: String,
+}
+
+fn executable_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        let candidate = directory.join(format!("{name}.exe"));
+        #[cfg(windows)]
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Проверяет только наличие CLI; runtime не запускается и не изменяется.
+pub fn runtime_availability(kind: RuntimeKind) -> RuntimeAvailability {
+    let executable = kind.executable().to_string();
+    match executable_in_path(&executable) {
+        Some(path) => RuntimeAvailability {
+            kind,
+            executable,
+            available: true,
+            detail: format!("найден: {}", path.display()),
+            external_control: "observe-only (attach/detach без stop/remove)".to_string(),
+            owned_sandbox: "требуется отдельное согласование владельца".to_string(),
+        },
+        None => RuntimeAvailability {
+            kind,
+            executable,
+            available: false,
+            detail: "CLI не найден в PATH: установка автоматически не выполняется".to_string(),
+            external_control: "NOT_VERIFIED".to_string(),
+            owned_sandbox: "BLOCKED".to_string(),
+        },
+    }
+}
+
+/// Сетевой режим sandbox: в R8a разрешён только none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// Сеть полностью отключена.
+    None,
+}
+
+/// Разрешённый mount в sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileMount {
+    /// Разрешённый operator-каталог.
+    pub source: PathBuf,
+    /// Абсолютный путь внутри контейнера.
+    pub target: PathBuf,
+    /// Только чтение.
+    pub read_only: bool,
+}
+
+/// Политика монтирования: только эти каталоги хоста.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountPolicy {
+    /// Корни, разрешённые оператором.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// ExecutionProfile owned sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionProfile {
+    /// Идентификатор профиля (operator-defined).
+    pub id: String,
+    /// Образ, закреплённый digest-ом (`repo@sha256:<64 hex>`).
+    pub image: String,
+    /// Сеть.
+    pub network: NetworkMode,
+    /// CPU в millicores (100..=8000).
+    pub cpu_millis: u32,
+    /// Память MiB (64..=16384).
+    pub memory_mb: u32,
+    /// Лимит PIDs (16..=4096).
+    pub pids: u32,
+    /// Пользователь контейнера; UID 0 запрещён.
+    pub user: String,
+    /// Явные mounts.
+    pub mounts: Vec<ProfileMount>,
+    /// Writable root-layer (ephemeral, не host).
+    pub writable_root: bool,
+}
+
+impl ExecutionProfile {
+    /// Базовый профиль с заданным digest-образом.
+    pub fn basic(image: impl Into<String>) -> Self {
+        Self {
+            id: "sandbox-basic".to_string(),
+            image: image.into(),
+            network: NetworkMode::None,
+            cpu_millis: 500,
+            memory_mb: 512,
+            pids: 64,
+            user: "65532:65532".to_string(),
+            mounts: Vec::new(),
+            writable_root: true,
+        }
+    }
+
+    /// Валидация всех ограничений. Возвращает типизированную ошибку.
+    pub fn validate(&self, policy: &MountPolicy) -> Result<(), PortError> {
+        if self.id.is_empty() || self.id.len() > 64 {
+            return Err(PortError::invalid_input(
+                "profile.id пуст или слишком длинный",
+            ));
+        }
+        validate_pinned_image(&self.image)?;
+        if self.cpu_millis < 100 || self.cpu_millis > 8000 {
+            return Err(PortError::invalid_input("cpu_millis вне 100..=8000"));
+        }
+        if self.memory_mb < 64 || self.memory_mb > 16_384 {
+            return Err(PortError::invalid_input("memory_mb вне 64..=16384"));
+        }
+        if self.pids < 16 || self.pids > 4096 {
+            return Err(PortError::invalid_input("pids вне 16..=4096"));
+        }
+        let uid = parse_linux_id(&self.user, "user")?;
+        if uid == 0 {
+            return Err(PortError::permission_required("root-пользователь запрещён"));
+        }
+        let mut targets = BTreeSet::new();
+        for mount in &self.mounts {
+            validate_mount(mount, policy)?;
+            if !targets.insert(mount.target.clone()) {
+                return Err(PortError::invalid_input("дубликат target в mounts"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_pinned_image(image: &str) -> Result<(), PortError> {
+    let Some((repository, digest)) = image.split_once("@sha256:") else {
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            "образ должен быть закреплён digest-ом repo@sha256:<64 hex>",
+        ));
+    };
+    let valid_repo = !repository.is_empty()
+        && repository.len() <= 255
+        && repository
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.:/@".contains(symbol));
+    let valid_digest =
+        digest.len() == 64 && digest.chars().all(|symbol| symbol.is_ascii_hexdigit());
+    if !valid_repo || !valid_digest {
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            "образ должен быть закреплён digest-ом repo@sha256:<64 hex>",
+        ));
+    }
+    Ok(())
+}
+
+const BROAD_ROOTS: [&str; 8] = [
+    "/", "/home", "/root", "/etc", "/usr", "/var", "/var/run", "/run",
+];
+
+fn parse_linux_id(value: &str, field: &str) -> Result<u32, PortError> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part.chars().all(|symbol| symbol.is_ascii_digit())
+                || part.parse::<u32>().is_err()
+        })
+    {
+        return Err(PortError::invalid_input(format!(
+            "{field} должен быть числовым uid или uid:gid"
+        )));
+    }
+    parts[0]
+        .parse::<u32>()
+        .map_err(|_| PortError::invalid_input(format!("{field}: uid вне диапазона")))
+}
+
+fn reject_unsafe_path(path: &std::path::Path, label: &str) -> Result<(), PortError> {
+    let text = path.to_string_lossy();
+    if text.contains(',') {
+        return Err(PortError::invalid_input(format!(
+            "{label} не должен содержать запятую (неоднозначный mount CSV)"
+        )));
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(PortError::unsupported(format!("{label} содержит ..")));
+    }
+    Ok(())
+}
+
+fn canonical_root(root: &std::path::Path) -> Result<PathBuf, PortError> {
+    if !root.is_absolute() {
+        return Err(PortError::unsupported(
+            "operator mount root должен быть абсолютным",
+        ));
+    }
+    std::fs::canonicalize(root).map_err(|error| {
+        PortError::unsupported(format!("operator mount root {}: {error}", root.display()))
+    })
+}
+
+fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), PortError> {
+    let source = &mount.source;
+    reject_unsafe_path(source, "mount source")?;
+    reject_unsafe_path(&mount.target, "mount target")?;
+    if mount.target != std::path::Path::new("/workspace")
+        && mount.target != std::path::Path::new("/data")
+    {
+        return Err(PortError::invalid_input(
+            "target допускается только /workspace или /data",
+        ));
+    }
+    if FORBIDDEN_HOST_PATHS
+        .iter()
+        .any(|forbidden| source.starts_with(forbidden))
+    {
+        return Err(PortError::permission_required(format!(
+            "запрещённый host path: {}",
+            source.display()
+        )));
+    }
+    // Broad roots проверяются до платформенной абсолютности: "/" не absolute
+    // на Windows, но всё равно запрещён.
+    let normalized = source.to_string_lossy().replace('\\', "/");
+    for root in BROAD_ROOTS {
+        if normalized == root {
+            return Err(PortError::permission_required(format!(
+                "слишком широкий mount root: {root}"
+            )));
+        }
+    }
+    if !source.is_absolute() {
+        return Err(PortError::unsupported(
+            "mount source должен быть абсолютным",
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(source).map_err(|error| {
+        PortError::unsupported(format!("mount source {}: {error}", source.display()))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(PortError::permission_required(format!(
+            "mount source не должен быть симлинком: {}",
+            source.display()
+        )));
+    }
+    if !policy
+        .allowed_roots
+        .iter()
+        .any(|root| source.starts_with(root))
+    {
+        return Err(PortError::permission_required(format!(
+            "mount вне operator-allowlist: {}",
+            source.display()
+        )));
+    }
+    // Каноническая проверка: symlink/reparse внутри пути не должен вывести за
+    // пределы доверенного корня.
+    let canonical = std::fs::canonicalize(source).map_err(|error| {
+        PortError::unsupported(format!("mount source {}: {error}", source.display()))
+    })?;
+    for root in &policy.allowed_roots {
+        if canonical.starts_with(canonical_root(root)?) {
+            return Ok(());
+        }
+    }
+    Err(PortError::permission_required(format!(
+        "canonical mount вне operator-allowlist: {}",
+        canonical.display()
+    )))
+}
+
+/// Действие плана с контейнером.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    /// Создание owned sandbox.
+    Create,
+    /// Запуск owned sandbox.
+    Start,
+    /// Инспекция (read-only).
+    Inspect,
+    /// Остановка owned sandbox.
+    Stop,
+    /// Удаление owned sandbox.
+    Remove,
+    /// Probe внешнего контейнера (exec, отдельное согласование).
+    Probe,
+}
+
+/// Точный план действия: argv без shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionPlan {
+    /// Runtime.
+    pub kind: RuntimeKind,
+    /// Действие.
+    pub action: PlanAction,
+    /// Точный argv (executable уже первый элемент).
+    pub argv: Vec<String>,
+    /// Всегда true: план не исполняется без отдельного согласования.
+    pub requires_approval: bool,
+    /// Идентификатор контейнера, если известен.
+    pub container_id: Option<String>,
+    /// Короткое человекочитаемое описание без секретов.
+    pub summary: String,
+}
+
+impl ActionPlan {
+    fn new(
+        kind: RuntimeKind,
+        action: PlanAction,
+        argv: Vec<String>,
+        container_id: Option<String>,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            action,
+            argv,
+            requires_approval: true,
+            container_id,
+            summary: summary.into(),
+        }
+    }
+
+    /// Строка для логов и отчётов (те же argv, без shell).
+    pub fn command_line(&self) -> String {
+        self.argv.join(" ")
+    }
+}
+
+/// План создания owned sandbox.
+pub fn sandbox_create_argv(
+    kind: RuntimeKind,
+    profile: &ExecutionProfile,
+    name: &str,
+    request_key: &str,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec![kind.executable().to_string(), "create".to_string()];
+    argv.push("--name".to_string());
+    argv.push(name.to_string());
+    argv.push("--label".to_string());
+    argv.push("harnessport.owner=core".to_string());
+    argv.push("--label".to_string());
+    argv.push(format!("harnessport.sandbox={request_key}"));
+    argv.push("--network".to_string());
+    argv.push("none".to_string());
+    argv.push("--user".to_string());
+    argv.push(profile.user.clone());
+    argv.push("--cap-drop".to_string());
+    argv.push("ALL".to_string());
+    argv.push("--security-opt".to_string());
+    argv.push("no-new-privileges".to_string());
+    argv.push("--pids-limit".to_string());
+    argv.push(profile.pids.to_string());
+    argv.push("--cpus".to_string());
+    argv.push(format!(
+        "{}.{:03}",
+        profile.cpu_millis / 1000,
+        profile.cpu_millis % 1000
+    ));
+    argv.push("--memory".to_string());
+    argv.push(format!("{}m", profile.memory_mb));
+    argv.push("--tmpfs".to_string());
+    argv.push("/tmp:rw,noexec,nosuid,nodev,size=64m".to_string());
+    // Образ обязан присутствовать локально: неявный pull запрещён.
+    argv.push("--pull".to_string());
+    argv.push("never".to_string());
+    if !profile.writable_root {
+        argv.push("--read-only".to_string());
+    }
+    for mount in &profile.mounts {
+        let mut spec = format!(
+            "type=bind,source={},target={}",
+            mount.source.display(),
+            mount.target.display()
+        );
+        if mount.read_only {
+            spec.push_str(",readonly");
+        }
+        argv.push("--mount".to_string());
+        argv.push(spec);
+    }
+    argv.push(profile.image.clone());
+    argv
+}
+
+/// План запуска owned sandbox.
+pub fn sandbox_start_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
+    ActionPlan::new(
+        kind,
+        PlanAction::Start,
+        vec![
+            kind.executable().to_string(),
+            "start".to_string(),
+            container_id.to_string(),
+        ],
+        Some(container_id.to_string()),
+        "start owned sandbox",
+    )
+}
+
+/// План инспекции контейнера.
+pub fn container_inspect_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
+    ActionPlan::new(
+        kind,
+        PlanAction::Inspect,
+        vec![
+            kind.executable().to_string(),
+            "inspect".to_string(),
+            container_id.to_string(),
+        ],
+        Some(container_id.to_string()),
+        "inspect container",
+    )
+}
+
+/// План остановки owned sandbox.
+pub fn sandbox_stop_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
+    ActionPlan::new(
+        kind,
+        PlanAction::Stop,
+        vec![
+            kind.executable().to_string(),
+            "stop".to_string(),
+            container_id.to_string(),
+        ],
+        Some(container_id.to_string()),
+        "stop owned sandbox",
+    )
+}
+
+/// План удаления owned sandbox (без force).
+pub fn sandbox_remove_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
+    ActionPlan::new(
+        kind,
+        PlanAction::Remove,
+        vec![
+            kind.executable().to_string(),
+            "rm".to_string(),
+            container_id.to_string(),
+        ],
+        Some(container_id.to_string()),
+        "remove owned sandbox",
+    )
+}
+
+/// План probe внешнего контейнера: только фиксированная read-only команда.
+pub fn container_probe_plan(
+    kind: RuntimeKind,
+    container_id: &str,
+    engine: &str,
+) -> Result<ActionPlan, PortError> {
+    let command = match engine {
+        "dsh" => vec!["--version"],
+        "pi" => vec!["--version"],
+        "opencode" => vec!["--version"],
+        "codex" => vec!["--version"],
+        _ => {
+            return Err(PortError::unsupported(
+                "probe поддерживает только allowlisted engine hints",
+            ));
+        }
+    };
+    let mut argv = vec![
+        kind.executable().to_string(),
+        "exec".to_string(),
+        container_id.to_string(),
+        engine.to_string(),
+    ];
+    argv.extend(command.into_iter().map(ToString::to_string));
+    Ok(ActionPlan::new(
+        kind,
+        PlanAction::Probe,
+        argv,
+        Some(container_id.to_string()),
+        format!("read-only probe engine {engine}"),
+    ))
+}
+
+/// Результат выполнения плана.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionOutcome {
+    /// Действие.
+    pub action: PlanAction,
+    /// Идентификатор контейнера, если есть.
+    pub container_id: Option<String>,
+    /// Безопасное описание результата (без raw inspect/env).
+    pub detail: String,
+}
+
+/// Исполнитель планов.
+#[async_trait]
+pub trait ContainerExecutor: Send + Sync {
+    /// Выполняет ровно переданный план. Реализация обязана проверить, что
+    /// план не был изменён и что операция разрешена.
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError>;
+
+    /// Требуется ли установленный runtime: настоящий executor обязан
+    /// проверять доступность до dispatch и падать fail-closed.
+    fn requires_runtime(&self) -> bool {
+        false
+    }
+}
+
+/// Реальный исполнитель R8a: никогда не выполняет мутирующие операции —
+/// возвращает APPROVAL_REQUIRED с точным argv для отдельного согласования.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApprovalGatedExecutor;
+
+#[async_trait]
+impl ContainerExecutor for ApprovalGatedExecutor {
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        Err(PortError::new(
+            ErrorCode::ApprovalRequired,
+            format!(
+                "требуется отдельное согласование владельца: {}",
+                plan.command_line()
+            ),
+        ))
+    }
+}
+
+/// Исполнитель, который реально запускает ровно переданный argv через
+/// инжектируемый `CommandRunner`. Создаётся только при явном operator-opt-in;
+/// по умолчанию используется `ApprovalGatedExecutor`.
+pub struct OperatorExecutor<R: CommandRunner + Clone> {
+    runner: R,
+    timeout: Duration,
+    max_bytes: usize,
+}
+
+impl<R: CommandRunner + Clone> OperatorExecutor<R> {
+    /// Создаёт executor с ограниченным таймаутом и размером вывода.
+    pub fn new(runner: R) -> Self {
+        Self {
+            runner,
+            timeout: Duration::from_secs(120),
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+#[async_trait]
+impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<R> {
+    fn requires_runtime(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+        let Some((executable, argv)) = plan.argv.split_first() else {
+            return Err(PortError::invalid_input("план не содержит executable"));
+        };
+        if executable.contains('/') || executable.contains('\\') || executable.contains("..") {
+            return Err(PortError::invalid_input(
+                "executable в плане должен быть именем из PATH",
+            ));
+        }
+        let arguments: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let output = self
+            .runner
+            .run(
+                std::path::Path::new(executable),
+                &arguments,
+                self.timeout,
+                self.max_bytes,
+            )
+            .await?;
+        if output.status != 0 {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("runtime {executable} завершился с кодом {}", output.status),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let container_id = match plan.action {
+            PlanAction::Create => {
+                let id = stdout.lines().last().unwrap_or("").trim().to_string();
+                if id.is_empty() || !id.chars().all(|symbol| symbol.is_ascii_alphanumeric()) {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "runtime не вернул container id",
+                    ));
+                }
+                Some(id)
+            }
+            _ => plan.container_id.clone(),
+        };
+        Ok(ActionOutcome {
+            action: plan.action,
+            container_id,
+            detail: format!("{executable} {:?}: ok", plan.action),
+        })
+    }
+}
