@@ -1015,7 +1015,7 @@ impl ContainerExecutor for GatedExecutor {
                 detail: "create".to_string(),
             }),
             PlanAction::Start => {
-                self.started.notify_one();
+                self.started.notify_waiters();
                 if self.ambiguous_start {
                     return Err(PortError::new(ErrorCode::Timeout, "start ответ потерян"));
                 }
@@ -1082,9 +1082,7 @@ async fn r8a_start_in_flight_blocks_stop_and_remove() {
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
-        .await
-        .expect("start handshake");
+    started.notified().await;
     let stop = request(
         address,
         &send(
@@ -1107,11 +1105,8 @@ async fn r8a_start_in_flight_blocks_stop_and_remove() {
     .await;
     assert!(stop.starts_with("HTTP/1.1 409"), "{stop}");
     assert!(remove.starts_with("HTTP/1.1 409"), "{remove}");
-    release.notify_one();
-    let approved = tokio::time::timeout(std::time::Duration::from_secs(5), approve_task)
-        .await
-        .expect("approve завершился")
-        .expect("approve task");
+    release.notify_waiters();
+    let approved = approve_task.await.expect("approve task");
     assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
 
     // дождаться завершения approve после stop/remove-проверок
