@@ -266,69 +266,6 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
     }
 }
 
-/// Docker endpoint: абсолютный unix socket или канонический локальный pipe.
-fn validate_docker_endpoint(raw: &str) -> Result<String, PortError> {
-    let text = raw.trim();
-    if let Some(path) = text.strip_prefix("unix://") {
-        if path.is_empty()
-            || !path.starts_with('/')
-            || path.contains('\\')
-            || path.split('/').any(|component| component == "..")
-        {
-            return Err(PortError::new(
-                ErrorCode::Unsupported,
-                format!("Docker unix socket небезопасен: {text}"),
-            ));
-        }
-        return Ok(format!("unix://{path}"));
-    }
-    if let Some(rest) = text.strip_prefix("npipe://") {
-        // Локальный Docker Engine pipe: npipe:////./pipe/<name>.
-        if let Some(name) = rest.strip_prefix("//./pipe/")
-            && !name.is_empty()
-            && name
-                .chars()
-                .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.".contains(symbol))
-        {
-            return Ok(format!("npipe:////./pipe/{name}"));
-        }
-        return Err(PortError::new(
-            ErrorCode::Unsupported,
-            format!("Docker npipe не локальный: {text}"),
-        ));
-    }
-    Err(PortError::new(
-        ErrorCode::Unsupported,
-        format!("Docker endpoint не локальный: {text}"),
-    ))
-}
-
-/// Принимает только локальный unix/npipe путь; remote transport — Unsupported.
-fn validate_podman_socket(raw: &str) -> Result<String, PortError> {
-    let text = raw.trim();
-    let path = if let Some(rest) = text.strip_prefix("unix://") {
-        rest
-    } else if text.starts_with('/') {
-        text
-    } else {
-        return Err(PortError::new(
-            ErrorCode::Unsupported,
-            format!("Podman transport не локальный unix: {text}"),
-        ));
-    };
-    if path.is_empty()
-        || !path.starts_with('/')
-        || path.contains('\\')
-        || path.split('/').any(|component| component == "..")
-    {
-        return Err(PortError::new(
-            ErrorCode::Unsupported,
-            format!("Podman unix socket небезопасен: {text}"),
-        ));
-    }
-    Ok(format!("unix://{path}"))
-}
-
 fn parse_state(raw: &str) -> ContainerState {
     match raw.trim().to_ascii_lowercase().as_str() {
         "running" | "up" => ContainerState::Running,
@@ -666,28 +603,119 @@ const FORBIDDEN_HOST_PATHS: [&str; 6] = [
     "/run/user",
 ];
 
-/// Pinned локальный endpoint для runtime; remote endpoints запрещены.
-pub fn local_endpoint(kind: RuntimeKind) -> Result<String, PortError> {
-    match kind {
-        RuntimeKind::Docker => {
+/// Строгая проверка локального endpoint (unix absolute socket или canonical
+/// Windows Docker npipe). Remote/control/пути с `..`/`.`/пустыми сегментами
+/// отклоняются. Единая функция для обоих runtime, config, планов и сокетов.
+pub fn validate_local_endpoint(raw: &str) -> Result<String, PortError> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.len() > 256
+        || text
+            .chars()
+            .any(|symbol| symbol.is_control() || symbol.is_whitespace())
+    {
+        return Err(PortError::unsupported(
+            "endpoint не локальный или небезопасный",
+        ));
+    }
+    if let Some(path) = text.strip_prefix("unix://") {
+        let valid = path.len() > 1
+            && path.starts_with('/')
+            && !path.contains('\\')
+            && path[1..]
+                .split('/')
+                .all(|component| !component.is_empty() && component != "." && component != "..");
+        if !valid {
+            return Err(PortError::unsupported(
+                "unix endpoint небезопасен: требуется absolute canonical path",
+            ));
+        }
+        return Ok(format!("unix://{path}"));
+    }
+    if let Some(name) = text.strip_prefix("npipe:////./pipe/") {
+        if !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.".contains(symbol))
+        {
+            return Ok(format!("npipe:////./pipe/{name}"));
+        }
+    }
+    Err(PortError::unsupported(
+        "разрешён только локальный unix/npipe endpoint",
+    ))
+}
+
+/// Docker endpoint: local unix/npipe (unified strict validator).
+pub fn validate_docker_endpoint(raw: &str) -> Result<String, PortError> {
+    validate_local_endpoint(raw)
+}
+
+/// Podman socket: только локальный unix (unified strict validator).
+pub fn validate_podman_socket(raw: &str) -> Result<String, PortError> {
+    let text = raw.trim();
+    let candidate = if text.starts_with('/') {
+        format!("unix://{text}")
+    } else {
+        text.to_string()
+    };
+    let normalized = validate_local_endpoint(&candidate)?;
+    if !normalized.starts_with("unix://") {
+        return Err(PortError::unsupported(
+            "Podman принимает только локальный unix socket",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Значение Docker endpoint из явного env-значения (чистая функция для тестов).
+pub fn docker_endpoint_from_value(value: Option<&str>) -> Result<String, PortError> {
+    match value {
+        Some(raw) => {
+            let normalized = validate_docker_endpoint(raw)?;
+            #[cfg(not(windows))]
+            if !normalized.starts_with("unix://") {
+                return Err(PortError::unsupported(
+                    "HARNESSPORT_DOCKER_SOCKET должен быть локальным unix endpoint",
+                ));
+            }
+            Ok(normalized)
+        }
+        None => {
             #[cfg(windows)]
             {
                 Ok("npipe:////./pipe/docker_engine".to_string())
             }
             #[cfg(not(windows))]
             {
-                match std::env::var("HARNESSPORT_DOCKER_SOCKET") {
-                    Ok(value) => {
-                        let value = value.trim().to_string();
-                        if !is_local_endpoint(&value) {
-                            return Err(PortError::unsupported(
-                                "HARNESSPORT_DOCKER_SOCKET должен быть локальным unix endpoint",
-                            ));
-                        }
-                        Ok(value)
-                    }
-                    Err(_) => Ok("unix:///var/run/docker.sock".to_string()),
-                }
+                Ok("unix:///var/run/docker.sock".to_string())
+            }
+        }
+    }
+}
+
+/// Значение Podman endpoint из явного env-значения (чистая функция для тестов).
+pub fn podman_endpoint_from_value(value: Option<&str>) -> Result<String, PortError> {
+    match value {
+        Some(raw) => validate_podman_socket(raw),
+        None => Ok("unix:///run/podman/podman.sock".to_string()),
+    }
+}
+
+/// Pinned локальный endpoint для runtime; remote endpoints запрещены.
+pub fn local_endpoint(kind: RuntimeKind) -> Result<String, PortError> {
+    match kind {
+        RuntimeKind::Docker => {
+            #[cfg(windows)]
+            {
+                let value = std::env::var("HARNESSPORT_DOCKER_SOCKET").ok();
+                docker_endpoint_from_value(value.as_deref())
+            }
+            #[cfg(not(windows))]
+            {
+                let value = std::env::var("HARNESSPORT_DOCKER_SOCKET").ok();
+                docker_endpoint_from_value(value.as_deref())
             }
         }
         RuntimeKind::Podman => {
@@ -699,23 +727,73 @@ pub fn local_endpoint(kind: RuntimeKind) -> Result<String, PortError> {
             }
             #[cfg(not(windows))]
             {
-                Ok(std::env::var("HARNESSPORT_PODMAN_SOCKET")
-                    .ok()
-                    .filter(|value| is_local_endpoint(value))
-                    .unwrap_or_else(|| "unix:///run/podman/podman.sock".to_string()))
+                let value = std::env::var("HARNESSPORT_PODMAN_SOCKET").ok();
+                podman_endpoint_from_value(value.as_deref())
             }
         }
     }
 }
 
-/// Разрешены только локальные unix/npipe endpoints.
+/// Разрешены только строго локальные canonical unix/npipe endpoints.
 pub fn is_local_endpoint(endpoint: &str) -> bool {
-    let endpoint = endpoint.trim();
-    (endpoint.starts_with("unix:///") || endpoint.starts_with("npipe:////"))
-        && !endpoint.contains("..")
-        && !endpoint.contains("tcp://")
-        && !endpoint.contains("ssh://")
-        && endpoint.len() > 9
+    validate_local_endpoint(endpoint).is_ok()
+}
+
+/// Файловый путь unix-socket для endpoint (npipe даёт None).
+pub fn endpoint_socket_path(endpoint: &str) -> Option<PathBuf> {
+    let normalized = validate_local_endpoint(endpoint).ok()?;
+    normalized.strip_prefix("unix://").map(PathBuf::from)
+}
+
+/// Стандартные host-пути runtime sockets, недоступные для bind mount.
+pub fn default_runtime_socket_paths() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/docker.sock"),
+        PathBuf::from("/run/podman/podman.sock"),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::metadata("/proc/self") {
+            let uid = metadata.uid();
+            for candidate in [
+                format!("/run/user/{uid}/docker.sock"),
+                format!("/run/user/{uid}/podman/podman.sock"),
+            ] {
+                let path = PathBuf::from(candidate);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Стандартные сокеты + unix-пути из переданных effective endpoints.
+pub fn runtime_socket_paths_for_endpoints(endpoints: &[String]) -> Vec<PathBuf> {
+    let mut paths = default_runtime_socket_paths();
+    for endpoint in endpoints {
+        if let Some(socket) = endpoint_socket_path(endpoint) {
+            if !paths.contains(&socket) {
+                paths.push(socket);
+            }
+        }
+    }
+    paths
+}
+
+/// Стандартные сокеты + сокеты из effective local_endpoint обоих runtime.
+pub fn effective_runtime_socket_paths() -> Vec<PathBuf> {
+    let mut endpoints = Vec::new();
+    if let Ok(endpoint) = local_endpoint(RuntimeKind::Docker) {
+        endpoints.push(endpoint);
+    }
+    if let Ok(endpoint) = local_endpoint(RuntimeKind::Podman) {
+        endpoints.push(endpoint);
+    }
+    runtime_socket_paths_for_endpoints(&endpoints)
 }
 
 /// Доступность локального CLI конкретного runtime (только поиск в PATH).
@@ -846,8 +924,18 @@ impl ExecutionProfile {
         }
     }
 
-    /// Валидация всех ограничений. Возвращает типизированную ошибку.
+    /// Валидация всех ограничений (стандартные host sockets + env endpoints).
     pub fn validate(&self, policy: &MountPolicy) -> Result<(), PortError> {
+        self.validate_with_runtime_sockets(policy, &effective_runtime_socket_paths())
+    }
+
+    /// Валидация с явным списком host runtime sockets, которые нельзя
+    /// смонтировать в sandbox (включая канонические алиасы).
+    pub fn validate_with_runtime_sockets(
+        &self,
+        policy: &MountPolicy,
+        runtime_sockets: &[PathBuf],
+    ) -> Result<(), PortError> {
         if self.id.is_empty() || self.id.len() > 64 {
             return Err(PortError::invalid_input(
                 "profile.id пуст или слишком длинный",
@@ -882,7 +970,7 @@ impl ExecutionProfile {
         }
         let mut targets = BTreeSet::new();
         for mount in &self.mounts {
-            validate_mount(mount, policy)?;
+            validate_mount(mount, policy, runtime_sockets)?;
             if !targets.insert(mount.target.clone()) {
                 return Err(PortError::invalid_input("дубликат target в mounts"));
             }
@@ -964,7 +1052,11 @@ fn canonical_root(root: &std::path::Path) -> Result<PathBuf, PortError> {
     })
 }
 
-fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), PortError> {
+fn validate_mount(
+    mount: &ProfileMount,
+    policy: &MountPolicy,
+    runtime_sockets: &[PathBuf],
+) -> Result<(), PortError> {
     let source = &mount.source;
     reject_unsafe_path(source, "mount source")?;
     reject_unsafe_path(&mount.target, "mount target")?;
@@ -1023,15 +1115,73 @@ fn validate_mount(mount: &ProfileMount, policy: &MountPolicy) -> Result<(), Port
     let canonical = std::fs::canonicalize(source).map_err(|error| {
         PortError::unsupported(format!("mount source {}: {error}", source.display()))
     })?;
+    let mut allowed = false;
     for root in &policy.allowed_roots {
         if canonical.starts_with(canonical_root(root)?) {
-            return Ok(());
+            allowed = true;
+            break;
         }
     }
-    Err(PortError::permission_required(format!(
-        "canonical mount вне operator-allowlist: {}",
-        canonical.display()
-    )))
+    if !allowed {
+        return Err(PortError::permission_required(format!(
+            "canonical mount вне operator-allowlist: {}",
+            canonical.display()
+        )));
+    }
+    reject_runtime_socket_mount(source, &canonical, runtime_sockets)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let metadata = std::fs::metadata(&canonical).map_err(|error| {
+            PortError::unsupported(format!("mount source {}: {error}", canonical.display()))
+        })?;
+        let file_type = metadata.file_type();
+        if file_type.is_socket()
+            || file_type.is_fifo()
+            || file_type.is_block_device()
+            || file_type.is_char_device()
+        {
+            return Err(PortError::permission_required(format!(
+                "mount source не обычный файл/каталог: {}",
+                source.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Запрещает bind-mount runtime socket или любого каталога/алиаса, который
+/// канонически содержит такой socket (защита от доступа sandbox к daemon).
+fn reject_runtime_socket_mount(
+    source: &std::path::Path,
+    canonical: &std::path::Path,
+    runtime_sockets: &[PathBuf],
+) -> Result<(), PortError> {
+    for socket in runtime_sockets {
+        let mut candidates = vec![socket.clone()];
+        if let Ok(resolved) = std::fs::canonicalize(socket) {
+            candidates.push(resolved);
+        } else if let (Some(parent), Some(name)) = (socket.parent(), socket.file_name()) {
+            if let Ok(resolved_parent) = std::fs::canonicalize(parent) {
+                candidates.push(resolved_parent.join(name));
+            }
+        }
+        for candidate in candidates {
+            let overlaps = source == candidate
+                || source.starts_with(&candidate)
+                || candidate.starts_with(source)
+                || canonical == candidate
+                || canonical.starts_with(&candidate)
+                || candidate.starts_with(canonical);
+            if overlaps {
+                return Err(PortError::permission_required(format!(
+                    "mount пересекается с runtime socket: {}",
+                    socket.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Действие плана с контейнером.
@@ -1359,9 +1509,196 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<
     }
 }
 
-/// Сертификационный исполнитель: перед каждой мутацией проверяет identity
+fn not_verified(message: impl Into<String>) -> PortError {
+    PortError::new(ErrorCode::NotVerified, message)
+}
+
+fn is_pinned_image_arg(arg: &str) -> bool {
+    let Some((repository, digest)) = arg.split_once("@sha256:") else {
+        return false;
+    };
+    !repository.is_empty()
+        && !repository.starts_with('-')
+        && repository.len() <= 255
+        && repository
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || "-_.:/@".contains(symbol))
+        && digest.len() == 64
+        && digest.chars().all(|symbol| symbol.is_ascii_hexdigit())
+}
+
+fn is_safe_container_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .next()
+            .is_some_and(|symbol| symbol.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || matches!(symbol, '-' | '_' | '.'))
+}
+
+fn validate_create_tail(argv: &[String]) -> Result<(), PortError> {
+    let mut index = 0usize;
+    loop {
+        let Some(token) = argv.get(index) else {
+            return Err(not_verified("create-план не содержит pinned image"));
+        };
+        let next = |offset: usize| -> Result<&str, PortError> {
+            argv.get(index + offset)
+                .map(String::as_str)
+                .ok_or_else(|| not_verified("create-план: флаг без значения"))
+        };
+        match token.as_str() {
+            "--name" | "--label" | "--user" | "--pids-limit" | "--cpus" | "--memory"
+            | "--tmpfs" | "--mount" => {
+                let value = next(1)?;
+                if value.is_empty() || value.chars().any(char::is_control) {
+                    return Err(not_verified("create-план: недопустимое значение флага"));
+                }
+                index += 2;
+            }
+            "--network" => {
+                if next(1)? != "none" {
+                    return Err(not_verified("create-план: network обязан быть none"));
+                }
+                index += 2;
+            }
+            "--cap-drop" => {
+                if next(1)? != "ALL" {
+                    return Err(not_verified("create-план: cap-drop обязан быть ALL"));
+                }
+                index += 2;
+            }
+            "--security-opt" => {
+                if next(1)? != "no-new-privileges" {
+                    return Err(not_verified(
+                        "create-план: security-opt обязан быть no-new-privileges",
+                    ));
+                }
+                index += 2;
+            }
+            "--pull" => {
+                if next(1)? != "never" {
+                    return Err(not_verified("create-план: pull обязан быть never"));
+                }
+                index += 2;
+            }
+            "--read-only" => {
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                // Любой global selector (-H/--host/--context/--url/--connection/...)
+                // или неизвестный флаг до образа отклоняется. Workload-аргументы
+                // начинаются только после pinned image.
+                return Err(not_verified(format!(
+                    "create-план: недопустимый/конфликтующий флаг до образа: {other}"
+                )));
+            }
+            image => {
+                if !is_pinned_image_arg(image) {
+                    return Err(not_verified(
+                        "create-план: образ после флагов должен быть pin @sha256:<64 hex>",
+                    ));
+                }
+                index += 1;
+                break;
+            }
+        }
+    }
+    for workload_arg in &argv[index..] {
+        if workload_arg.is_empty() || workload_arg.contains('\0') {
+            return Err(not_verified(
+                "create-план: workload-аргумент пуст или содержит NUL",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Строгая валидация плана перед сертифицированным исполнением: точный
+/// executable, обязательный префикс global endpoint, соответствие
+/// action/subcommand, container ID и отсутствие конфликтующих global
+/// selector-флагов до образа. Workload-аргументы после образа не считаются
+/// global flags runtime и не проверяются как селекторы.
+pub fn validate_certified_plan(
+    plan: &ActionPlan,
+    runtime: RuntimeKind,
+    endpoint: &str,
+) -> Result<(), PortError> {
+    let endpoint = validate_local_endpoint(endpoint)?;
+    if plan.kind != runtime {
+        return Err(not_verified(
+            "runtime плана не совпадает с сертифицированным test runtime",
+        ));
+    }
+    let executable = runtime.executable();
+    if plan.argv.first().map(String::as_str) != Some(executable) {
+        return Err(not_verified(
+            "план должен начинаться точным executable runtime (docker|podman)",
+        ));
+    }
+    let flag = match runtime {
+        RuntimeKind::Docker => "-H",
+        RuntimeKind::Podman => "--url",
+    };
+    if plan.argv.get(1).map(String::as_str) != Some(flag)
+        || plan.argv.get(2).map(String::as_str) != Some(endpoint.as_str())
+    {
+        return Err(not_verified(
+            "план обязан начинаться точным global endpoint prefix (-H/--url + pinned endpoint)",
+        ));
+    }
+    let expected_subcommand = match plan.action {
+        PlanAction::Create => "create",
+        PlanAction::Start => "start",
+        PlanAction::Stop => "stop",
+        PlanAction::Remove => "rm",
+        _ => {
+            return Err(not_verified(
+                "сертифицированный executor поддерживает только create/start/stop/remove",
+            ));
+        }
+    };
+    if plan.argv.get(3).map(String::as_str) != Some(expected_subcommand) {
+        return Err(not_verified("subcommand плана не соответствует action"));
+    }
+    match plan.action {
+        PlanAction::Create => {
+            if plan.container_id.is_some() {
+                return Err(not_verified("create-план не должен содержать container_id"));
+            }
+            validate_create_tail(&plan.argv[4..])?;
+        }
+        PlanAction::Start | PlanAction::Stop | PlanAction::Remove => {
+            let Some(container_id) = plan.container_id.as_deref() else {
+                return Err(not_verified("lifecycle-план без container_id"));
+            };
+            if !is_safe_container_id(container_id) {
+                return Err(not_verified("container_id плана небезопасен"));
+            }
+            if plan.argv.len() != 5 || plan.argv[4] != container_id {
+                return Err(not_verified(
+                    "lifecycle-план обязан быть [exe, endpoint-flag, endpoint, subcommand, container_id] без лишних аргументов",
+                ));
+            }
+        }
+        PlanAction::Inspect | PlanAction::Probe => {
+            return Err(not_verified(
+                "сертифицированный executor не исполняет inspect/probe",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ограниченный исполнитель для disposable runtime-тестов: перед каждой
+/// мутацией проверяет immutable plan (prefix/action/container) и identity
 /// daemon по pinned local endpoint, затем исполняет ровно переданный argv.
 /// Любое расхождение — `NOT_VERIFIED` до вызова мутирующей команды.
+/// Остаточный TOCTOU: между `info` и мутирующим вызовом daemon на том же
+/// endpoint может быть заменён/перезапущен; daemon-side fencing отсутствует.
 pub struct CertifiedRuntimeExecutor<R: CommandRunner + Clone> {
     runner: R,
     runtime: RuntimeKind,
@@ -1400,19 +1737,6 @@ impl<R: CommandRunner + Clone> CertifiedRuntimeExecutor<R> {
         })
     }
 
-    fn plan_endpoint_matches(&self, plan: &ActionPlan) -> bool {
-        let flag = match self.runtime {
-            RuntimeKind::Docker => "-H",
-            RuntimeKind::Podman => "--url",
-        };
-        let matched = plan
-            .argv
-            .windows(2)
-            .filter(|pair| pair[0] == flag && pair[1] == self.endpoint)
-            .count();
-        matched == 1
-    }
-
     async fn verify_daemon(&self) -> Result<(), PortError> {
         let mut argv: Vec<OsString> = Vec::new();
         match self.runtime {
@@ -1438,22 +1762,20 @@ impl<R: CommandRunner + Clone> CertifiedRuntimeExecutor<R> {
             )
             .await
             .map_err(|error| {
-                PortError::new(
-                    ErrorCode::NotVerified,
-                    format!("проверка daemon id не выполнена: {}", error.message),
-                )
+                not_verified(format!(
+                    "проверка daemon id не выполнена: {}",
+                    error.message
+                ))
             })?;
         if output.status != 0 {
-            return Err(PortError::new(
-                ErrorCode::NotVerified,
-                "runtime info недоступен: daemon не сертифицирован",
+            return Err(not_verified(
+                "runtime info недоступен: daemon не подтверждён для test mode",
             ));
         }
         let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if actual != self.daemon_id {
-            return Err(PortError::new(
-                ErrorCode::NotVerified,
-                "daemon id не совпадает с сертифицированным",
+            return Err(not_verified(
+                "daemon id не совпадает с закреплённым в плане/ownership",
             ));
         }
         Ok(())
@@ -1467,18 +1789,7 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for CertifiedRuntimeE
     }
 
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
-        if plan.kind != self.runtime {
-            return Err(PortError::new(
-                ErrorCode::NotVerified,
-                "runtime плана не совпадает с сертифицированным",
-            ));
-        }
-        if !self.plan_endpoint_matches(plan) {
-            return Err(PortError::new(
-                ErrorCode::NotVerified,
-                "endpoint плана не совпадает с сертифицированным",
-            ));
-        }
+        validate_certified_plan(plan, self.runtime, &self.endpoint)?;
         self.verify_daemon().await?;
         OperatorExecutor::new(self.runner.clone())
             .execute(plan)
@@ -1543,23 +1854,60 @@ mod certified_tests {
         }
     }
 
-    fn plan(kind: RuntimeKind, endpoint: &str) -> ActionPlan {
+    fn pinned_image() -> String {
+        format!("docker.io/library/alpine@sha256:{}", "a".repeat(64))
+    }
+
+    fn create_plan(kind: RuntimeKind, endpoint: &str, workload: &[&str]) -> ActionPlan {
         let flag = match kind {
             RuntimeKind::Docker => "-H",
             RuntimeKind::Podman => "--url",
         };
-        ActionPlan::new(
+        let mut profile = ExecutionProfile::basic(pinned_image());
+        profile.command = workload.iter().map(|value| value.to_string()).collect();
+        let mut argv = sandbox_create_argv(kind, &profile, "n", "req");
+        argv.insert(1, endpoint.to_string());
+        argv.insert(1, flag.to_string());
+        ActionPlan {
             kind,
-            PlanAction::Create,
-            vec![
+            action: PlanAction::Create,
+            argv,
+            requires_approval: true,
+            container_id: None,
+            summary: "create".to_string(),
+        }
+    }
+
+    fn lifecycle_plan(
+        kind: RuntimeKind,
+        endpoint: &str,
+        action: PlanAction,
+        container_id: &str,
+    ) -> ActionPlan {
+        let flag = match kind {
+            RuntimeKind::Docker => "-H",
+            RuntimeKind::Podman => "--url",
+        };
+        let sub = match action {
+            PlanAction::Start => "start",
+            PlanAction::Stop => "stop",
+            PlanAction::Remove => "rm",
+            _ => "create",
+        };
+        ActionPlan {
+            kind,
+            action,
+            argv: vec![
                 kind.executable().to_string(),
                 flag.to_string(),
                 endpoint.to_string(),
-                "create".to_string(),
+                sub.to_string(),
+                container_id.to_string(),
             ],
-            None,
-            "create",
-        )
+            requires_approval: true,
+            container_id: Some(container_id.to_string()),
+            summary: "lifecycle".to_string(),
+        }
     }
 
     #[tokio::test]
@@ -1573,7 +1921,11 @@ mod certified_tests {
         )
         .expect("executor");
         let error = executor
-            .execute(&plan(RuntimeKind::Docker, "unix:///var/run/docker.sock"))
+            .execute(&create_plan(
+                RuntimeKind::Docker,
+                "unix:///var/run/docker.sock",
+                &[],
+            ))
             .await
             .expect_err("mismatch");
         assert_eq!(error.code, ErrorCode::NotVerified);
@@ -1593,7 +1945,11 @@ mod certified_tests {
         )
         .expect("executor");
         let outcome = executor
-            .execute(&plan(RuntimeKind::Docker, "unix:///var/run/docker.sock"))
+            .execute(&create_plan(
+                RuntimeKind::Docker,
+                "unix:///var/run/docker.sock",
+                &[],
+            ))
             .await
             .expect("ok");
         assert_eq!(outcome.container_id.as_deref(), Some("ctr1"));
@@ -1614,94 +1970,266 @@ mod certified_tests {
         )
         .expect("executor");
         let error = executor
-            .execute(&plan(RuntimeKind::Docker, "unix:///run/other.sock"))
+            .execute(&create_plan(
+                RuntimeKind::Docker,
+                "unix:///run/other.sock",
+                &[],
+            ))
             .await
             .expect_err("endpoint");
         assert_eq!(error.code, ErrorCode::NotVerified);
         let error = executor
-            .execute(&plan(RuntimeKind::Podman, "unix:///run/podman/podman.sock"))
+            .execute(&create_plan(
+                RuntimeKind::Podman,
+                "unix:///run/podman/podman.sock",
+                &[],
+            ))
             .await
             .expect_err("kind");
         assert_eq!(error.code, ErrorCode::NotVerified);
         assert!(runner.calls.lock().expect("calls").is_empty());
     }
 
-    #[test]
-    fn profile_command_is_validated_and_appended_after_image() {
-        let policy = MountPolicy::default();
-        let mut profile = ExecutionProfile::basic(format!(
-            "docker.io/library/alpine@sha256:{}",
-            "a".repeat(64)
-        ));
-        profile.command = vec!["/bin/sleep".to_string(), "300".to_string()];
-        profile.validate(&policy).expect("valid");
-        let argv = sandbox_create_argv(RuntimeKind::Docker, &profile, "n", "req");
-        assert_eq!(&argv[argv.len() - 2..], ["/bin/sleep", "300"]);
-        let mut bad = profile.clone();
-        bad.command = vec!["bad\u{0007}arg".to_string()];
-        assert_eq!(
-            bad.validate(&policy).expect_err("control").code,
-            ErrorCode::InvalidInput
-        );
-        let mut bad = profile;
-        bad.command = vec!["x".to_string(); 17];
-        assert_eq!(
-            bad.validate(&policy).expect_err("too many").code,
-            ErrorCode::InvalidInput
-        );
-    }
+    #[tokio::test]
+    async fn lifecycle_plan_validation_and_zero_mutation_on_tamper() {
+        let endpoint = "unix:///var/run/docker.sock";
+        let runner = CertRunner::new(0, "daemon-1");
+        let executor = CertifiedRuntimeExecutor::new(
+            runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("executor");
 
-    #[cfg(not(windows))]
-    #[test]
-    fn docker_endpoint_env_override_is_used_and_local_only() {
-        // SAFETY: тест держит единственную модификацию env в этом процессе
-        // и не читает его из других потоков параллельно.
-        unsafe {
-            std::env::set_var(
-                "HARNESSPORT_DOCKER_SOCKET",
-                "unix:///run/user/1000/docker.sock",
-            );
+        // Корректные start/stop/remove проходят план и identity.
+        for action in [PlanAction::Start, PlanAction::Stop, PlanAction::Remove] {
+            let plan = lifecycle_plan(RuntimeKind::Docker, endpoint, action, "ctr1");
+            executor.execute(&plan).await.expect("valid lifecycle");
         }
-        assert_eq!(
-            local_endpoint(RuntimeKind::Docker).expect("env endpoint"),
-            "unix:///run/user/1000/docker.sock"
+        let valid_calls = runner.calls.lock().expect("calls").len();
+        assert_eq!(valid_calls, 6, "3 × (info + mutation)");
+
+        let base = create_plan(RuntimeKind::Docker, endpoint, &[]);
+        let mut wrong_executable = base.clone();
+        wrong_executable.argv[0] = "/bin/sh".to_string();
+        let mut wrong_flag = base.clone();
+        wrong_flag.argv[1] = "--url".to_string();
+        let mut wrong_subcommand = base.clone();
+        wrong_subcommand.action = PlanAction::Start;
+        let mut selector_before_image = base.clone();
+        let image_index = selector_before_image
+            .argv
+            .iter()
+            .position(|token| token.contains("@sha256:"))
+            .expect("image");
+        selector_before_image.argv.splice(
+            image_index..image_index,
+            ["--host".to_string(), "tcp://evil:2375".to_string()],
         );
-        unsafe {
-            std::env::set_var("HARNESSPORT_DOCKER_SOCKET", "tcp://127.0.0.1:2375");
-        }
-        assert_eq!(
-            local_endpoint(RuntimeKind::Docker)
-                .expect_err("remote endpoint")
-                .code,
-            ErrorCode::Unsupported
+        let mut duplicate_endpoint = base.clone();
+        let image_index = duplicate_endpoint
+            .argv
+            .iter()
+            .position(|token| token.contains("@sha256:"))
+            .expect("image");
+        duplicate_endpoint.argv.splice(
+            image_index..image_index,
+            ["-H".to_string(), "unix:///run/other.sock".to_string()],
         );
-        unsafe {
-            std::env::remove_var("HARNESSPORT_DOCKER_SOCKET");
+        let mut unpinned = base.clone();
+        let image_pos = unpinned
+            .argv
+            .iter()
+            .position(|token| token.contains("@sha256:"))
+            .expect("image");
+        unpinned.argv[image_pos] = "alpine:latest".to_string();
+        let mut create_with_id = base.clone();
+        create_with_id.container_id = Some("ctr1".to_string());
+        let mut wrong_id = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, "ctr1");
+        wrong_id.argv[4] = "ctr2".to_string();
+        let mut extra_arg = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Stop, "ctr1");
+        extra_arg.argv.push("--privileged".to_string());
+        let mut probe = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, "ctr1");
+        probe.action = PlanAction::Probe;
+
+        for bad in [
+            wrong_executable,
+            wrong_flag,
+            wrong_subcommand,
+            selector_before_image,
+            duplicate_endpoint,
+            unpinned,
+            create_with_id,
+            wrong_id,
+            extra_arg,
+            probe,
+        ] {
+            let error = executor.execute(&bad).await.expect_err("tampered plan");
+            assert_eq!(error.code, ErrorCode::NotVerified, "{bad:?}");
         }
         assert_eq!(
-            local_endpoint(RuntimeKind::Docker).expect("default endpoint"),
-            "unix:///var/run/docker.sock"
+            runner.calls.lock().expect("calls").len(),
+            valid_calls,
+            "ни один некорректный план не вызвал runtime"
         );
     }
 
     #[tokio::test]
-    async fn provider_uses_injected_docker_endpoint() {
+    async fn workload_arguments_after_image_are_not_runtime_global_flags() {
+        let endpoint = "unix:///var/run/docker.sock";
         let runner = CertRunner::new(0, "daemon-1");
-        let provider = CliRuntimeProvider::new(
+        let executor = CertifiedRuntimeExecutor::new(
             runner.clone(),
             RuntimeKind::Docker,
-            EnvironmentId::new("env-host").expect("env"),
+            endpoint,
+            "daemon-1",
         )
-        .with_docker_endpoint(Some("unix:///run/custom.sock".to_string()));
-        let inventory = provider.discover().await.expect("inventory");
-        assert_eq!(inventory.runtimes[0].endpoint, "local:docker:daemon-1");
-        let calls = runner.calls.lock().expect("calls");
-        assert!(!calls.is_empty());
-        assert!(
-            calls
-                .iter()
-                .all(|argv| argv.iter().any(|value| value == "unix:///run/custom.sock")),
-            "все вызовы на injected endpoint: {calls:?}"
+        .expect("executor");
+        // Это аргументы контейнерной workload после pinned image, а не
+        // глобальные селекторы runtime: план обязан быть принят.
+        let plan = create_plan(
+            RuntimeKind::Docker,
+            endpoint,
+            &["-H", "tcp://workload-arg", "--context", "evil"],
         );
+        let outcome = executor
+            .execute(&plan)
+            .await
+            .expect("workload plan accepted");
+        assert_eq!(outcome.container_id.as_deref(), Some("ctr1"));
+        let calls = runner.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2, "info + create");
+        assert!(calls[1].iter().any(|value| value == "tcp://workload-arg"));
+    }
+
+    #[test]
+    fn endpoint_values_are_strict_and_unified_without_env_mutation() {
+        assert_eq!(
+            docker_endpoint_from_value(Some("unix:///run/user/1000/docker.sock"))
+                .expect("docker env"),
+            "unix:///run/user/1000/docker.sock"
+        );
+        assert_eq!(
+            podman_endpoint_from_value(Some("/run/user/1000/podman/podman.sock"))
+                .expect("podman env"),
+            "unix:///run/user/1000/podman/podman.sock"
+        );
+        for invalid in [
+            "",
+            "unix://",
+            "unix:///",
+            "unix:///run//double.sock",
+            "unix:///run/./x.sock",
+            "unix:///run/../x.sock",
+            "unix://relative.sock",
+            "tcp://127.0.0.1:2375",
+            "unix:///run/bad path.sock",
+            "unix:///run/bad\u{0}sock",
+            "ssh://host/socket",
+        ] {
+            assert!(validate_local_endpoint(invalid).is_err(), "{invalid}");
+            assert!(
+                docker_endpoint_from_value(Some(invalid)).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                podman_endpoint_from_value(Some(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(podman_endpoint_from_value(Some("npipe:////./pipe/docker_engine")).is_err());
+        assert!(validate_local_endpoint("npipe:////./pipe/docker_engine").is_ok());
+        assert_eq!(
+            podman_endpoint_from_value(None).expect("default podman"),
+            "unix:///run/podman/podman.sock"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            docker_endpoint_from_value(None).expect("default docker"),
+            "unix:///var/run/docker.sock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_rejects_runtime_sockets_canonical_dirs_and_aliases() {
+        use std::os::unix::fs::FileTypeExt;
+        let base = std::env::temp_dir().join(format!(
+            "harnessport-r8a-sock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let real = base.join("real");
+        let other = base.join("other");
+        std::fs::create_dir_all(&real).expect("real");
+        std::fs::create_dir_all(&other).expect("other");
+        let socket = real.join("docker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind unix socket");
+        assert!(
+            std::fs::metadata(&socket)
+                .expect("socket metadata")
+                .file_type()
+                .is_socket()
+        );
+        let _listener = listener;
+        let symlink_socket = base.join("sock-alias");
+        std::os::unix::fs::symlink(&socket, &symlink_socket).expect("symlink socket");
+        let policy = MountPolicy {
+            allowed_roots: vec![base.clone()],
+        };
+        let profile_with = |source: PathBuf| {
+            let mut profile = ExecutionProfile::basic(pinned_image());
+            profile.mounts.push(ProfileMount {
+                source,
+                target: PathBuf::from("/workspace"),
+                read_only: true,
+            });
+            profile
+        };
+        // Явный socket как источник.
+        assert_eq!(
+            profile_with(socket.clone())
+                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .expect_err("socket")
+                .code,
+            ErrorCode::PermissionRequired
+        );
+        // Каталог, содержащий socket.
+        assert_eq!(
+            profile_with(real.clone())
+                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .expect_err("parent dir")
+                .code,
+            ErrorCode::PermissionRequired
+        );
+        // Канонический алиас настроенного socket (symlink -> socket) не обходит
+        // запрет каталога, содержащего цель.
+        assert_eq!(
+            profile_with(real.clone())
+                .validate_with_runtime_sockets(&policy, &[symlink_socket.clone()])
+                .expect_err("canonical alias parent")
+                .code,
+            ErrorCode::PermissionRequired
+        );
+        // Через промежуточный symlink на каталог с socket: канонический путь
+        // всё равно пересекается с socket.
+        let dir_alias = base.join("real-link");
+        std::os::unix::fs::symlink(&real, &dir_alias).expect("symlink dir");
+        assert_eq!(
+            profile_with(dir_alias.join("docker.sock"))
+                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .expect_err("through symlink")
+                .code,
+            ErrorCode::PermissionRequired
+        );
+        // Обычный каталог рядом с socket разрешён.
+        profile_with(other)
+            .validate_with_runtime_sockets(&policy, &[socket])
+            .expect("unrelated dir");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

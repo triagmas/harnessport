@@ -6,8 +6,9 @@
 use async_trait::async_trait;
 use harnessport_core::api::{CoreState, InventorySnapshot, build_router};
 use harnessport_core::r8a::{
-    ExecutionProfile, MountPolicy, R8aConfig, RuntimeCertification, RuntimeGrant, SandboxState,
+    ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant, RuntimeTestMode, SandboxState,
 };
+use harnessport_environments::command::{CommandOutput, CommandRunner};
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{
     EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
@@ -15,8 +16,8 @@ use harnessport_protocol::identity::{
 };
 use harnessport_protocol::task::{TASK_ACCEPTED, TaskRecord, TaskRef};
 use harnessport_runtimes::{
-    ActionOutcome, ActionPlan, ContainerCandidate, ContainerExecutor, ContainerState, Control,
-    Origin, PlanAction, RuntimeInventory, RuntimeKind,
+    ActionOutcome, ActionPlan, CertifiedRuntimeExecutor, ContainerCandidate, ContainerExecutor,
+    ContainerState, Control, Origin, PlanAction, RuntimeInventory, RuntimeKind,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -192,7 +193,8 @@ async fn start_full(
         mount_policy,
         profiles: profile_list,
         grants,
-        certification: None,
+        runtime_test_mode: None,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
     });
     let token = std::fs::read_to_string(dir.join("api-token"))
         .expect("token")
@@ -286,7 +288,8 @@ async fn r8a_external_attach_is_granted_and_observe_only() {
         mount_policy: MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
         grants: grants(),
-        certification: None,
+        runtime_test_mode: None,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
     });
     let attached = request(
         address,
@@ -604,7 +607,8 @@ async fn r8a_approve_requires_grant() {
         executor: Arc::new(FixtureExecutor::default()),
         mount_policy: harnessport_core::r8a::MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
-        certification: None,
+        runtime_test_mode: None,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
         grants: grants()
             .into_iter()
             .filter(|grant| grant.permission != "sandbox.approve")
@@ -962,7 +966,8 @@ async fn r8a_writable_mount_requires_separate_grant() {
         },
         profiles: vec![prof],
         grants: with_write,
-        certification: None,
+        runtime_test_mode: None,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
     });
     let allowed = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
     assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
@@ -980,7 +985,8 @@ async fn r8a_rejects_remote_runtime_endpoint() {
         mount_policy: MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
         grants: grants(),
-        certification: None,
+        runtime_test_mode: None,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
     });
     let token = std::fs::read_to_string(dir.0.join("api-token"))
         .expect("token")
@@ -1403,8 +1409,431 @@ async fn r8a_create_rejects_missing_or_foreign_task_registry_scope() {
     );
 }
 
+#[derive(Clone)]
+struct ScriptedRunner {
+    calls: Arc<Mutex<Vec<Vec<String>>>>,
+    info: Arc<Mutex<(i32, String)>>,
+    switch_to_b_after_create: Arc<Mutex<bool>>,
+}
+
+impl ScriptedRunner {
+    fn new(daemon_id: &str) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            info: Arc::new(Mutex::new((0, daemon_id.to_string()))),
+            switch_to_b_after_create: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    fn set_info(&self, status: i32, daemon_id: &str) {
+        *self.info.lock().expect("info") = (status, daemon_id.to_string());
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .map(|argv| {
+                // CommandRunner argv без executable: [-H, endpoint, subcommand, ...].
+                argv.get(2).cloned().unwrap_or_default()
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl CommandRunner for ScriptedRunner {
+    async fn run(
+        &self,
+        _executable: &std::path::Path,
+        argv: &[std::ffi::OsString],
+        _timeout: Duration,
+        _max_bytes: usize,
+    ) -> Result<CommandOutput, PortError> {
+        let values: Vec<String> = argv
+            .iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        let is_info = values.iter().any(|value| value == "info");
+        let is_create = values.iter().any(|value| value == "create");
+        self.calls.lock().expect("calls").push(values);
+        if is_info {
+            let (status, id) = self.info.lock().expect("info").clone();
+            return Ok(CommandOutput {
+                status,
+                stdout: id.into_bytes(),
+                truncated: false,
+            });
+        }
+        if is_create && *self.switch_to_b_after_create.lock().expect("switch") {
+            self.set_info(0, "daemon-B");
+        }
+        Ok(CommandOutput {
+            status: 0,
+            stdout: b"ctr1\n".to_vec(),
+            truncated: false,
+        })
+    }
+}
+
+fn test_config(
+    executor: Arc<dyn ContainerExecutor>,
+    runtime_test_mode: Option<RuntimeTestMode>,
+) -> R8aConfig {
+    R8aConfig {
+        executor,
+        mount_policy: MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+        profiles: vec![profile("sandbox-basic")],
+        grants: grants(),
+        runtime_test_mode,
+        runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
+    }
+}
+
+fn test_mode(endpoint: &str, daemon_id: &str) -> RuntimeTestMode {
+    RuntimeTestMode {
+        environment_id: EnvironmentId::new("env-host").expect("env"),
+        runtime: RuntimeKind::Docker,
+        endpoint: endpoint.to_string(),
+        daemon_id: daemon_id.to_string(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r8a_certification_gate_allows_only_matching_runtime_and_endpoint() {
+async fn r8a_test_mode_runs_create_start_and_refuses_switched_daemon_for_stop_remove() {
+    let dir = TempDir::new();
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let runner = ScriptedRunner::new("daemon-A");
+    let executor: Arc<dyn ContainerExecutor> = Arc::new(
+        CertifiedRuntimeExecutor::new(runner.clone(), RuntimeKind::Docker, &endpoint, "daemon-A")
+            .expect("test executor"),
+    );
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    state.set_r8a_config(test_config(
+        executor.clone(),
+        Some(test_mode(&endpoint, "daemon-A")),
+    ));
+
+    // Create bind'ит immutable test identity в ownership и digest.
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-test-create"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+    let created_json: serde_json::Value =
+        serde_json::from_str(body(&created)).expect("create json");
+    let id = created_json["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let digest = created_json["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    assert_eq!(created_json["sandbox"]["execution_mode"], "runtime_test");
+    assert_eq!(created_json["sandbox"]["daemon_id"], "daemon-A");
+    assert_eq!(created_json["sandbox"]["endpoint"], endpoint);
+
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let approved = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(approved.starts_with("HTTP/1.1 200"), "{approved}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
+    assert_eq!(
+        runner.commands(),
+        ["info", "create", "info", "start"],
+        "тот же endpoint и daemon A для create и start"
+    );
+
+    // Daemon A → B на том же endpoint: stop/remove отклоняются до мутации.
+    runner.set_info(0, "daemon-B");
+    let stop_plan = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop_plan.starts_with("HTTP/1.1 200"), "{stop_plan}");
+    let stop_digest = serde_json::from_str::<serde_json::Value>(body(&stop_plan))
+        .expect("stop json")["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let before = runner.commands().len();
+    let stop_approve =
+        format!(r#"{{"environment_id":"env-host","plan_digest":"{stop_digest}","action":"stop"}}"#);
+    let stop_denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &stop_approve,
+        ),
+    )
+    .await;
+    assert!(stop_denied.starts_with("HTTP/1.1 501"), "{stop_denied}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running,
+        "pre-dispatch NotVerified откатывает claim"
+    );
+    let after_stop = runner.commands();
+    assert_eq!(after_stop.len(), before + 1, "только info, без stop");
+    assert_eq!(after_stop.last().map(String::as_str), Some("info"));
+
+    let remove_plan = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(remove_plan.starts_with("HTTP/1.1 200"), "{remove_plan}");
+    let remove_digest = serde_json::from_str::<serde_json::Value>(body(&remove_plan))
+        .expect("remove json")["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let before = runner.commands().len();
+    let remove_approve = format!(
+        r#"{{"environment_id":"env-host","plan_digest":"{remove_digest}","action":"remove"}}"#
+    );
+    let remove_denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &remove_approve,
+        ),
+    )
+    .await;
+    assert!(remove_denied.starts_with("HTTP/1.1 501"), "{remove_denied}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
+    let after_remove = runner.commands();
+    assert_eq!(after_remove.len(), before + 1, "только info, без rm");
+    assert!(!after_remove.iter().any(|command| command == "rm"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_test_mode_daemon_switch_between_create_and_start_refuses_start() {
+    let dir = TempDir::new();
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let runner = ScriptedRunner::new("daemon-A");
+    let executor: Arc<dyn ContainerExecutor> = Arc::new(
+        CertifiedRuntimeExecutor::new(runner.clone(), RuntimeKind::Docker, &endpoint, "daemon-A")
+            .expect("test executor"),
+    );
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    state.set_r8a_config(test_config(
+        executor.clone(),
+        Some(test_mode(&endpoint, "daemon-A")),
+    ));
+    *runner.switch_to_b_after_create.lock().expect("switch") = true;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-switch-start"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_json: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let id = created_json["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let digest = created_json["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let response = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Created,
+        "create выполнен, start до dispatch отклонён"
+    );
+    let commands = runner.commands();
+    assert_eq!(commands, ["info", "create", "info"], "start не вызывался");
+    assert!(!commands.iter().any(|command| command == "start"));
+
+    // Смена operator test-mode identity A → B на том же endpoint также
+    // запрещает stop/approve без нового плана (ownership закреплён на A).
+    *runner.switch_to_b_after_create.lock().expect("switch") = false;
+    runner.set_info(0, "daemon-A");
+    state.set_r8a_config(test_config(
+        executor.clone(),
+        Some(test_mode(&endpoint, "daemon-B")),
+    ));
+    let stop_plan = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop_plan.starts_with("HTTP/1.1 200"), "{stop_plan}");
+    let stop_digest =
+        serde_json::from_str::<serde_json::Value>(body(&stop_plan)).expect("json")["plan_digest"]
+            .as_str()
+            .expect("digest")
+            .to_string();
+    let before = runner.commands().len();
+    let approve_stop =
+        format!(r#"{{"environment_id":"env-host","plan_digest":"{stop_digest}","action":"stop"}}"#);
+    let denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve_stop,
+        ),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 501"), "{denied}");
+    assert_eq!(
+        runner.commands().len(),
+        before,
+        "gate отказал до runtime-вызова"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_test_mode_rejects_legacy_plan_only_record_until_new_plan_approved() {
+    let dir = TempDir::new();
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let runner = ScriptedRunner::new("daemon-A");
+    let executor: Arc<dyn ContainerExecutor> = Arc::new(
+        CertifiedRuntimeExecutor::new(runner.clone(), RuntimeKind::Docker, &endpoint, "daemon-A")
+            .expect("test executor"),
+    );
+    // Старый/plan-only этап: production default-deny (runtime_test_mode = None).
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-legacy"}"#;
+    let legacy_created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    assert!(
+        legacy_created.starts_with("HTTP/1.1 200"),
+        "{legacy_created}"
+    );
+    let legacy_json: serde_json::Value = serde_json::from_str(body(&legacy_created)).expect("json");
+    assert_eq!(legacy_json["sandbox"]["execution_mode"], "plan_only");
+    assert!(legacy_json["sandbox"]["daemon_id"].is_null());
+    let legacy_id = legacy_json["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let legacy_digest = legacy_json["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+
+    // Включаем disposable test mode: старый record без identity не переходит к
+    // реальному исполнению, даже с точным digest; нужен новый план/approval.
+    state.set_r8a_config(test_config(
+        executor.clone(),
+        Some(test_mode(&endpoint, "daemon-A")),
+    ));
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{legacy_digest}"}}"#);
+    let denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{legacy_id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 501"), "{denied}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&legacy_id].state,
+        SandboxState::Planned
+    );
+    assert!(runner.calls.lock().expect("calls").is_empty());
+
+    // Новый план с новым request_key получает runtime_test identity и исполняется.
+    let create_new = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-new-plan"}"#;
+    let new_created = request(address, &send("POST", "/v1/sandboxes", &token, create_new)).await;
+    assert!(new_created.starts_with("HTTP/1.1 200"), "{new_created}");
+    let new_json: serde_json::Value = serde_json::from_str(body(&new_created)).expect("json");
+    assert_eq!(new_json["sandbox"]["execution_mode"], "runtime_test");
+    assert_eq!(new_json["sandbox"]["daemon_id"], "daemon-A");
+    let new_id = new_json["sandbox"]["id"].as_str().expect("id").to_string();
+    let new_digest = new_json["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let approve_new = format!(r#"{{"environment_id":"env-host","plan_digest":"{new_digest}"}}"#);
+    let allowed = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{new_id}/approve"),
+            &token,
+            &approve_new,
+        ),
+    )
+    .await;
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&new_id].state,
+        SandboxState::Running
+    );
+    assert_eq!(runner.commands(), ["info", "create", "info", "start"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_production_allow_real_execution_is_never_enabled_by_test_identity() {
     let dir = TempDir::new();
     let executor = Arc::new(RealRuntimeExecutor {
         calls: AtomicU64::new(0),
@@ -1416,23 +1845,19 @@ async fn r8a_certification_gate_allows_only_matching_runtime_and_endpoint() {
         grants(),
     )
     .await;
-    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
-
-    // Сертификация другого runtime/endpoint — отказ до claim и без вызовов.
-    state.set_r8a_config(R8aConfig {
-        executor: executor.clone(),
-        mount_policy: MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
-        },
-        profiles: vec![profile("sandbox-basic")],
-        grants: grants(),
-        certification: Some(RuntimeCertification {
-            runtime: RuntimeKind::Podman,
-            endpoint: "unix:///run/user/1000/podman/podman.sock".to_string(),
-            daemon_id: "daemon-1".to_string(),
-        }),
-    });
-    let (id, digest) = create_planned(address, &token, "req-cert-mismatch").await;
+    // Без runtime_test_mode production default-deny: даже полный digest и
+    // запись с test identity не пропускают requires_runtime executor.
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-prod-deny"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_json: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let id = created_json["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let digest = created_json["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
     let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
     let denied = request(
         address,
@@ -1449,38 +1874,5 @@ async fn r8a_certification_gate_allows_only_matching_runtime_and_endpoint() {
     assert_eq!(
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Planned
-    );
-
-    // Точная сертификация docker+endpoint — пропускает к executor один раз.
-    state.set_r8a_config(R8aConfig {
-        executor: executor.clone(),
-        mount_policy: MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
-        },
-        profiles: vec![profile("sandbox-basic")],
-        grants: grants(),
-        certification: Some(RuntimeCertification {
-            runtime: RuntimeKind::Docker,
-            endpoint,
-            daemon_id: "daemon-1".to_string(),
-        }),
-    });
-    let (id, digest) = create_planned(address, &token, "req-cert-ok").await;
-    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
-    let allowed = request(
-        address,
-        &send(
-            "POST",
-            &format!("/v1/sandboxes/{id}/approve"),
-            &token,
-            &approve,
-        ),
-    )
-    .await;
-    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
-    assert_eq!(executor.calls.load(Ordering::SeqCst), 2, "create+start");
-    assert_eq!(
-        state.r8a_snapshot().sandboxes[&id].state,
-        SandboxState::Running
     );
 }

@@ -1,8 +1,12 @@
 # R8a — local container runtime scenarios and verification plan
 
-Status: **implementation ready, native gate BLOCKED**. `docker` and `podman`
-are absent in WSL and Windows on this host; no create/start/stop/remove/exec was
-executed. Fixtures validate the contract, not the runtime.
+Status: **T1 environment provisioned on F:; T2 limited test-mode code and
+fixtures only; native gate BLOCKED / NOT VERIFIED**. T1 created the isolated
+disposable WSL2 distro `r8a-runtime` on F: with Ubuntu 24.04 packages
+(Docker 29.1.3, Podman 4.9.3, compose 2.40.3); apt-started services were stopped
+and disabled, the distro was stopped, and no container/image was created or
+started. Real Docker/Podman A/B/C remains unexecuted and requires separate
+owner approval for T3–T5. Fixtures validate the contract, not the runtime.
 
 ## Scenario status (actual)
 
@@ -21,74 +25,141 @@ executed. Fixtures validate the contract, not the runtime.
 
 1. `POST /v1/sandboxes` plans and persists an immutable record: environment,
    runtime, pinned local endpoint, profile fingerprint, Task, request key,
-   exact argv and digest. Grants: `sandbox.create` (+`sandbox.mount_write` for
-   writable mounts).
+   exact argv, digest, and (when `runtime_test_mode` is configured for that
+   runtime/endpoint) execution mode `runtime_test` + pinned `daemon_id`.
+   Otherwise the record is `plan_only` with no daemon identity. Grants:
+   `sandbox.create` (+`sandbox.mount_write` for writable mounts).
 2. `POST /{id}/stop` and `DELETE /{id}` only return a plan + digest (grants
    `sandbox.stop`/`sandbox.remove`); `DELETE` for an unstarted record only
    removes the record and keeps a request-key tombstone.
 3. `POST /{id}/approve` requires `sandbox.approve` plus the action grant and the
    exact digest; it atomically claims the record as `executing`, executes
    create+start (or stop/remove with `action`), persists ownership, and refuses
-   stale/parallel claims with `409`. Ambiguous outcomes mark `interrupted` and
-   are never retried automatically; restart marks active records `interrupted`
-   and ownership PID/start prevents adoption.
+   stale/parallel claims with `409`. Proven pre-dispatch refusals
+   (`APPROVAL_REQUIRED` or `NOT_VERIFIED`) roll the claim back to the previous
+   state; ambiguous outcomes mark `interrupted` and are never retried
+   automatically; restart marks active records `interrupted` and ownership
+   PID/start prevents adoption.
 
-Executor choice: default `ApprovalGatedExecutor` refuses every mutation
-(`APPROVAL_REQUIRED`). Real execution is **blocked by default until explicit
-runtime certification**: `--r8a-config` with `"allow_real_execution": true`
-without a complete `runtime_certification` block is rejected with
-`NOT_VERIFIED`; certification requires one runtime (`docker|podman`), an
-effective local endpoint (`HARNESSPORT_DOCKER_SOCKET` /
-`HARNESSPORT_PODMAN_SOCKET` or default local socket), an expected `daemon_id`
-and `acknowledge_disposable_environment: true`. With it the daemon builds
-`CertifiedRuntimeExecutor`, which runs `<runtime> … info --format {{.ID}}`
-before every mutation and refuses before dispatch if kind/endpoint/daemon id
-differs; Core additionally requires the certification to match the sandbox
-runtime and stored endpoint (otherwise `501` before claim, including the start
-step after a config change). Availability in PATH is never proof of
-capabilities, daemon ownership or enforcement. Plans and the fixture executor
-remain available; no runtime call is made by this repository's tests.
+Executor choice:
+
+- **Production default-deny.** `--r8a-config` with `"allow_real_execution":
+  true` is rejected at load with `NOT_VERIFIED`, even if test-mode fields are
+  present. Production runtime certification has not been performed; the daemon
+  never constructs a production real executor. The default executor is
+  `ApprovalGatedExecutor` (`APPROVAL_REQUIRED`, no runtime call).
+- **Limited disposable test mode (NOT certification).** A separate
+  `runtime_test_mode` object enables `CertifiedRuntimeExecutor` only for
+  future disposable runtime tests through the shipped API, under separate
+  T3–T5 owner approval. It requires `acknowledge_disposable_environment: true`
+  and `acknowledge_not_certified: true`; the effective local endpoint and
+  `daemon_id` are accepted only as test-fixture identity and are not evidence
+  of production capabilities, ownership or enforcement. Evidence from this
+  mode must be labeled `TEST MODE / NOT CERTIFICATION`.
+- **Immutable identity check.** Before every mutation (create, start after
+  create, stop, remove), Core requires the stored ownership `execution_mode`,
+  runtime, environment, endpoint and daemon id to match the active test-mode
+  config; legacy/`plan_only` records without identity are refused `501` and
+  require a new plan + approval. `CertifiedRuntimeExecutor` validates the exact
+  executable, mandatory `-H`/`--url` endpoint prefix, action/subcommand
+  mapping, container id for lifecycle actions, and rejects conflicting global
+  selectors (`-H`, `--host`, `--context`, `--url`, `--connection`, etc.) before
+  the image; workload arguments after the pinned image are not treated as
+  runtime globals. Then it runs `<runtime> info --format {{.ID}}` and requires
+  exact `daemon_id`; any mismatch is `NOT_VERIFIED` with zero mutation calls.
+- **Residual TOCTOU.** `info` and the following mutation are separate CLI
+  invocations against the same endpoint. If the daemon is replaced or restarted
+  between them, the later mutation can observe the new daemon; there is no
+  daemon-side fencing in this implementation. Test mode is limited to the
+  isolated disposable environment for this reason.
+- **Host runtime socket isolation.** bind mounts whose source is a runtime
+  socket, a canonical alias/symlink resolving to it, or any directory that
+  contains a standard or effective-env runtime socket are rejected; socket/FIFO/
+  device sources are rejected (`403`). Endpoint parsing is one strict canonical
+  validator for Docker/Podman/config/plans.
 
 ## Operator configuration
 
-`harnessportd --r8a-config <json>`:
+Production default-deny example (`harnessportd --r8a-config <json>`):
 
 ```json
 {
   "mount_roots": ["/mnt/f/_Project"],
-  "profiles": [{"id":"sandbox-basic","image":"repo@sha256:<64 hex>","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true,"command":["/bin/sleep","300"]}],
-  "grants": [{"permission":"sandbox.create","environment_id":"env-host"}],
-  "allow_real_execution": false,
-  "runtime_certification": {
+  "profiles": [
+    {
+      "id": "sandbox-basic",
+      "image": "ghcr.io/acme/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "network": "none",
+      "cpu_millis": 500,
+      "memory_mb": 512,
+      "pids": 64,
+      "user": "65532:65532",
+      "mounts": [],
+      "writable_root": true,
+      "command": ["/bin/sleep", "300"]
+    }
+  ],
+  "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
+}
+```
+
+Limited disposable test mode example (separate object; NOT production
+certification; use only in the approved isolated `r8a-runtime` environment):
+
+```json
+{
+  "mount_roots": ["/mnt/f/_Project"],
+  "profiles": [
+    {
+      "id": "sandbox-basic",
+      "image": "ghcr.io/acme/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "network": "none",
+      "cpu_millis": 500,
+      "memory_mb": 512,
+      "pids": 64,
+      "user": "65532:65532",
+      "mounts": [],
+      "writable_root": true
+    }
+  ],
+  "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}],
+  "runtime_test_mode": {
+    "environment_id": "env-host",
     "runtime": "docker",
     "endpoint": "unix:///var/run/docker.sock",
-    "daemon_id": "<ID from docker info --format {{.ID}}>",
-    "acknowledge_disposable_environment": true
+    "daemon_id": "replace-with-docker-info-format-ID",
+    "acknowledge_disposable_environment": true,
+    "acknowledge_not_certified": true
   }
 }
 ```
 
-`runtime_certification` is accepted only together with
-`allow_real_execution: true`; default value `false` keeps real execution
-blocked. `command` is optional (≤16 args, each ≤256 chars, no control chars)
-and is appended to the exact create argv after the pinned image; empty means
-the image default CMD. `task_id` on sandbox create must exist in the R7 Task
-Registry and belong to the same environment.
+`allow_real_execution: true` is always rejected with `NOT_VERIFIED` until
+production certification exists (not in this PR). `runtime_test_mode` is never
+production certification and does not change the default-deny behavior when
+absent. `command` is optional bounded workload argv (≤16 args, each ≤256 chars,
+no control chars) appended after the pinned image; empty means the image
+default CMD. `task_id` on sandbox create must exist in the R7 Task Registry and
+belong to the same environment (`404`/`400` otherwise).
 
 Unknown fields, invalid profiles, missing/non-canonical mount roots, broad roots
 and foreign permissions stop the daemon (fail-closed).
 
-## Verification plan (needs separate owner approval)
+## Verification plan (needs separate owner approval; T3–T5)
 
-1. Runtime: Docker Engine ≥27 or Podman ≥5 in the isolated disposable
-   `r8a-runtime` WSL2 distro on F:. Docker cert decision 2026-12-23: rootful
-   `dockerd` inside that disposable distro (no third-party rootless-extras
-   package); Podman rootless endpoint must be passed explicitly.
+1. Runtime: rootful Docker Engine 29.1.3 inside the isolated disposable WSL2
+   distro `r8a-runtime` on F: (owner decision 2026-12-23; no third-party
+   rootless-extras installed); Podman 4.9.3 in the same distro as a separate
+   runtime test (do not treat Podman ≥5 as available). Services are currently
+   stopped/disabled.
 2. Images: pre-pull by digest (`@sha256:`), sandbox runs `--network none`.
 3. Commands: A — `docker compose -f packaging/container/compose.yaml up --build -d`,
    `curl 127.0.0.1:41801/v1/health`, `down`; B/C — plan → approve with exact
-   digest → observable `ps`/`inspect` checks.
-4. Limits: ≤1 CPU, ≤512 MiB, pids ≤64 per sandbox; one container per run.
+   digest → observable `ps`/`inspect` checks. Every B run must use the limited
+   `runtime_test_mode`, be labeled TEST MODE / NOT CERTIFICATION, and verify
+   daemon identity + zero-mutation refusals.
+4. Limits: ≤0.5 CPU, ≤512 MiB, pids ≤64 per sandbox; one container per run;
+   network none; user 65532:65532; no host secrets/home/socket.
 5. Cleanup: only containers/volumes created in the run; nothing else touched.
 6. Rollback: `docker rm`/`podman rm` of created resources, `compose down -v` for A.
 7. Cost: infrastructure only; no paid API/CI.
@@ -96,7 +167,14 @@ and foreign permissions stop the daemon (fail-closed).
 ## Fixture-covered checks
 
 - Both providers: argv flags, `--pull never`, exact CPU, non-root, mount
-  rejections (socket, broad root, comma, missing source, symlink), digest scope.
-- Lifecycle: atomic create, tombstone, claim/parallel approve, ambiguous create
+  rejections (socket, broad root, comma, missing source, symlink), runtime
+  socket paths/aliases, strict endpoint validation, digest scope.
+- Approval: atomic create, tombstone, claim/parallel approve, ambiguous create
   → interrupted, restart Executing → interrupted, grant/env mismatch denials,
   observe-only attach/detach, probe without execution, remote endpoint refusal.
+- Test-mode identity: immutable runtime/environment/endpoint/daemon id/mode in
+  ownership and digest; daemon A→B on same endpoint refused before start and
+  stop/remove; legacy `plan_only` records refused until a new plan/approval.
+- Executor validation: wrong executable/prefix/subcommand/container id/extra
+  args/conflicting selectors/unpinned image rejected with zero runtime calls;
+  workload args after image accepted.
