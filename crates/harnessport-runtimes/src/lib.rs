@@ -2193,7 +2193,7 @@ mod certified_tests {
         // Явный socket как источник.
         assert_eq!(
             profile_with(socket.clone())
-                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .validate_with_runtime_sockets(&policy, std::slice::from_ref(&socket))
                 .expect_err("socket")
                 .code,
             ErrorCode::PermissionRequired
@@ -2201,7 +2201,7 @@ mod certified_tests {
         // Каталог, содержащий socket.
         assert_eq!(
             profile_with(real.clone())
-                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .validate_with_runtime_sockets(&policy, std::slice::from_ref(&socket))
                 .expect_err("parent dir")
                 .code,
             ErrorCode::PermissionRequired
@@ -2210,7 +2210,7 @@ mod certified_tests {
         // запрет каталога, содержащего цель.
         assert_eq!(
             profile_with(real.clone())
-                .validate_with_runtime_sockets(&policy, &[symlink_socket.clone()])
+                .validate_with_runtime_sockets(&policy, std::slice::from_ref(&symlink_socket))
                 .expect_err("canonical alias parent")
                 .code,
             ErrorCode::PermissionRequired
@@ -2221,7 +2221,7 @@ mod certified_tests {
         std::os::unix::fs::symlink(&real, &dir_alias).expect("symlink dir");
         assert_eq!(
             profile_with(dir_alias.join("docker.sock"))
-                .validate_with_runtime_sockets(&policy, &[socket.clone()])
+                .validate_with_runtime_sockets(&policy, std::slice::from_ref(&socket))
                 .expect_err("through symlink")
                 .code,
             ErrorCode::PermissionRequired
