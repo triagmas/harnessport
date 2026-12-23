@@ -1,109 +1,174 @@
-# R8a-runtime — T1/T2 evidence (runtime certification enablement)
+# R8a-runtime — T1/T2 evidence and closure #1
 
-## Baseline and decisions
+## Baseline, code SHA, decisions
 
-- Baseline master: `bf993c5` (after PR #19 squash `6da9341`).
-- Branch: `impl/r8a-runtime` (follow-up PR, not merged; R8b/R9 not started).
-- Owner approvals: T1 environment provisioning (2026-12-23); T2 implementation
-  (2026-12-23); Docker decision: rootful `dockerd` inside the isolated
-  disposable WSL2 distro `r8a-runtime` on F: (no third-party rootless-extras
-  installed). `HARNESSPORT_DOCKER_SOCKET` still lets an operator point Docker
-  at another local socket without code change.
-- Real execution in Core remains blocked by default; no real container was
-  created/started/stopped/removed; no Docker/Podman daemon was started for T2.
+- Baseline master: `bf993c5` (PR #19 squash `6da9341`).
+- Follow-up branch: `impl/r8a-runtime` (PR #20, **not merged**). Previous T2
+  head `7ee7bed` (initial code `99726b4`) **superseded** by closure #1.
+- Closure #1 code SHA (final gates below):
+  `0c9815c52962a0a0bd930d8f04137897b5917bcb` (`ec014a2` initial closure,
+  `cc04d52` clippy fixes, `0c9815c` digest refactor/clippy final).
+- Owner approvals: T1 environment provisioning and T2 (2026-12-23); closure #1
+  review cycle (2026-12-23). Real Docker/Podman runs (T3–T5) remain **not
+  authorized**; no package installed and no container/runtime mutation run.
+- Docker decision: rootful `dockerd` inside the isolated disposable WSL2 distro
+  `r8a-runtime` on F:, accepted for future testing (no third-party
+  `docker-ce-rootless-extras` installed). `HARNESSPORT_DOCKER_SOCKET` remains a
+  local endpoint override.
+- Production real execution remains **default-deny**. `allow_real_execution:
+  true` is always rejected with `NOT_VERIFIED`; production runtime
+  certification is not implemented in this PR.
 
-## T1 environment (created earlier, on F:)
+## T1 environment (created on F:)
 
-- Dedicated WSL2 distro `r8a-runtime`: VHDX
-  `F:\WSL\r8a-runtime\ext4.vhdx` (~2.2 GiB), Ubuntu 24.04 LTS, systemd PID1,
-  cgroup2, user namespaces working.
+- Dedicated WSL2 distro `r8a-runtime`: `F:\WSL\r8a-runtime\ext4.vhdx`
+  (~2.2 GiB), Ubuntu 24.04 LTS, systemd PID1, cgroup2, user namespaces working.
 - Rootfs: official Ubuntu cloud-image WSL rootfs
   `ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz`, sha256
   `8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea` verified.
-- Packages (apt Ubuntu 24.04): podman 4.9.3, docker.io 29.1.3,
-  docker-compose-v2 2.40.3, crun 1.14.1, runc, fuse-overlayfs 1.13,
-  uidmap 4.13, slirp4netns 1.2.1.
-- Findings: `docker.io` has no `dockerd-rootless.sh`; apt auto-started/disabled
-  `docker.service`, `docker.socket`, `podman.socket`, `podman.service` were
-  stopped and disabled; distro stopped after T1; rootfs tarball and temp logs
-  removed; `/mnt/f/_tmp` has no leftover r8a/ocr files (checked).
-- Native Windows runtime: absent; Windows-side gate requires an explicit
-  exception for Windows binaries/dirs on C: or an F-only method. Not executed
-  in T2.
+- apt packages: podman **4.9.3**, docker.io **29.1.3**, docker-compose-v2
+  **2.40.3**, crun 1.14.1, runc, fuse-overlayfs 1.13, uidmap 4.13,
+  slirp4netns 1.2.1. Docs consistently say Podman 4.9.3 (not ≥5), Docker 29.1.3.
+- `docker.io` has no `dockerd-rootless.sh`; apt-started `docker.service`,
+  `docker.socket`, `podman.socket`, `podman.service` were stopped and disabled;
+  distro stopped; rootfs tarball removed (T1). No daemon is running.
 
-## T2 implementation (code SHA `99726b4`)
+## Closure #1 implementation (final state at `0c9815c`)
 
-- `crates/harnessport-runtimes/src/lib.rs`
-  - `CertifiedRuntimeExecutor`: operator-configured certification executor.
-    Before every mutation it runs `<runtime> info --format {{.ID}}` against the
-    pinned local endpoint (`-H`/`--url`), verifies status 0 and exact
-    `daemon_id`; plan runtime/endpoint mismatch fails `NOT_VERIFIED` before any
-    runtime call. Then executes the exact approved argv via `OperatorExecutor`.
-  - `ExecutionProfile.command` (optional, default empty): bounded argv
-    (≤16 args, each ≤256 chars, no control chars) appended after the pinned
-    image in `sandbox_create_argv`.
-  - Docker local endpoint override: `HARNESSPORT_DOCKER_SOCKET` (non-Windows)
-    accepted only if local unix endpoint; invalid/remote fails closed.
-    `CliRuntimeProvider::with_docker_endpoint` uses explicit endpoint for
-    discovery/identity.
-- `crates/harnessportd/src/lib.rs` / `main.rs`
-  - `R8aConfigFile` gains `runtime_certification` (deny_unknown_fields):
-    `runtime` docker|podman, `endpoint` must equal effective local endpoint,
-    `daemon_id` non-empty safe id, `acknowledge_disposable_environment: true`.
-    `allow_real_execution=true` without it remains rejected `NOT_VERIFIED`;
-    certification without allow_real_execution is rejected; executor becomes
-    `CertifiedRuntimeExecutor`; default remains `ApprovalGatedExecutor`.
-  - Inventory/doctor/daemon wiring passes `HARNESSPORT_DOCKER_SOCKET` via
-    `refresh_inventory_with_runner(..., docker_endpoint)` and
-    `doctor_report_with_runner(..., docker_endpoint)`.
-- `crates/harnessport-core/src/r8a.rs`
-  - `R8aConfig.certification: Option<RuntimeCertification>`.
-  - `real_execution_gate`: requires matching certification runtime + stored
-    sandbox endpoint before claim and again before start on create; mismatch or
-    missing certification is `501` before dispatch (zero calls).
-  - `POST /v1/sandboxes` validates `task_id` against the R7 Task Registry:
-    missing task → `404`, task from another environment → `400`; stored task id
-    remains part of digest/ownership.
-- Docs: `docs/R8A_API.md`, `docs/R8A_CONTAINERS.md` updated.
+### P1-01 — certification boundary
 
-## Tests added/updated
+- `load_r8a_config` rejects `allow_real_execution=true` with `NOT_VERIFIED`
+  unconditionally (even with all test-mode fields); production default-deny is
+  preserved and no production real executor can be constructed.
+- Separate limited `runtime_test_mode` object (disposable T3–T5 tests through
+  the shipped API, **NOT certification**): requires `environment_id`, `runtime`
+  (`docker|podman`), effective local `endpoint`, `daemon_id`,
+  `acknowledge_disposable_environment: true`, `acknowledge_not_certified: true`.
+  It builds `CertifiedRuntimeExecutor` only in this mode; configs without it
+  remain `ApprovalGatedExecutor`. Presence of daemon id/acks is test-fixture
+  identity, not proof of capabilities/enforcement/certification.
+- Docs and evidence label this mode `TEST MODE / NOT CERTIFICATION`.
 
-- runtimes unit tests: certified executor daemon-id mismatch blocks with only
-  `info` call; matching id runs `info` + exact plan; endpoint/kind mismatch
-  zero calls; profile command validation and argv order; provider injected
-  Docker endpoint; `HARNESSPORT_DOCKER_SOCKET` env local-only test.
-- daemon unit tests: valid certification enables only certified executor;
-  missing ack/endpoint mismatch/bad runtime/bad daemon id/cert without allow/
-  unknown field rejected.
-- core unit test: `real_execution_gate` matrix.
-- `r8a_api` integration: task registry missing/foreign/valid scope; certified
-  docker endpoint allows approve (create+start exactly once); mismatched
-  certification returns `501` with zero calls and `Planned` unchanged; existing
-  `r8a_real_executor_is_blocked_before_any_call` still blocked.
+### P1-02 — immutable runtime identity
 
-## Gates on code SHA `99726b4` (Linux)
+- `OwnedSandbox` stores `execution_mode` (`plan_only` default / `runtime_test`)
+  and `daemon_id`; both, plus environment/runtime/endpoint, are part of
+  `plan_digest` (canonical length-delimited) and durable ownership.
+- Create binds `runtime_test` + `daemon_id` only when config test mode matches
+  `environment_id`, runtime and endpoint; otherwise record is `plan_only` with
+  no daemon id. Same request key with differing identity returns `409`.
+- `real_execution_gate` requires active test mode environment/runtime/endpoint/
+  daemon matching stored ownership before claim and again before start after
+  create; config changes between create and start are refused. Lifecycle
+  stop/remove and create go through the same gate before each mutation.
+- Legacy JSON without new fields deserializes as `plan_only` / `daemon_id:
+  None` and cannot transition to real execution without a new plan and
+  approval (new request key); tests cover legacy JSON, legacy record, and
+  fresh plan under test mode.
+- Proven pre-dispatch `NOT_VERIFIED` rolls ownership back to previous state
+  without mutation (Planned/Running/Created as appropriate).
+- Deterministic `ScriptedRunner` recorder tests (same endpoint):
+  - create/start happy path A with commands `info, create, info, start`;
+  - daemon A→B between create and start: 501, no `start` command, state
+    `Created`, commands `info, create, info`;
+  - daemon A→B before stop/remove: 501, zero `stop`/`rm` commands, previous
+    state preserved, one `info` per refused approve;
+  - operator config identity A→B: refused `501` before any runtime call;
+  - legacy `plan_only` record refused `501` with zero calls, new plan runs.
+- **Residual TOCTOU (documented):** identity check (`info --format {{.ID}}`) and
+  the mutation are separate CLI calls on the same endpoint; a daemon swapped
+  between them can receive the later call. There is no daemon-side fencing.
+  Test mode is limited to the isolated disposable environment for this reason.
 
-| Check | rc | Result |
+### P1-03 — executor validation
+
+- `validate_certified_plan` runs before `verify_daemon` and before dispatch:
+  exact executable (`docker` or `podman` as `argv[0]`, no shell/path), mandatory
+  `-H <endpoint>` (Docker) / `--url <endpoint>` (Podman) prefix, action ↔
+  subcommand mapping (`create`/`start`/`stop`/`rm`), `container_id` consistency
+  for start/stop/remove (exactly 5 argv elements), create has no container id.
+- Create argv before the image is parsed against the fixed allowlist
+  (`--name`, `--label`, `--network none`, `--user`, `--cap-drop ALL`,
+  `--security-opt no-new-privileges`, `--pids-limit`, `--cpus`, `--memory`,
+  `--tmpfs`, `--pull never`, `--read-only`, `--mount`); any unknown/conflicting
+  global selector before the image (`-H`, `--host`, `--context`, `--url`,
+  `--connection`, etc.) is rejected; image must be pinned `@sha256:<64 hex>`.
+  Workload arguments after the pinned image are not runtime globals and are
+  accepted (tested with `-H`, `--context` workload args).
+- Negative recorder/unit tests assert `NOT_VERIFIED` and exactly zero new
+  runtime calls for wrong executable, wrong flag, wrong subcommand, selector
+  before image, duplicate endpoint selector, unpinned image, create with id,
+  container id mismatch, extra argument, unsupported Probe action.
+
+### P2 — hermeticity and endpoint/mount hardening
+
+- Removed the `unsafe` env mutation test (`set_var`/`remove_var`); endpoint
+  override tested via pure `docker_endpoint_from_value` /
+  `podman_endpoint_from_value` helpers without touching process env.
+- One strict canonical endpoint validator `validate_local_endpoint` used by
+  Docker/Podman wrappers, config loader, provider, binder
+  (`validate_docker_endpoint`/`validate_podman_socket`) and executor: absolute
+  unix path only (no empty/`.`/`..` components, backslash, control, whitespace;
+  ≤256 chars) or canonical Docker `npipe:////./pipe/<safe>`; remote/invalid env
+  fails closed (`Unsupported`).
+- Profile validation takes runtime sockets explicitly
+  (`validate_with_runtime_sockets`); config loader passes standard sockets +
+  effective env endpoints, and `R8aConfig` stores them for create/approve
+  revalidation. Mounts whose source is a runtime socket, socket/FIFO/device,
+  canonical/symlink alias resolving to it, or a directory that contains it
+  (including `/run/user/<uid>/…` defaults) are rejected `403` with tests using
+  a Unix socket, parent directory, symlink alias and intermediate symlink.
+- JSON config examples in `docs/R8A_CONTAINERS.md` are valid JSON and split
+  into production default-deny vs limited disposable test mode; Podman version
+  aligned to 4.9.3.
+
+## Closure matrix
+
+| Finding | Status | Fix / evidence |
 |---|---|---|
-| `cargo test --workspace` | 0 | **326 passed, 0 failed** (`/tmp/r8a-t2-test2.log`) |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | `/tmp/r8a-t2-clippy2.log` |
-| `cargo fmt --all -- --check` | 0 | clean |
-| Node harness tests (`node --test adapters/… tools/scan-secrets.test.mjs`) | 0 | **84 passed, 0 failed** |
-| `node daemon/test/catalog.mjs` | 0 | `CATALOG OK (8/8)` |
+| P1-01 certification boundary | **fixed** | production `allow_real_execution=true` always `NOT_VERIFIED`; separate env/runtime/endpoint/daemon-scoped `runtime_test_mode` with 2 acks, labeled NOT certification; daemon tests + docs/evidence |
+| P1-02 immutable runtime identity | **fixed** | `execution_mode`/`daemon_id` in ownership+digest; environment/runtime/endpoint/daemon/mode gate before claim/start/stop/remove; legacy load `plan_only`/None rejected until new plan; deterministic A→B recorder tests; rollback on pre-dispatch `NOT_VERIFIED`; residual TOCTOU documented |
+| P1-03 executor validation | **fixed** | exact executable, mandatory endpoint prefix, action/subcommand, container id, strict pre-image flag allowlist, no conflicting selectors, pinned image; workload args after image allowed; zero-call negative tests |
+| P2 hermeticity | **fixed** | removed unsafe env mutation; strict unified endpoint validation; env/standard runtime sockets + canonical aliases rejected for bind mounts; docs JSON/versions/test-vs-cert split |
+| Docs/evidence | **fixed** | valid JSON examples (validated blocks), Podman 4.9.3 alignment, test mode vs production certification, OCR attribution below, new gate runs at exact SHA |
 
-- OCR gate not re-run in T2 (docs-only edits; no new binary assets). Previous
-  master `bf993c5` archive scan was rc 0 with no matches; master checkout OCR
-  remains rc 2 due to pre-existing nested worktree `target/` >8 MiB (not
-  deleted), tracked-tree archive is authoritative.
-- Windows Rust/Node gates: **NOT RUN in T2** — running the wrapper uses
-  `powershell.exe` on C:, which needs explicit owner exception under the
-  F:-only rule. Status: BLOCKED/NOT VERIFIED, not PASS.
-- Real Docker/Podman A/B/C: **NOT RUN — BLOCKED / NOT VERIFIED**; T2 is code +
-  fixture evidence only. Issue #18 stays open.
+## Gates
+
+Environment: Linux WSL2 (F:-only worktree), rustc 1.100.1
+(`20ddd0171`, 2026-11-25), cargo 1.100.1, Node v22.23.5.
+
+Intermediate run at `ec014a2`: `cargo test --workspace` rc 0 (331 passed,
+0 failed); `cargo fmt --all -- --check` rc 0; `cargo clippy --workspace
+--all-targets -- -D warnings` **rc 101** (4 `cloned_ref_to_slice_refs` in new
+socket tests) — fixed in `cc04d52`, then `too_many_arguments` on digest helper
+rc 101 — fixed by `PlanIdentity` refactor in `0c9815c`.
+
+Final run on code SHA `0c9815c52962a0a0bd930d8f04137897b5917bcb`:
+
+| Command | Exit code | Result |
+|---|---|---|
+| `cargo test --workspace` | **0** | **331 passed, 0 failed, 0 ignored** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **0** | clean |
+| `cargo fmt --all -- --check` | **0** | clean |
+| Node harness tests (`node --test adapters/codex/test/*.test.mjs adapters/opencode/test/*.test.mjs adapters/pi/test/*.test.mjs adapters/dsh/test/*.test.mjs tools/scan-secrets.test.mjs`) | **0** | **84 passed, 0 failed** |
+| `node daemon/test/catalog.mjs` | **0** | `CATALOG OK (8/8)` |
+
+- **OCR attribution:** the earlier OCR rc 0 / no-match run belonged to the
+  `git archive` of master `bf993c5` (docs/tree state), **not** to the T2 code
+  `99726b4` or closure #1 `0c9815c`. OCR was not run for closure #1; changes
+  are Rust/JSON/Markdown with no binary assets. Status for this HEAD: **OCR NOT
+  VERIFIED**, not PASS. The main-checkout archive OCR remains rc 2 because of
+  the pre-existing nested worktrees' `target/` >8 MiB (not deleted).
+- **Windows gate:** NOT RUN — wrapper requires `powershell.exe` on C:, still
+  under the owner's F:-only restriction; status **BLOCKED / NOT VERIFIED**.
+- **Real Docker/Podman A/B/C:** NOT RUN — **BLOCKED / NOT VERIFIED**; T3–T5
+  need separate owner approval. T2/closure evidence is fixture/unit/integration
+  level only, not native PASS. Issue #18 remains OPEN.
 
 ## Rollback
 
-- Revert commits on `impl/r8a-runtime` (branch contains `e15a244`, `6bb1698`,
-  `99726b4`, plus this docs commit). No containers/images/volumes created; no
-  daemon left running; `r8a-runtime` distro remains stopped on F: for T3;
-  nothing was deleted on F: or C:.
+- Revert commits `ec014a2`, `cc04d52`, `0c9815c` and this evidence commit on
+  `impl/r8a-runtime` (no force-push). No containers/images/volumes created; no
+  daemon started; `r8a-runtime` distro remains stopped on F:; nothing deleted
+  on F: or C: except temporary test logs under WSL `/tmp` (tmpfs) owned by this
+  run.
