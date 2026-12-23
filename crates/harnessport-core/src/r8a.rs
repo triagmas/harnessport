@@ -350,16 +350,40 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn plan_digest(
-    environment: &str,
-    endpoint: &str,
-    daemon_id: Option<&str>,
+struct PlanIdentity<'a> {
+    environment: &'a str,
+    endpoint: &'a str,
+    daemon_id: Option<&'a str>,
     execution_mode: ExecutionMode,
-    task: Option<&str>,
-    request_key: &str,
-    profile: &str,
-    plan: &ActionPlan,
-) -> String {
+    task: Option<&'a str>,
+    request_key: &'a str,
+    profile_fingerprint: &'a str,
+}
+
+impl<'a> PlanIdentity<'a> {
+    fn from_sandbox(sandbox: &'a OwnedSandbox) -> Self {
+        Self {
+            environment: &sandbox.environment_id,
+            endpoint: &sandbox.endpoint,
+            daemon_id: sandbox.daemon_id.as_deref(),
+            execution_mode: sandbox.execution_mode,
+            task: sandbox.task_id.as_deref(),
+            request_key: &sandbox.request_key,
+            profile_fingerprint: &sandbox.profile_fingerprint,
+        }
+    }
+}
+
+fn plan_digest(identity: PlanIdentity<'_>, plan: &ActionPlan) -> String {
+    let PlanIdentity {
+        environment,
+        endpoint,
+        daemon_id,
+        execution_mode,
+        task,
+        request_key,
+        profile_fingerprint: profile,
+    } = identity;
     let mut hasher = Sha256::new();
     for value in [
         format!("{:?}", plan.kind).as_str(),
@@ -888,13 +912,15 @@ async fn create_sandbox(
         Err(error) => return fail(error),
     };
     let digest = plan_digest(
-        environment.as_str(),
-        &endpoint,
-        daemon_id.as_deref(),
-        execution_mode,
-        body.task_id.as_deref(),
-        &body.request_key,
-        &fingerprint,
+        PlanIdentity {
+            environment: environment.as_str(),
+            endpoint: &endpoint,
+            daemon_id: daemon_id.as_deref(),
+            execution_mode,
+            task: body.task_id.as_deref(),
+            request_key: &body.request_key,
+            profile_fingerprint: &fingerprint,
+        },
         &plan,
     );
     let sandbox = OwnedSandbox {
@@ -1053,13 +1079,7 @@ async fn stop_sandbox(
             Ok(plan) => Json(json!({
                         "plan": plan,
                         "plan_digest": plan_digest(
-                &sandbox.environment_id,
-                &sandbox.endpoint,
-                sandbox.daemon_id.as_deref(),
-                sandbox.execution_mode,
-                sandbox.task_id.as_deref(),
-                &sandbox.request_key,
-                &sandbox.profile_fingerprint,
+                PlanIdentity::from_sandbox(&sandbox),
                 &plan,
             ),
                         "approval_required": true,
@@ -1168,13 +1188,7 @@ async fn remove_sandbox(
             Ok(plan) => Json(json!({
                         "plan": plan,
                         "plan_digest": plan_digest(
-                &sandbox.environment_id,
-                &sandbox.endpoint,
-                sandbox.daemon_id.as_deref(),
-                sandbox.execution_mode,
-                sandbox.task_id.as_deref(),
-                &sandbox.request_key,
-                &sandbox.profile_fingerprint,
+                PlanIdentity::from_sandbox(&sandbox),
                 &plan,
             ),
                         "approval_required": true,
@@ -1296,16 +1310,7 @@ async fn approve_sandbox(
             }
         }
     };
-    let digest = plan_digest(
-        &sandbox.environment_id,
-        &sandbox.endpoint,
-        sandbox.daemon_id.as_deref(),
-        sandbox.execution_mode,
-        sandbox.task_id.as_deref(),
-        &sandbox.request_key,
-        &sandbox.profile_fingerprint,
-        &plan,
-    );
+    let digest = plan_digest(PlanIdentity::from_sandbox(&sandbox), &plan);
     let plan_matches = match action {
         "create" => sandbox.plan_digest.as_deref() == Some(digest.as_str()),
         _ => true,
