@@ -155,10 +155,14 @@ Final run on code SHA `0c9815c52962a0a0bd930d8f04137897b5917bcb`:
 
 - **OCR attribution:** the earlier OCR rc 0 / no-match run belonged to the
   `git archive` of master `bf993c5` (docs/tree state), **not** to the T2 code
-  `99726b4` or closure #1 `0c9815c`. OCR was not run for closure #1; changes
-  are Rust/JSON/Markdown with no binary assets. Status for this HEAD: **OCR NOT
-  VERIFIED**, not PASS. The main-checkout archive OCR remains rc 2 because of
-  the pre-existing nested worktrees' `target/` >8 MiB (not deleted).
+  `99726b4` or closure #1 `0c9815c`. A separate code-archive OCR at `0c9815c`
+  was not run (closure changes are Rust/JSON/Markdown; evidence tree contains
+  the existing review PNG assets). The repository pre-push hook ran OCR on the
+  branch archive during the closure evidence push: 3835 objects, 11 PNG
+  (OCR 11), no token/pattern matches, rc 0 (hook log). That is branch-tree OCR
+  at the evidence commit, not a per-commit code gate and not native runtime
+  evidence. The main-checkout archive OCR remains rc 2 because of the
+  pre-existing nested worktrees' `target/` >8 MiB (not deleted).
 - **Windows gate:** NOT RUN — wrapper requires `powershell.exe` on C:, still
   under the owner's F:-only restriction; status **BLOCKED / NOT VERIFIED**.
 - **Real Docker/Podman A/B/C:** NOT RUN — **BLOCKED / NOT VERIFIED**; T3–T5
