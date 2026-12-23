@@ -1651,6 +1651,31 @@ mod certified_tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn docker_endpoint_env_override_is_used_and_local_only() {
+        std::env::set_var(
+            "HARNESSPORT_DOCKER_SOCKET",
+            "unix:///run/user/1000/docker.sock",
+        );
+        assert_eq!(
+            local_endpoint(RuntimeKind::Docker).expect("env endpoint"),
+            "unix:///run/user/1000/docker.sock"
+        );
+        std::env::set_var("HARNESSPORT_DOCKER_SOCKET", "tcp://127.0.0.1:2375");
+        assert_eq!(
+            local_endpoint(RuntimeKind::Docker)
+                .expect_err("remote endpoint")
+                .code,
+            ErrorCode::Unsupported
+        );
+        std::env::remove_var("HARNESSPORT_DOCKER_SOCKET");
+        assert_eq!(
+            local_endpoint(RuntimeKind::Docker).expect("default endpoint"),
+            "unix:///var/run/docker.sock"
+        );
+    }
+
     #[tokio::test]
     async fn provider_uses_injected_docker_endpoint() {
         let runner = CertRunner::new(0, "daemon-1");
