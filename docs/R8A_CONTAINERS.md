@@ -34,11 +34,18 @@ executed. Fixtures validate the contract, not the runtime.
    and ownership PID/start prevents adoption.
 
 Executor choice: default `ApprovalGatedExecutor` refuses every mutation
-(`APPROVAL_REQUIRED`). Real execution is **blocked until runtime certification**:
-`--r8a-config` with `"allow_real_execution": true` is rejected at load with
-`NOT_VERIFIED`, and any programmatically configured executor that declares
-`requires_runtime` is refused with `501` before dispatch (including the start
-step after a config change). Availability in PATH is not treated as proof of
+(`APPROVAL_REQUIRED`). Real execution is **blocked by default until explicit
+runtime certification**: `--r8a-config` with `"allow_real_execution": true`
+without a complete `runtime_certification` block is rejected with
+`NOT_VERIFIED`; certification requires one runtime (`docker|podman`), an
+effective local endpoint (`HARNESSPORT_DOCKER_SOCKET` /
+`HARNESSPORT_PODMAN_SOCKET` or default local socket), an expected `daemon_id`
+and `acknowledge_disposable_environment: true`. With it the daemon builds
+`CertifiedRuntimeExecutor`, which runs `<runtime> … info --format {{.ID}}`
+before every mutation and refuses before dispatch if kind/endpoint/daemon id
+differs; Core additionally requires the certification to match the sandbox
+runtime and stored endpoint (otherwise `501` before claim, including the start
+step after a config change). Availability in PATH is never proof of
 capabilities, daemon ownership or enforcement. Plans and the fixture executor
 remain available; no runtime call is made by this repository's tests.
 
@@ -49,18 +56,34 @@ remain available; no runtime call is made by this repository's tests.
 ```json
 {
   "mount_roots": ["/mnt/f/_Project"],
-  "profiles": [{"id":"sandbox-basic","image":"repo@sha256:<64 hex>","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true}],
+  "profiles": [{"id":"sandbox-basic","image":"repo@sha256:<64 hex>","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true,"command":["/bin/sleep","300"]}],
   "grants": [{"permission":"sandbox.create","environment_id":"env-host"}],
-  "allow_real_execution": false  // true отклоняется: real execution BLOCKED
+  "allow_real_execution": false,
+  "runtime_certification": {
+    "runtime": "docker",
+    "endpoint": "unix:///var/run/docker.sock",
+    "daemon_id": "<ID from docker info --format {{.ID}}>",
+    "acknowledge_disposable_environment": true
+  }
 }
 ```
+
+`runtime_certification` is accepted only together with
+`allow_real_execution: true`; default value `false` keeps real execution
+blocked. `command` is optional (≤16 args, each ≤256 chars, no control chars)
+and is appended to the exact create argv after the pinned image; empty means
+the image default CMD. `task_id` on sandbox create must exist in the R7 Task
+Registry and belong to the same environment.
 
 Unknown fields, invalid profiles, missing/non-canonical mount roots, broad roots
 and foreign permissions stop the daemon (fail-closed).
 
 ## Verification plan (needs separate owner approval)
 
-1. Runtime: Docker Engine ≥27 (rootless preferred) or Podman ≥5.
+1. Runtime: Docker Engine ≥27 or Podman ≥5 in the isolated disposable
+   `r8a-runtime` WSL2 distro on F:. Docker cert decision 2026-12-23: rootful
+   `dockerd` inside that disposable distro (no third-party rootless-extras
+   package); Podman rootless endpoint must be passed explicitly.
 2. Images: pre-pull by digest (`@sha256:`), sandbox runs `--network none`.
 3. Commands: A — `docker compose -f packaging/container/compose.yaml up --build -d`,
    `curl 127.0.0.1:41801/v1/health`, `down`; B/C — plan → approve with exact

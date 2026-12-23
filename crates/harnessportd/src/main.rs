@@ -219,9 +219,9 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         state.set_r8a_config(config);
         if real {
             eprintln!(
-                "r8a: включено реальное исполнение согласованных планов (allow_real_execution=true); \
-                 каждая контейнерная мутация (create/stop/remove) исполняется только через \
-                 approve с точным plan_digest"
+                "r8a: включено сертифицированное реальное исполнение (allow_real_execution=true + runtime_certification); \
+                 перед каждой мутацией проверяется daemon id; каждая контейнерная мутация \
+                 исполняется только через approve с точным plan_digest"
             );
         }
     }

@@ -1,8 +1,10 @@
 # R8a — local container runtimes API
 
-Status: **implementation + fixture gate only**. Actual Docker/Podman A/B/C was
-not executed on this host (no runtime installed): native gate **BLOCKED /
-NOT VERIFIED**. Fixture coverage is not a native evidence.
+Status: **planning/fixture foundation + T2 certification enablement code**.
+T1 created the isolated `r8a-runtime` environment on F: with packages, but no
+container or real runtime mutation has been executed: native gate **BLOCKED /
+NOT VERIFIED** until T3–T5 with separate owner approval. Fixture coverage is not
+native evidence.
 
 ## Security invariants
 
@@ -33,13 +35,20 @@ NOT VERIFIED**. Fixture coverage is not a native evidence.
   does not adopt them.
 - `ExecutionProfile`: digest-pinned image, numeric non-root uid[:gid],
   `network=none`, `--pull never`, cap-drop ALL, no-new-privileges, PIDs/CPU/RAM
-  limits (CPU formatted with exact millisecond precision). Mounts must exist,
-  must not be symlinks, must not contain `,` or `..`, must not be broad roots,
-  must canonicalize inside an operator root, and target only `/workspace` or
-  `/data`; writable mounts additionally require `sandbox.mount_write`.
+  limits (CPU formatted with exact millisecond precision), optional `command`
+  (appended to argv after the image). Mounts must exist, must not be symlinks,
+  must not contain `,` or `..`, must not be broad roots, must canonicalize
+  inside an operator root, and target only `/workspace` or `/data`; writable
+  mounts additionally require `sandbox.mount_write`.
+- `task_id` on sandbox create is validated against the R7 Task Registry: the
+  Task must exist (`404`) and belong to the same environment (`400`).
 - The real executor reports `requires_runtime`; approve refuses it with `501`
-  before any process call. Real execution is blocked until runtime certification;
-  the default executor always returns `APPROVAL_REQUIRED`.
+  before any process call unless operator config carries `runtime_certification`
+  matching the sandbox runtime and effective local endpoint. A certified
+  executor re-checks runtime kind, pinned endpoint and daemon id (`info
+  --format {{.ID}}`) before every mutation; mismatch is `501` with zero
+  mutation calls. Default config remains `ApprovalGatedExecutor`
+  (`APPROVAL_REQUIRED`); this is not runtime PASS evidence.
 
 ## Routes
 
@@ -67,8 +76,9 @@ not installed; `400` invalid input; `504` executor timeout after dispatch
 
 ## Known limits (not implemented)
 
-- Task existence/registry lookup is not performed: Task scope is enforced only
-  against granted Task ids stored in ownership/grants.
+- Task existence/registry lookup is validated at sandbox create; executing an
+  engine Task inside the sandbox and Task-lifecycle coupling remain not
+  integrated (native Task-in-container E2E NOT VERIFIED).
 - No reconciliation of an `interrupted` record: operator must supply a new plan
   (new `request_key`) after manual inspection.
 - Containerized scenario A is a recipe only; Docker Desktop host-network and

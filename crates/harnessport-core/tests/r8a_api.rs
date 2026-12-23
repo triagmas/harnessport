@@ -5,9 +5,15 @@
 
 use async_trait::async_trait;
 use harnessport_core::api::{CoreState, InventorySnapshot, build_router};
-use harnessport_core::r8a::{ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant, SandboxState};
+use harnessport_core::r8a::{
+    ExecutionProfile, MountPolicy, R8aConfig, RuntimeCertification, RuntimeGrant, SandboxState,
+};
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::identity::EnvironmentId;
+use harnessport_protocol::identity::{
+    EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
+    HostOs, SessionRef,
+};
+use harnessport_protocol::task::{TASK_ACCEPTED, TaskRecord, TaskRef};
 use harnessport_runtimes::{
     ActionOutcome, ActionPlan, ContainerCandidate, ContainerExecutor, ContainerState, Control,
     Origin, PlanAction, RuntimeInventory, RuntimeKind,
@@ -186,6 +192,7 @@ async fn start_full(
         mount_policy,
         profiles: profile_list,
         grants,
+        certification: None,
     });
     let token = std::fs::read_to_string(dir.join("api-token"))
         .expect("token")
@@ -279,6 +286,7 @@ async fn r8a_external_attach_is_granted_and_observe_only() {
         mount_policy: MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
         grants: grants(),
+        certification: None,
     });
     let attached = request(
         address,
@@ -596,6 +604,7 @@ async fn r8a_approve_requires_grant() {
         executor: Arc::new(FixtureExecutor::default()),
         mount_policy: harnessport_core::r8a::MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
+        certification: None,
         grants: grants()
             .into_iter()
             .filter(|grant| grant.permission != "sandbox.approve")
@@ -953,6 +962,7 @@ async fn r8a_writable_mount_requires_separate_grant() {
         },
         profiles: vec![prof],
         grants: with_write,
+        certification: None,
     });
     let allowed = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
     assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
@@ -970,6 +980,7 @@ async fn r8a_rejects_remote_runtime_endpoint() {
         mount_policy: MountPolicy::default(),
         profiles: vec![profile("sandbox-basic")],
         grants: grants(),
+        certification: None,
     });
     let token = std::fs::read_to_string(dir.0.join("api-token"))
         .expect("token")
@@ -1272,4 +1283,204 @@ async fn r8a_start_with_foreign_or_missing_id_is_interrupted_preserving_owned_id
         let plans = executor.plans.lock().expect("plans");
         assert_eq!(plans.len(), 2, "create+start без повтора");
     }
+}
+
+fn task_record(task_id: &str, environment: EnvironmentId) -> TaskRecord {
+    TaskRecord {
+        task: TaskRef::new(
+            task_id,
+            "req-task",
+            SessionRef {
+                installation: EngineInstallationRef {
+                    environment_id: environment,
+                    engine_id: "dsh".to_string(),
+                    installation_id: "inst-1".to_string(),
+                },
+                native_session_id: "ses-1".to_string(),
+                project_id: None,
+            },
+        ),
+        state: TASK_ACCEPTED.to_string(),
+        result: None,
+        error_code: None,
+        error_message: None,
+        cancel_requested: false,
+        created_at: "2026-12-23T00:00:00Z".to_string(),
+        updated_at: "2026-12-23T00:00:00Z".to_string(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_create_rejects_missing_or_foreign_task_registry_scope() {
+    let dir = TempDir::new();
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        Arc::new(FixtureExecutor::default()),
+        grants(),
+    )
+    .await;
+    {
+        let registry = state.registry.lock().expect("registry");
+        for id in ["env-host", "env-other"] {
+            registry
+                .upsert_environment(&EnvironmentDescriptor {
+                    id: EnvironmentId::new(id).expect("env"),
+                    host_os: HostOs::Linux,
+                    kind: EnvironmentKind::WslDistro,
+                    locator: "fixture://r8a".to_string(),
+                    state: EnvironmentState::Online,
+                })
+                .expect("environment");
+        }
+        let ok = task_record("t7-ok", EnvironmentId::new("env-host").expect("env"));
+        let foreign = task_record("t7-foreign", EnvironmentId::new("env-other").expect("env"));
+        registry
+            .upsert_session(&ok.task.session_ref, "observed")
+            .expect("session ok");
+        registry
+            .upsert_session(&foreign.task.session_ref, "observed")
+            .expect("session foreign");
+        assert!(
+            registry
+                .create_r7_task_atomic(&ok, "key-ok", "fp-ok", 1, 1)
+                .expect("insert ok")
+        );
+        assert!(
+            registry
+                .create_r7_task_atomic(&foreign, "key-foreign", "fp-foreign", 1, 1)
+                .expect("insert foreign")
+        );
+    }
+    let create = |key: &str, task: &str| {
+        format!(
+            r#"{{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"{key}","task_id":"{task}"}}"#
+        )
+    };
+    let missing = request(
+        address,
+        &send(
+            "POST",
+            "/v1/sandboxes",
+            &token,
+            &create("rq-task-missing", "t7-missing"),
+        ),
+    )
+    .await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    let foreign = request(
+        address,
+        &send(
+            "POST",
+            "/v1/sandboxes",
+            &token,
+            &create("rq-task-foreign", "t7-foreign"),
+        ),
+    )
+    .await;
+    assert!(foreign.starts_with("HTTP/1.1 400"), "{foreign}");
+    let ok = request(
+        address,
+        &send(
+            "POST",
+            "/v1/sandboxes",
+            &token,
+            &create("rq-task-ok", "t7-ok"),
+        ),
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert_eq!(
+        state
+            .r8a_snapshot()
+            .sandboxes
+            .values()
+            .next()
+            .expect("sandbox")
+            .task_id
+            .as_deref(),
+        Some("t7-ok")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_certification_gate_allows_only_matching_runtime_and_endpoint() {
+    let dir = TempDir::new();
+    let executor = Arc::new(RealRuntimeExecutor {
+        calls: AtomicU64::new(0),
+    });
+    let (state, address, token) = start(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+    )
+    .await;
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+
+    // Сертификация другого runtime/endpoint — отказ до claim и без вызовов.
+    state.set_r8a_config(R8aConfig {
+        executor: executor.clone(),
+        mount_policy: MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+        profiles: vec![profile("sandbox-basic")],
+        grants: grants(),
+        certification: Some(RuntimeCertification {
+            runtime: RuntimeKind::Podman,
+            endpoint: "unix:///run/user/1000/podman/podman.sock".to_string(),
+            daemon_id: "daemon-1".to_string(),
+        }),
+    });
+    let (id, digest) = create_planned(address, &token, "req-cert-mismatch").await;
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let denied = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(denied.starts_with("HTTP/1.1 501"), "{denied}");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
+
+    // Точная сертификация docker+endpoint — пропускает к executor один раз.
+    state.set_r8a_config(R8aConfig {
+        executor: executor.clone(),
+        mount_policy: MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+        profiles: vec![profile("sandbox-basic")],
+        grants: grants(),
+        certification: Some(RuntimeCertification {
+            runtime: RuntimeKind::Docker,
+            endpoint,
+            daemon_id: "daemon-1".to_string(),
+        }),
+    });
+    let (id, digest) = create_planned(address, &token, "req-cert-ok").await;
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let allowed = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &approve,
+        ),
+    )
+    .await;
+    assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2, "create+start");
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Running
+    );
 }

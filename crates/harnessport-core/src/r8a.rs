@@ -70,6 +70,17 @@ impl RuntimeGrant {
     }
 }
 
+/// Операторская сертификация реального исполнения для одного runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeCertification {
+    /// Сертифицированный runtime.
+    pub runtime: RuntimeKind,
+    /// Закреплённый локальный endpoint.
+    pub endpoint: String,
+    /// Ожидаемый daemon id (проверяется перед каждой мутацией).
+    pub daemon_id: String,
+}
+
 /// Конфигурация R8a (operator-provided; из клиента не меняется).
 #[derive(Clone)]
 pub struct R8aConfig {
@@ -81,6 +92,8 @@ pub struct R8aConfig {
     pub profiles: Vec<ExecutionProfile>,
     /// Явные grants.
     pub grants: Vec<RuntimeGrant>,
+    /// Сертификация реального исполнения; `None` — только план/fixture.
+    pub certification: Option<RuntimeCertification>,
 }
 
 impl std::fmt::Debug for R8aConfig {
@@ -90,6 +103,7 @@ impl std::fmt::Debug for R8aConfig {
             .field("mount_policy", &self.mount_policy)
             .field("profiles", &self.profiles.len())
             .field("grants", &self.grants.len())
+            .field("certification", &self.certification.is_some())
             .finish()
     }
 }
@@ -101,6 +115,7 @@ impl Default for R8aConfig {
             mount_policy: MountPolicy::default(),
             profiles: Vec::new(),
             grants: Vec::new(),
+            certification: None,
         }
     }
 }
@@ -743,6 +758,36 @@ async fn create_sandbox(
             "нужен scoped grant sandbox.create",
         ));
     }
+    if let Some(task_id) = body.task_id.as_deref() {
+        if task_id.is_empty()
+            || task_id.len() > 128
+            || task_id.chars().any(|symbol| symbol.is_control())
+        {
+            return fail(PortError::invalid_input("task_id невалиден"));
+        }
+        let registry = state.registry.lock().expect("registry");
+        match registry.get_r7_task(task_id) {
+            Ok(Some(record)) => {
+                if record.task.session_ref.installation.environment_id != environment {
+                    return fail(PortError::invalid_input(
+                        "task_id не принадлежит environment sandbox",
+                    ));
+                }
+            }
+            Ok(None) => {
+                return fail(PortError::new(
+                    ErrorCode::NotFound,
+                    "task_id не найден в Task Registry",
+                ));
+            }
+            Err(error) => {
+                return fail(PortError::new(
+                    ErrorCode::EngineError,
+                    format!("Task Registry недоступен: {error}"),
+                ));
+            }
+        }
+    }
     let profile = match config.profile(&body.profile_id) {
         Ok(profile) => profile,
         Err(error) => return fail(error),
@@ -1124,13 +1169,12 @@ async fn approve_sandbox(
     if let Err(error) = policy_allows(&config, &sandbox, action) {
         return fail(error);
     }
-    if config.executor.requires_runtime() {
-        // Реальное исполнение заблокировано до сертификации runtime: никаких
-        // вызовов процесса, независимо от наличия CLI в PATH.
-        return fail(PortError::new(
-            ErrorCode::NotVerified,
-            "реальное исполнение заблокировано до сертификации runtime",
-        ));
+    let runtime = match parse_runtime(&sandbox.runtime) {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(error),
+    };
+    if let Err(error) = real_execution_gate(&config, runtime, &sandbox.endpoint) {
+        return fail(error);
     }
     // Атомарный claim: ровно один approve переводит запись в Executing.
     let previous_state = {
@@ -1271,14 +1315,11 @@ async fn approve_sandbox(
                 }
             }
             let config = state.r8a_config.lock().expect("r8a config").clone();
-            if config.executor.requires_runtime() {
-                if let Err(error) = set_state(&state, &id, SandboxState::Created) {
-                    return fail(error);
+            if let Err(error) = real_execution_gate(&config, runtime, &updated.endpoint) {
+                if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                    return fail(save_error);
                 }
-                return fail(PortError::new(
-                    ErrorCode::NotVerified,
-                    "реальное исполнение заблокировано до сертификации runtime",
-                ));
+                return fail(error);
             }
             if let Err(error) = policy_allows(&config, &updated, "create") {
                 if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
@@ -1396,6 +1437,29 @@ async fn approve_sandbox(
             }))
             .into_response()
         }
+    }
+}
+
+/// Реальное исполнение допускается только при явной сертификации ровно этого
+/// runtime и endpoint; default deny сохраняется.
+fn real_execution_gate(
+    config: &R8aConfig,
+    runtime: RuntimeKind,
+    endpoint: &str,
+) -> Result<(), PortError> {
+    if !config.executor.requires_runtime() {
+        return Ok(());
+    }
+    match &config.certification {
+        Some(cert) if cert.runtime == runtime && cert.endpoint == endpoint => Ok(()),
+        Some(_) => Err(PortError::new(
+            ErrorCode::NotVerified,
+            "runtime/endpoint не совпадает с сертифицированным",
+        )),
+        None => Err(PortError::new(
+            ErrorCode::NotVerified,
+            "реальное исполнение заблокировано до сертификации runtime",
+        )),
     }
 }
 
@@ -1616,6 +1680,51 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
     }
 
+    struct RuntimeExecutor;
+
+    #[async_trait::async_trait]
+    impl ContainerExecutor for RuntimeExecutor {
+        fn requires_runtime(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, _plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+            Err(PortError::new(ErrorCode::NotVerified, "test executor"))
+        }
+    }
+
+    #[test]
+    fn real_execution_gate_requires_matching_certification() {
+        let endpoint = "unix:///var/run/docker.sock";
+        let default = R8aConfig::default();
+        real_execution_gate(&default, RuntimeKind::Docker, endpoint).expect("fixture allowed");
+
+        let mut certified = default.clone();
+        certified.executor = Arc::new(RuntimeExecutor);
+        let error = real_execution_gate(&certified, RuntimeKind::Docker, endpoint)
+            .expect_err("no certification");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+
+        certified.certification = Some(RuntimeCertification {
+            runtime: RuntimeKind::Podman,
+            endpoint: "unix:///run/user/1000/podman/podman.sock".to_string(),
+            daemon_id: "daemon-1".to_string(),
+        });
+        let error = real_execution_gate(&certified, RuntimeKind::Docker, endpoint)
+            .expect_err("wrong runtime");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+
+        certified.certification = Some(RuntimeCertification {
+            runtime: RuntimeKind::Docker,
+            endpoint: endpoint.to_string(),
+            daemon_id: "daemon-1".to_string(),
+        });
+        real_execution_gate(&certified, RuntimeKind::Docker, endpoint).expect("certified");
+        let error = real_execution_gate(&certified, RuntimeKind::Docker, "unix:///run/other.sock")
+            .expect_err("wrong endpoint");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+    }
+
     #[test]
     fn state_restart_marks_executing_as_interrupted() {
         let directory = std::env::temp_dir().join(format!(
@@ -1701,6 +1810,7 @@ mod tests {
                 "ghcr.io/acme/sandbox@sha256:{}",
                 "a".repeat(64)
             ))],
+            certification: None,
             grants: vec![RuntimeGrant {
                 permission: "sandbox.create".to_string(),
                 environment_id: environment.clone(),
