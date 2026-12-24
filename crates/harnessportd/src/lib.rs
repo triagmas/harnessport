@@ -508,11 +508,33 @@ const R8A_PERMISSIONS: [&str; 7] = [
     "sandbox.mount_write",
 ];
 
-/// Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
-/// останавливает daemon. Production default-deny сохраняется: `allow_real_execution=true`
-/// всегда отклоняется до фактической сертификации; отдельный ограниченный
-/// `runtime_test_mode` (disposable tests, НЕ certification) создаёт test executor.
+/// Фактический локальный environment runtime provider (host environment Core):
+/// тот же идентификатор, который `refresh_inventory` передаёт в
+/// `CliRuntimeProvider` для локальных Docker/Podman.
+pub fn local_runtime_environment_id()
+-> Result<harnessport_protocol::identity::EnvironmentId, PortError> {
+    let host = harnessport_environments::current_host();
+    harnessport_environments::local::host_environment_id(host)
+}
+
+/// Загружает operator-конфигурацию R8a на shipped daemon boundary: проверяет
+/// `runtime_test_mode.environment_id` против фактического локального
+/// environment runtime provider.
 pub fn load_r8a_config(path: &std::path::Path) -> Result<R8aConfig, PortError> {
+    let actual_environment = local_runtime_environment_id()?;
+    load_r8a_config_for_environment(path, &actual_environment)
+}
+
+/// То же с инжектированной identity фактического локального environment
+/// runtime provider (герметичные тесты без привязки к host OS).
+pub fn load_r8a_config_for_environment(
+    path: &std::path::Path,
+    actual_environment: &harnessport_protocol::identity::EnvironmentId,
+) -> Result<R8aConfig, PortError> {
+    // Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
+    // останавливает daemon. Production default-deny сохраняется: `allow_real_execution=true`
+    // всегда отклоняется до фактической сертификации; отдельный ограниченный
+    // `runtime_test_mode` (disposable tests, НЕ certification) создаёт test executor.
     let bytes = std::fs::read(path).map_err(|error| {
         PortError::new(
             ErrorCode::EngineError,
@@ -617,6 +639,13 @@ pub fn load_r8a_config(path: &std::path::Path) -> Result<R8aConfig, PortError> {
                             "runtime_test_mode.environment_id невалиден: {error}"
                         ))
                     })?;
+            if &environment_id != actual_environment {
+                return Err(PortError::invalid_input(format!(
+                    "runtime_test_mode.environment_id '{}' не совпадает с фактическим локальным environment runtime provider '{}'",
+                    environment_id.as_str(),
+                    actual_environment.as_str()
+                )));
+            }
             let effective = harnessport_runtimes::local_endpoint(runtime)?;
             if effective != test_file.endpoint {
                 return Err(PortError::invalid_input(
@@ -694,9 +723,18 @@ mod tests {
         }])
     }
 
+    fn injected_environment_id() -> harnessport_protocol::identity::EnvironmentId {
+        harnessport_protocol::identity::EnvironmentId::new("provider-actual-env")
+            .expect("injected environment")
+    }
+
+    fn load_with_injected_environment(path: &std::path::Path) -> Result<R8aConfig, PortError> {
+        load_r8a_config_for_environment(path, &injected_environment_id())
+    }
+
     fn test_mode_json() -> serde_json::Value {
         serde_json::json!({
-            "environment_id": "env-host",
+            "environment_id": "provider-actual-env",
             "runtime": "docker",
             "endpoint": endpoint(),
             "daemon_id": "daemon-abc",
@@ -760,13 +798,12 @@ mod tests {
                 "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
             }),
         );
-        let config = load_r8a_config(&path).expect("test mode config");
+        let config = load_with_injected_environment(&path).expect("test mode config");
         assert!(config.executor.requires_runtime());
         assert_eq!(
             config.runtime_test_mode,
             Some(RuntimeTestMode {
-                environment_id: harnessport_protocol::identity::EnvironmentId::new("env-host")
-                    .expect("env"),
+                environment_id: injected_environment_id(),
                 runtime: RuntimeKind::Docker,
                 endpoint: endpoint(),
                 daemon_id: "daemon-abc".to_string(),
@@ -795,7 +832,7 @@ mod tests {
             let mut value = base.clone();
             value["runtime_test_mode"][mutate] = serde_json::json!(false);
             assert_eq!(
-                load_r8a_config(&write_json(name, &value))
+                load_with_injected_environment(&write_json(name, &value))
                     .expect_err(name)
                     .code,
                 ErrorCode::NotVerified,
@@ -807,7 +844,7 @@ mod tests {
         wrong_endpoint["runtime_test_mode"]["endpoint"] =
             serde_json::json!("unix:///run/other.sock");
         assert_eq!(
-            load_r8a_config(&write_json("endpoint", &wrong_endpoint))
+            load_with_injected_environment(&write_json("endpoint", &wrong_endpoint))
                 .expect_err("endpoint")
                 .code,
             ErrorCode::InvalidInput
@@ -816,7 +853,7 @@ mod tests {
         let mut bad_runtime = base.clone();
         bad_runtime["runtime_test_mode"]["runtime"] = serde_json::json!("lxc");
         assert_eq!(
-            load_r8a_config(&write_json("runtime", &bad_runtime))
+            load_with_injected_environment(&write_json("runtime", &bad_runtime))
                 .expect_err("runtime")
                 .code,
             ErrorCode::InvalidInput
@@ -825,7 +862,7 @@ mod tests {
         let mut bad_daemon = base.clone();
         bad_daemon["runtime_test_mode"]["daemon_id"] = serde_json::json!("bad id");
         assert_eq!(
-            load_r8a_config(&write_json("daemon", &bad_daemon))
+            load_with_injected_environment(&write_json("daemon", &bad_daemon))
                 .expect_err("daemon")
                 .code,
             ErrorCode::InvalidInput
@@ -834,7 +871,7 @@ mod tests {
         let mut bad_environment = base.clone();
         bad_environment["runtime_test_mode"]["environment_id"] = serde_json::json!("");
         assert_eq!(
-            load_r8a_config(&write_json("environment", &bad_environment))
+            load_with_injected_environment(&write_json("environment", &bad_environment))
                 .expect_err("environment")
                 .code,
             ErrorCode::InvalidInput
@@ -842,7 +879,7 @@ mod tests {
 
         let mut unknown_field = base;
         unknown_field["runtime_test_mode"]["extra"] = serde_json::json!(true);
-        assert!(load_r8a_config(&write_json("unknown", &unknown_field)).is_err());
+        assert!(load_with_injected_environment(&write_json("unknown", &unknown_field)).is_err());
 
         let legacy = write_json(
             "legacy-cert.json",
@@ -856,7 +893,65 @@ mod tests {
                 }
             }),
         );
-        assert!(load_r8a_config(&legacy).is_err(), "старое поле отклонено");
+        assert!(
+            load_with_injected_environment(&legacy).is_err(),
+            "старое поле отклонено"
+        );
+    }
+
+    #[test]
+    fn runtime_test_mode_environment_must_match_actual_local_provider() {
+        let base = serde_json::json!({
+            "runtime_test_mode": test_mode_json(),
+            "profiles": profile_json()
+        });
+
+        // Инжектированная фактическая identity provider: совпадение проходит.
+        let matching = load_with_injected_environment(&write_json("provider-match", &base))
+            .expect("matching injected provider environment");
+        assert_eq!(
+            matching
+                .runtime_test_mode
+                .as_ref()
+                .map(|mode| mode.environment_id.as_str()),
+            Some(injected_environment_id().as_str())
+        );
+
+        // Синтаксически валидный, но чужой environment_id отклоняется.
+        let mut foreign = base.clone();
+        foreign["runtime_test_mode"]["environment_id"] = serde_json::json!("env-foreign-valid");
+        let injected_error =
+            load_with_injected_environment(&write_json("foreign-injected", &foreign))
+                .expect_err("valid but foreign environment");
+        assert_eq!(injected_error.code, ErrorCode::InvalidInput);
+        assert!(
+            injected_error
+                .message
+                .contains("фактическим локальным environment runtime provider"),
+            "{injected_error:?}"
+        );
+
+        // Shipped boundary: фактический host environment принимается, чужой —
+        // отклоняется (без вызова Docker/Podman CLI).
+        let actual = local_runtime_environment_id().expect("actual local provider environment");
+        assert_ne!(actual.as_str(), "env-foreign-valid");
+        let mut matching_host = base;
+        matching_host["runtime_test_mode"]["environment_id"] = serde_json::json!(actual.as_str());
+        let loaded = load_r8a_config(&write_json("host-env-match", &matching_host))
+            .expect("matching actual local environment");
+        assert_eq!(
+            loaded
+                .runtime_test_mode
+                .as_ref()
+                .map(|mode| mode.environment_id.as_str()),
+            Some(actual.as_str())
+        );
+        assert_eq!(
+            load_r8a_config(&write_json("host-env-foreign", &foreign))
+                .expect_err("foreign via shipped boundary")
+                .code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]

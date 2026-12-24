@@ -1404,6 +1404,19 @@ pub struct ActionOutcome {
     pub detail: String,
 }
 
+/// Идентичность реального executor, закреплённая в конфиге test mode:
+/// runtime, effective local endpoint и daemon id. Используется Core для
+/// проверки, что executor соответствует durable ownership до dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeExecutionIdentity {
+    /// Runtime.
+    pub runtime: RuntimeKind,
+    /// Effective local endpoint.
+    pub endpoint: String,
+    /// Ожидаемый daemon id.
+    pub daemon_id: String,
+}
+
 /// Исполнитель планов.
 #[async_trait]
 pub trait ContainerExecutor: Send + Sync {
@@ -1415,6 +1428,12 @@ pub trait ContainerExecutor: Send + Sync {
     /// проверять доступность до dispatch и падать fail-closed.
     fn requires_runtime(&self) -> bool {
         false
+    }
+
+    /// Закреплённая identity реального executor, если она есть. Core сверяет
+    /// её с ownership/test mode перед claim и перед start после create.
+    fn runtime_execution_identity(&self) -> Option<RuntimeExecutionIdentity> {
+        None
     }
 }
 
@@ -1767,6 +1786,11 @@ impl<R: CommandRunner + Clone> CertifiedRuntimeExecutor<R> {
                     error.message
                 ))
             })?;
+        if output.truncated {
+            return Err(not_verified(
+                "runtime info вывод усечён: daemon id не может быть подтверждён",
+            ));
+        }
         if output.status != 0 {
             return Err(not_verified(
                 "runtime info недоступен: daemon не подтверждён для test mode",
@@ -1788,6 +1812,14 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for CertifiedRuntimeE
         true
     }
 
+    fn runtime_execution_identity(&self) -> Option<RuntimeExecutionIdentity> {
+        Some(RuntimeExecutionIdentity {
+            runtime: self.runtime,
+            endpoint: self.endpoint.clone(),
+            daemon_id: self.daemon_id.clone(),
+        })
+    }
+
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
         validate_certified_plan(plan, self.runtime, &self.endpoint)?;
         self.verify_daemon().await?;
@@ -1805,15 +1837,27 @@ mod certified_tests {
     #[derive(Clone)]
     struct CertRunner {
         calls: Arc<Mutex<Vec<Vec<String>>>>,
-        info: Arc<Mutex<(i32, String)>>,
+        executables: Arc<Mutex<Vec<String>>>,
+        info: Arc<Mutex<(i32, String, bool)>>,
+        info_error: Arc<Mutex<bool>>,
     }
 
     impl CertRunner {
         fn new(status: i32, id: &str) -> Self {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
-                info: Arc::new(Mutex::new((status, id.to_string()))),
+                executables: Arc::new(Mutex::new(Vec::new())),
+                info: Arc::new(Mutex::new((status, id.to_string(), false))),
+                info_error: Arc::new(Mutex::new(false)),
             }
+        }
+
+        fn set_truncated(&self, truncated: bool) {
+            self.info.lock().expect("info").2 = truncated;
+        }
+
+        fn set_error(&self, fail: bool) {
+            *self.info_error.lock().expect("info_error") = fail;
         }
     }
 
@@ -1821,7 +1865,7 @@ mod certified_tests {
     impl CommandRunner for CertRunner {
         async fn run(
             &self,
-            _executable: &std::path::Path,
+            executable: &std::path::Path,
             argv: &[OsString],
             _timeout: Duration,
             _max_bytes: usize,
@@ -1830,13 +1874,23 @@ mod certified_tests {
                 .iter()
                 .map(|value| value.to_string_lossy().into_owned())
                 .collect();
+            self.executables
+                .lock()
+                .expect("executables")
+                .push(executable.to_string_lossy().into_owned());
             self.calls.lock().expect("calls").push(values.clone());
             if values.iter().any(|value| value == "info") {
-                let (status, id) = self.info.lock().expect("info").clone();
+                if *self.info_error.lock().expect("info_error") {
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "recorder: info command failed before spawn",
+                    ));
+                }
+                let (status, id, truncated) = self.info.lock().expect("info").clone();
                 return Ok(CommandOutput {
                     status,
                     stdout: id.into_bytes(),
-                    truncated: false,
+                    truncated,
                 });
             }
             if values.iter().any(|value| value == "ps") {
@@ -2231,5 +2285,152 @@ mod certified_tests {
             .validate_with_runtime_sockets(&policy, &[socket])
             .expect("unrelated dir");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn verify_daemon_rejects_truncated_error_and_nonzero_exit_without_mutation() {
+        let endpoint = "unix:///var/run/docker.sock";
+
+        let truncated_runner = CertRunner::new(0, "daemon-1\n");
+        truncated_runner.set_truncated(true);
+        let truncated = CertifiedRuntimeExecutor::new(
+            truncated_runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("executor");
+        let error = truncated
+            .execute(&create_plan(RuntimeKind::Docker, endpoint, &[]))
+            .await
+            .expect_err("truncated output");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert!(error.message.contains("усечён"), "{error:?}");
+        assert_eq!(
+            *truncated_runner.calls.lock().expect("calls"),
+            vec![vec![
+                "-H".to_string(),
+                endpoint.to_string(),
+                "info".to_string(),
+                "--format".to_string(),
+                "{{.ID}}".to_string(),
+            ]],
+            "только info, без мутации"
+        );
+
+        let error_runner = CertRunner::new(0, "daemon-1");
+        error_runner.set_error(true);
+        let failing = CertifiedRuntimeExecutor::new(
+            error_runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("executor");
+        let error = failing
+            .execute(&create_plan(RuntimeKind::Docker, endpoint, &[]))
+            .await
+            .expect_err("runner error");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert_eq!(
+            error_runner.calls.lock().expect("calls").len(),
+            1,
+            "только попытка info, без мутации"
+        );
+
+        let status_runner = CertRunner::new(1, "daemon-1");
+        let nonzero = CertifiedRuntimeExecutor::new(
+            status_runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("executor");
+        let error = nonzero
+            .execute(&create_plan(RuntimeKind::Docker, endpoint, &[]))
+            .await
+            .expect_err("nonzero exit");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert_eq!(
+            status_runner.calls.lock().expect("calls").len(),
+            1,
+            "только info, без мутации"
+        );
+    }
+
+    #[tokio::test]
+    async fn podman_fixture_path_uses_url_prefix_and_podman_executable_without_cli() {
+        let endpoint = "unix:///run/user/1000/podman/podman.sock";
+        let runner = CertRunner::new(0, "podman-daemon-1\n");
+        let executor = CertifiedRuntimeExecutor::new(
+            runner.clone(),
+            RuntimeKind::Podman,
+            endpoint,
+            "podman-daemon-1",
+        )
+        .expect("podman fixture executor");
+        assert_eq!(
+            executor.runtime_execution_identity(),
+            Some(RuntimeExecutionIdentity {
+                runtime: RuntimeKind::Podman,
+                endpoint: endpoint.to_string(),
+                daemon_id: "podman-daemon-1".to_string(),
+            })
+        );
+
+        let created = executor
+            .execute(&create_plan(RuntimeKind::Podman, endpoint, &[]))
+            .await
+            .expect("podman create fixture");
+        assert_eq!(created.container_id.as_deref(), Some("ctr1"));
+        let stopped = executor
+            .execute(&lifecycle_plan(
+                RuntimeKind::Podman,
+                endpoint,
+                PlanAction::Stop,
+                "ctr1",
+            ))
+            .await
+            .expect("podman stop fixture");
+        assert_eq!(stopped.container_id.as_deref(), Some("ctr1"));
+
+        let calls = runner.calls.lock().expect("calls").clone();
+        assert_eq!(calls.len(), 4, "info, create, info, stop: {calls:?}");
+        for call in &calls {
+            assert_eq!(
+                call[0], "--url",
+                "Podman обязан использовать --url: {call:?}"
+            );
+            assert_eq!(call[1], endpoint);
+        }
+        assert_eq!(calls[0][2], "info");
+        assert_eq!(calls[1][2], "create");
+        assert_eq!(calls[2][2], "info");
+        assert_eq!(calls[3][2], "stop");
+        assert_eq!(
+            *runner.executables.lock().expect("executables"),
+            vec!["podman"; 4],
+            "фикстура вызывает только recorder, не реальный CLI"
+        );
+
+        let negative_runner = CertRunner::new(0, "podman-daemon-1");
+        let negative = CertifiedRuntimeExecutor::new(
+            negative_runner.clone(),
+            RuntimeKind::Podman,
+            endpoint,
+            "podman-daemon-1",
+        )
+        .expect("podman executor");
+        let mut wrong_flag = create_plan(RuntimeKind::Podman, endpoint, &[]);
+        wrong_flag.argv[1] = "-H".to_string();
+        let error = negative
+            .execute(&wrong_flag)
+            .await
+            .expect_err("podman plan with docker -H");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert!(
+            negative_runner.calls.lock().expect("calls").is_empty(),
+            "ни одного вызова runtime, включая info"
+        );
     }
 }

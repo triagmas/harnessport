@@ -26,15 +26,22 @@ limited `runtime_test_mode` is **NOT production certification**.
   that differs is refused.
 - Production real execution is never enabled by a daemon config in this PR:
   `allow_real_execution=true` is always rejected at load with `NOT_VERIFIED`.
-  The separate `runtime_test_mode` object (runtime, effective local endpoint,
-  `daemon_id`, `acknowledge_disposable_environment=true`,
-  `acknowledge_not_certified=true`) selects `CertifiedRuntimeExecutor` only
-  for future disposable T3–T5 tests through the shipped API and is **not**
-  certification. Default config remains `ApprovalGatedExecutor`
+  The separate `runtime_test_mode` object (`environment_id`, runtime,
+  effective local endpoint, `daemon_id`,
+  `acknowledge_disposable_environment=true`, `acknowledge_not_certified=true`)
+  selects `CertifiedRuntimeExecutor` only for future disposable T3–T5 tests
+  through the shipped API and is **not** certification. Daemon config load
+  requires `environment_id` to equal the actual local runtime provider
+  environment (`host_environment_id(current_host())` used by
+  `refresh_inventory`); a syntactically valid but foreign ID is rejected
+  fail-closed with `400`. Default config remains `ApprovalGatedExecutor`
   (`APPROVAL_REQUIRED`, zero runtime calls).
 - Core re-checks stored ownership execution mode/runtime/environment/endpoint/
-  daemon id against the active test mode before every mutation (including the
-  start step after create; config changes mid-approve are refused). Mismatch or
+  daemon id against the active test mode and the executor's pinned identity
+  (`runtime_execution_identity`) before every mutation (including the start
+  step after create; config changes mid-approve are refused). An executor
+  A → B swap or config A → B switch before approve or between create/start →
+  `501` before dispatch with zero runtime calls/mutations on B. Mismatch or
   legacy record → `501` before dispatch with zero mutation calls.
 - Endpoint validation is one strict canonical validator for Docker/Podman/
   config/plans: absolute local `unix://` socket (no empty/`.`/`..` components,
@@ -47,8 +54,11 @@ limited `runtime_test_mode` is **NOT production certification**.
   conflicting global selectors (`-H`, `--host`, `--context`, `--url`,
   `--connection`, unknown flags) before the image. Workload arguments after the
   pinned image are not treated as runtime global flags. Then it verifies the
-  daemon id via `<runtime> info --format {{.ID}}`; mismatch → `NOT_VERIFIED`
-  with zero mutation calls.
+  daemon id via `<runtime> info --format {{.ID}}`, requiring exit status 0,
+  non-truncated (`CommandOutput.truncated == false`) output and exact daemon
+  id; mismatch, truncation, nonzero exit or runner error → `NOT_VERIFIED`
+  with zero mutation calls. Podman fixture paths are covered with a recorder
+  (`podman` + `--url`) without invoking native CLI.
 - Residual TOCTOU: `info` and the mutation are separate CLI calls on the same
   endpoint; a daemon swapped between them can receive the later call. No
   daemon-side fencing exists; test mode is restricted to the isolated

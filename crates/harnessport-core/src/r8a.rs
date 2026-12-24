@@ -1579,6 +1579,20 @@ fn real_execution_gate(
             "immutable runtime identity изменилась (environment/runtime/endpoint/daemon_id/mode): нужен новый план и approval",
         ));
     }
+    // Executor обязан предъявить ту же identity, что ownership/test mode:
+    // подмена executor A → B при неизменном operator config не должна
+    // доходить до dispatch и мутировать daemon B.
+    if let Some(executor_identity) = config.executor.runtime_execution_identity() {
+        if executor_identity.runtime != runtime
+            || executor_identity.endpoint != sandbox.endpoint
+            || executor_identity.daemon_id != daemon_id
+        {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "executor identity не совпадает с ownership/test mode: нужен новый план и approval",
+            ));
+        }
+    }
     Ok(())
 }
 

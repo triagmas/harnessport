@@ -1409,11 +1409,14 @@ async fn r8a_create_rejects_missing_or_foreign_task_registry_scope() {
     );
 }
 
+type CreateHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 struct ScriptedRunner {
     calls: Arc<Mutex<Vec<Vec<String>>>>,
     info: Arc<Mutex<(i32, String)>>,
     switch_to_b_after_create: Arc<Mutex<bool>>,
+    after_create_hook: Arc<Mutex<Option<CreateHook>>>,
 }
 
 impl ScriptedRunner {
@@ -1422,11 +1425,19 @@ impl ScriptedRunner {
             calls: Arc::new(Mutex::new(Vec::new())),
             info: Arc::new(Mutex::new((0, daemon_id.to_string()))),
             switch_to_b_after_create: Arc::new(Mutex::new(false)),
+            after_create_hook: Arc::new(Mutex::new(None)),
         }
     }
 
     fn set_info(&self, status: i32, daemon_id: &str) {
         *self.info.lock().expect("info") = (status, daemon_id.to_string());
+    }
+
+    fn set_after_create_hook<F>(&self, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.after_create_hook.lock().expect("hook") = Some(Arc::new(hook));
     }
 
     fn commands(&self) -> Vec<String> {
@@ -1438,6 +1449,13 @@ impl ScriptedRunner {
                 // CommandRunner argv без executable: [-H, endpoint, subcommand, ...].
                 argv.get(2).cloned().unwrap_or_default()
             })
+            .collect()
+    }
+
+    fn mutation_commands(&self) -> Vec<String> {
+        self.commands()
+            .into_iter()
+            .filter(|command| matches!(command.as_str(), "create" | "start" | "stop" | "rm"))
             .collect()
     }
 }
@@ -1466,8 +1484,14 @@ impl CommandRunner for ScriptedRunner {
                 truncated: false,
             });
         }
-        if is_create && *self.switch_to_b_after_create.lock().expect("switch") {
-            self.set_info(0, "daemon-B");
+        if is_create {
+            if *self.switch_to_b_after_create.lock().expect("switch") {
+                self.set_info(0, "daemon-B");
+            }
+            let hook = self.after_create_hook.lock().expect("hook").take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         Ok(CommandOutput {
             status: 0,
@@ -1874,5 +1898,169 @@ async fn r8a_production_allow_real_execution_is_never_enabled_by_test_identity()
     assert_eq!(
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Planned
+    );
+}
+
+struct TwoDaemonFixture {
+    state: CoreState,
+    address: SocketAddr,
+    token: String,
+    runner_a: ScriptedRunner,
+    runner_b: ScriptedRunner,
+    config_b: R8aConfig,
+    config_executor_b_only: R8aConfig,
+}
+
+async fn setup_two_daemon_fixture(dir: &std::path::Path) -> TwoDaemonFixture {
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let runner_a = ScriptedRunner::new("daemon-A");
+    let runner_b = ScriptedRunner::new("daemon-B");
+    let executor_a: Arc<dyn ContainerExecutor> = Arc::new(
+        CertifiedRuntimeExecutor::new(runner_a.clone(), RuntimeKind::Docker, &endpoint, "daemon-A")
+            .expect("executor A"),
+    );
+    let executor_b: Arc<dyn ContainerExecutor> = Arc::new(
+        CertifiedRuntimeExecutor::new(runner_b.clone(), RuntimeKind::Docker, &endpoint, "daemon-B")
+            .expect("executor B"),
+    );
+    let (state, address, token) = start(
+        dir,
+        vec![profile("sandbox-basic")],
+        executor_a.clone(),
+        grants(),
+    )
+    .await;
+    let config_a = test_config(executor_a.clone(), Some(test_mode(&endpoint, "daemon-A")));
+    let config_b = test_config(executor_b.clone(), Some(test_mode(&endpoint, "daemon-B")));
+    let config_executor_b_only =
+        test_config(executor_b.clone(), Some(test_mode(&endpoint, "daemon-A")));
+    state.set_r8a_config(config_a.clone());
+    TwoDaemonFixture {
+        state,
+        address,
+        token,
+        runner_a,
+        runner_b,
+        config_b,
+        config_executor_b_only,
+    }
+}
+
+async fn approve_sandbox(address: SocketAddr, token: &str, id: &str, digest: &str) -> String {
+    let approve = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            token,
+            &approve,
+        ),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_operator_config_switch_a_to_b_before_approve_has_no_b_mutation() {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let (id, digest) = create_planned(fixture.address, &fixture.token, "req-config-before").await;
+    fixture.state.set_r8a_config(fixture.config_b.clone());
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
+    assert!(
+        fixture.runner_b.calls.lock().expect("calls").is_empty(),
+        "B не получил даже info"
+    );
+    assert!(fixture.runner_b.mutation_commands().is_empty());
+    assert!(fixture.runner_a.mutation_commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_executor_switch_a_to_b_before_approve_has_no_b_mutation() {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let (id, digest) = create_planned(fixture.address, &fixture.token, "req-executor-before").await;
+    fixture
+        .state
+        .set_r8a_config(fixture.config_executor_b_only.clone());
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned
+    );
+    assert!(
+        fixture.runner_b.calls.lock().expect("calls").is_empty(),
+        "executor B отклонён до вызова runtime B"
+    );
+    assert!(fixture.runner_b.mutation_commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_operator_config_switch_a_to_b_between_create_and_start_has_no_b_mutation() {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let (id, digest) = create_planned(fixture.address, &fixture.token, "req-config-mid").await;
+    let state_hook = fixture.state.clone();
+    let config_b = fixture.config_b.clone();
+    fixture
+        .runner_a
+        .set_after_create_hook(move || state_hook.set_r8a_config(config_b.clone()));
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Created,
+        "create выполнен, start отклонён gate после reload config B"
+    );
+    assert_eq!(
+        fixture.runner_a.mutation_commands(),
+        vec!["create"],
+        "на A выполнен только create"
+    );
+    assert!(fixture.runner_b.calls.lock().expect("calls").is_empty());
+    assert!(fixture.runner_b.mutation_commands().is_empty());
+    assert!(
+        !fixture
+            .runner_a
+            .commands()
+            .iter()
+            .any(|command| command == "start")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_executor_switch_a_to_b_between_create_and_start_has_no_b_mutation() {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let (id, digest) = create_planned(fixture.address, &fixture.token, "req-executor-mid").await;
+    let state_hook = fixture.state.clone();
+    let config_executor_b_only = fixture.config_executor_b_only.clone();
+    fixture.runner_a.set_after_create_hook(move || {
+        state_hook.set_r8a_config(config_executor_b_only.clone());
+    });
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Created
+    );
+    assert_eq!(fixture.runner_a.mutation_commands(), vec!["create"]);
+    assert!(
+        fixture.runner_b.calls.lock().expect("calls").is_empty(),
+        "executor B с чужой identity отклонён до вызова runtime B"
+    );
+    assert!(fixture.runner_b.mutation_commands().is_empty());
+    assert!(
+        !fixture
+            .runner_a
+            .commands()
+            .iter()
+            .any(|command| command == "start")
     );
 }
