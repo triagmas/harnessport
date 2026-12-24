@@ -241,3 +241,47 @@ Closure #3 final gates at code SHA
   remains stopped on F:; no packages installed or removed in closure #3;
   closure #3 gate logs are preserved at `/mnt/f/_tmp/r8a-closure3-2e5976f/`
   (not deleted); nothing deleted on F: or C:.
+
+## Post-merge acceptance and sync — PR #20 (2026-12-24)
+
+- **Pre-merge verification:** base `master` `bf993c5f6d86a1b1632c6b6cca7a03e6142f1914`,
+  PR HEAD `62ec64e4b2a8b52eb6745584d6dc8870a6a40213`, `mergeable=true`,
+  `mergeable_state=clean`; final review №4 (`6489827049`, COMMENTED body
+  **ACCEPTED for T2 limited disposable runtime test-mode foundation**) covered
+  exact code `2e5976f854dd5c6e56597141869fe9fd222f21a9` and PR HEAD above.
+- **Merge:** owner-authorized squash merge of PR #20 strictly at verified HEAD
+  `62ec64e4b2a8b52eb6745584d6dc8870a6a40213` produced merge commit
+  `2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1` (`mergedAt`
+  `2026-12-24T02:25:03Z`); PR state **MERGED**. Source branch
+  `impl/r8a-runtime`, local branch and worktree
+  `.dsh-worktrees/worktree/impl/r8a-runtime` were preserved.
+- **Master sync:** local `master` fast-forwarded `bf993c5` → `2e04a62` with
+  pre-existing local `.gitignore` modification (`.dsh-worktrees/`) and
+  `stash@{0}` preserved untouched; no force-push, no hook changes.
+- **Post-merge Linux gates at exact merge SHA
+  `2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1`** (logs preserved on F: at
+  `/mnt/f/_tmp/r8a-postmerge-2e04a62/`: `cargo-test-workspace.log`,
+  `cargo-clippy.log`, `cargo-fmt-check.log`, `node-tests.log`, `catalog.log`,
+  `meta.txt`):
+  - `cargo test --workspace` → rc **0**, **340 passed, 0 failed, 0 ignored**.
+  - `cargo clippy --workspace --all-targets -- -D warnings` → rc **0**.
+  - `cargo fmt --all -- --check` → rc **0**.
+  - Node harness tests → rc **0**, **84 passed, 0 failed**.
+  - `node daemon/test/catalog.mjs` → rc **0**, `CATALOG OK (8/8)`.
+  - Environment: rustc 1.100.1 (`20ddd0171`), cargo 1.100.1, Node v22.23.5,
+    Linux WSL2.
+- **Acceptance boundaries:** this accepts only the limited T2 disposable
+  `runtime_test_mode` foundation. Production runtime certification is **not**
+  claimed; `allow_real_execution=true` remains `NOT_VERIFIED`; native
+  Docker/Podman A/B/C are **NOT RUN / BLOCKED / NOT VERIFIED**; Windows gate
+  remains **BLOCKED**; daemon-side fencing, cross-process reconciliation and
+  residual TOCTOU remain outside scope/unimplemented. T3–T5, R8b/R9 are not
+  started; **Issue #18 remains OPEN**.
+- **Post-merge documentation:** README, ROADMAP, this evidence, the Issue #18
+  status comment and the proposed T3 plan
+  (`docs/superpowers/plans/2026-12-24-r8a-t3-docker-runtime.md`) are a
+  docs-only follow-up commit on `master` after the post-merge gates; code tree
+  remains the exact merge SHA above. The T3 plan is **PROPOSED / NOT
+  AUTHORIZED / NOT STARTED** and requires separate owner approval. The pre-push
+  OCR hook result for this docs-only push is reported separately on PR #20 and
+  does not replace the post-merge gate logs.
