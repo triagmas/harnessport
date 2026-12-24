@@ -1,15 +1,15 @@
-# R8a-runtime — T1/T2 evidence and closure #1–#2
+# R8a-runtime — T1/T2 evidence and closure #1–#3
 
 ## Baseline, code SHA, decisions
 
 - Baseline master: `bf993c5` (PR #19 squash `6da9341`), unchanged by this PR.
 - Follow-up branch: `impl/r8a-runtime` (PR #20, **not merged**). T2 head
-  `7ee7bed` (code `99726b4`) and closure #1 code `0c9815c` are **superseded**
-  by closure #2.
-- Closure #2 code SHA (Linux gates below):
-  `0b6d7cd09bbc2f0bc423a9c62f73a9858ad50993` (closure #1 commits `ec014a2`,
-  `cc04d52`, `0c9815c`; closure #2 code/docs commit `0b6d7cd`; evidence commit
-  follows and is reported separately).
+  `7ee7bed` (code `99726b4`), closure #1 code `0c9815c` and closure #2 code
+  `0b6d7cd` are **superseded** by closure #3.
+- Closure #3 code SHA (Linux gates below):
+  `2e5976f854dd5c6e56597141869fe9fd222f21a9` (closure #1 commits `ec014a2`,
+  `cc04d52`, `0c9815c`; closure #2 `0b6d7cd`; closure #3 code commit
+  `2e5976f`; evidence commit follows and is reported separately).
 - Owner approvals: T1 environment provisioning, T2, closure #1 and closure #2
   review cycles (2026-12-23 / 2026-12-24). Real Docker/Podman runs (T3–T5)
   remain **not authorized**; no package installed and no container/runtime
@@ -132,6 +132,35 @@
   is met or lowered. `docs/R8A_CONTAINERS.md`, `docs/R8A_API.md` and this
   evidence use that wording.
 
+## Closure #3 (code `2e5976f`) — mandatory executor identity
+
+- `real_execution_gate` now requires `runtime_execution_identity() == Some(...)`
+  whenever `config.executor.requires_runtime()` is true: `None` returns
+  `NOT_VERIFIED` before claim/dispatch (message names
+  `runtime_execution_identity`). This closes the identity-less `OperatorExecutor`
+  replacement path; default `ApprovalGatedExecutor` (`requires_runtime=false`)
+  and fixture paths are preserved.
+- Positive core unit mock `RuntimeExecutor` now declares the matching
+  `RuntimeExecutionIdentity` (Docker, `unix:///var/run/docker.sock`, `daemon-A`);
+  the gate unit test additionally asserts an identity-less requires-runtime
+  executor is rejected even with matching test mode/ownership.
+- Two deterministic http integration regression tests use the public
+  `OperatorExecutor<ScriptedRunner>` (requires_runtime=true, identity None) in
+  matching test mode:
+  1. before approve: `501`, zero calls (`calls` empty, zero mutations),
+     ownership preserved `Planned`;
+  2. between create and start (hook swaps config after A's `create`): `501`,
+     zero calls to identity-less executor, ownership preserved `Created`,
+     A mutations only `["create"]`, no `start`, B untouched.
+- Linux gates rerun at `2e5976f`: Rust `cargo test --workspace` rc0
+  **340 passed / 0 failed / 0 ignored** (+2 vs closure #2); clippy rc0; fmt
+  rc0. Node harness tests and catalog were also rerun at this same SHA
+  (84/84 rc0; `CATALOG OK (8/8)` rc0) rather than inherited.
+- Logs preserved on F: at `/mnt/f/_tmp/r8a-closure3-2e5976f/`:
+  `cargo-test-workspace.log`, `cargo-clippy.log`, `cargo-fmt-check.log`,
+  `node-tests.log`, `catalog.log`, `meta.txt` (plus the closure #3 pre-push
+  log written by the push step).
+
 ## OCR reconciliation (closure #1 pushes)
 
 Captured pre-push hook job outputs (the hook scans branch history/archive with
@@ -171,6 +200,7 @@ OCR):
 | Closure #2 truncated/error/nonzero + Podman fixture | **fixed** | explicit `CommandOutput.truncated` check; recorder tests for truncation/error/nonzero with zero mutations; Podman `--url`/`podman` fixture path without CLI |
 | Closure #2 deterministic config/executor A→B | **fixed** | `runtime_execution_identity` checked in Core gate; 4 deterministic tests before approve and between create/start assert zero B calls/mutations |
 | Closure #2 evidence/OCR/Podman | **fixed (log caveat)** | per-SHA OCR counts 3835@7035d5f / 3840@febe31d, source log unavailable → count unverified; Podman 4.9.3 labeled candidate/test-only not supported runtime |
+| Closure #3 mandatory `runtime_execution_identity` | **fixed** | requires_runtime=true + identity None → `NOT_VERIFIED` before dispatch; positive mock declares identity; 2 OperatorExecutor regression tests (before approve / between create/start) assert 501, zero calls, ownership Planned/Created; gates 340/0/0 at `2e5976f`; logs on F: |
 
 ## Gates
 
@@ -182,19 +212,21 @@ Closure #1 final gates at `0c9815c52962a0a0bd930d8f04137897b5917bcb` were:
 catalog 8/8 rc0. Earlier clippy rc101 failures in `ec014a2` were fixed in
 `cc04d52` and `0c9815c`.
 
-Closure #2 final gates at code SHA
-`0b6d7cd09bbc2f0bc423a9c62f73a9858ad50993`:
+Closure #3 final gates at code SHA
+`2e5976f854dd5c6e56597141869fe9fd222f21a9` (logs preserved under
+`/mnt/f/_tmp/r8a-closure3-2e5976f/`):
 
 | Command | Exit code | Result |
 |---|---|---|
-| `cargo test --workspace` | **0** | **338 passed, 0 failed, 0 ignored** |
+| `cargo test --workspace` | **0** | **340 passed, 0 failed, 0 ignored** |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **0** | clean |
 | `cargo fmt --all -- --check` | **0** | clean |
-| Node harness tests (`node --test adapters/codex/test/*.test.mjs adapters/opencode/test/*.test.mjs adapters/pi/test/*.test.mjs adapters/dsh/test/*.test.mjs tools/scan-secrets.test.mjs`) | **0** | **84 passed, 0 failed** |
-| `node daemon/test/catalog.mjs` | **0** | `CATALOG OK (8/8)` |
+| Node harness tests (`node --test adapters/codex/test/*.test.mjs adapters/opencode/test/*.test.mjs adapters/pi/test/*.test.mjs adapters/dsh/test/*.test.mjs tools/scan-secrets.test.mjs`) | **0** | **84 passed, 0 failed** (rerun at `2e5976f`) |
+| `node daemon/test/catalog.mjs` | **0** | `CATALOG OK (8/8)` (rerun at `2e5976f`) |
 
-- Test count grew 331 → 338 (+7: runtime recorder tests +2, Core integration
-  tests +4, daemon injected-environment test +1).
+- Closure #2 historical gates at `0b6d7cd` were test rc0 338/0/0, clippy rc0,
+  fmt rc0, Node 84/84, catalog 8/8. Test count grew 338 → 340 (+2 closure #3
+  OperatorExecutor regression tests).
 - **Windows gate:** NOT RUN — wrapper requires `powershell.exe` on C:, still
   under the owner's F:-only restriction; status **BLOCKED / NOT VERIFIED**.
 - **Real Docker/Podman A/B/C:** NOT RUN — **BLOCKED / NOT VERIFIED**; T3–T5
@@ -203,9 +235,9 @@ Closure #2 final gates at code SHA
 
 ## Rollback
 
-- Revert commits `ec014a2`, `cc04d52`, `0c9815c`, `0b6d7cd` and the closure
-  evidence commits on `impl/r8a-runtime` (no force-push). No
+- Revert commits `ec014a2`, `cc04d52`, `0c9815c`, `0b6d7cd`, `2e5976f` and the
+  closure evidence commits on `impl/r8a-runtime` (no force-push). No
   containers/images/volumes created; no daemon started; `r8a-runtime` distro
-  remains stopped on F:; no packages installed or removed in closure #2;
-  nothing deleted on F: or C: except temporary test logs under WSL `/tmp`
-  (tmpfs) owned by this run.
+  remains stopped on F:; no packages installed or removed in closure #3;
+  closure #3 gate logs are preserved at `/mnt/f/_tmp/r8a-closure3-2e5976f/`
+  (not deleted); nothing deleted on F: or C:.
