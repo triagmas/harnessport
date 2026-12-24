@@ -7,17 +7,31 @@ use harnessport_environments::wsl::WslProvider;
 use harnessport_protocol::errors::PortError;
 use harnessport_protocol::identity::HostOs;
 use harnessport_runtimes::{
-    ApprovalGatedExecutor, CliRuntimeProvider, RuntimeKind, RuntimeProvider,
+    ApprovalGatedExecutor, CertifiedRuntimeExecutor, CliRuntimeProvider, RuntimeKind,
+    RuntimeProvider,
 };
 use std::path::PathBuf;
 
 /// Заполняет инвентарь Core при старте демона (read-only, без запуска движков).
 pub async fn refresh_inventory(state: &harnessport_core::api::CoreState) -> Result<(), PortError> {
-    refresh_inventory_with_runner(state, SystemCommandRunner, env_podman_socket()).await
+    refresh_inventory_with_runner(
+        state,
+        SystemCommandRunner,
+        env_podman_socket(),
+        env_docker_endpoint(),
+    )
+    .await
 }
 
 fn env_podman_socket() -> Option<PathBuf> {
     std::env::var_os("HARNESSPORT_PODMAN_SOCKET").map(PathBuf::from)
+}
+
+fn env_docker_endpoint() -> Option<String> {
+    std::env::var("HARNESSPORT_DOCKER_SOCKET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// То же с инжектируемым runner: тесты не вызывают реальные CLI.
@@ -25,6 +39,7 @@ pub async fn refresh_inventory_with_runner<R>(
     state: &harnessport_core::api::CoreState,
     runner: R,
     podman_socket: Option<PathBuf>,
+    docker_endpoint: Option<String>,
 ) -> Result<(), PortError>
 where
     R: harnessport_environments::command::CommandRunner + Clone,
@@ -63,7 +78,8 @@ where
     let mut runtimes = harnessport_runtimes::RuntimeInventory::default();
     for kind in [RuntimeKind::Docker, RuntimeKind::Podman] {
         let provider = CliRuntimeProvider::new(runner.clone(), kind, environment_id.clone())
-            .with_podman_socket(podman_socket.clone());
+            .with_podman_socket(podman_socket.clone())
+            .with_docker_endpoint(docker_endpoint.clone());
         if let Ok(inventory) = provider.discover().await {
             runtimes.runtimes.extend(inventory.runtimes);
             runtimes.containers.extend(inventory.containers);
@@ -81,7 +97,14 @@ pub async fn doctor_report(
     roots: Vec<PathBuf>,
     json: bool,
 ) -> Result<serde_json::Value, PortError> {
-    doctor_report_with_runner(roots, json, SystemCommandRunner, env_podman_socket()).await
+    doctor_report_with_runner(
+        roots,
+        json,
+        SystemCommandRunner,
+        env_podman_socket(),
+        env_docker_endpoint(),
+    )
+    .await
 }
 
 /// Doctor с инжектируемым runner для герметичных тестов.
@@ -90,6 +113,7 @@ pub async fn doctor_report_with_runner<R>(
     _json: bool,
     runner: R,
     podman_socket: Option<PathBuf>,
+    docker_endpoint: Option<String>,
 ) -> Result<serde_json::Value, PortError>
 where
     R: harnessport_environments::command::CommandRunner + Clone,
@@ -121,7 +145,8 @@ where
             kind,
             harnessport_environments::local::host_environment_id(host)?,
         )
-        .with_podman_socket(podman_socket.clone());
+        .with_podman_socket(podman_socket.clone())
+        .with_docker_endpoint(docker_endpoint.clone());
         match provider.discover().await {
             Ok(inventory) => runtimes.push(serde_json::json!({
                 "kind": kind,
@@ -408,7 +433,9 @@ impl harnessport_environments::wsl::ConnectorSpawner for NoSpawner {
 // R8a operator configuration.
 // ---------------------------------------------------------------------------
 
-use harnessport_core::r8a::{ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant};
+use harnessport_core::r8a::{
+    ExecutionProfile, MountPolicy, R8aConfig, RuntimeGrant, RuntimeTestMode,
+};
 use harnessport_protocol::errors::ErrorCode;
 use serde::Deserialize;
 
@@ -425,9 +452,34 @@ pub struct R8aConfigFile {
     /// Явные grants.
     #[serde(default)]
     pub grants: Vec<R8aGrantFile>,
-    /// Явный opt-in на реальное исполнение согласованных планов.
+    /// Production opt-in. До фактической сертификации `true` всегда
+    /// отклоняется (`NOT_VERIFIED`); default-deny сохраняется.
     #[serde(default)]
     pub allow_real_execution: bool,
+    /// Ограниченный operator test mode для будущих disposable runtime-тестов
+    /// (НЕ production certification). Требует явных acknowledgements.
+    #[serde(default)]
+    pub runtime_test_mode: Option<RuntimeTestModeFile>,
+}
+
+/// Disposable test mode одного runtime: позволяет будущим тестам T3–T5
+/// использовать shipped API в одноразовой среде, но не является сертификацией
+/// production runtime.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeTestModeFile {
+    /// Единственный environment, в котором разрешён test mode.
+    pub environment_id: String,
+    /// `docker` | `podman`.
+    pub runtime: String,
+    /// Закреплённый локальный endpoint (совпадает с effective local endpoint).
+    pub endpoint: String,
+    /// Ожидаемый daemon id из `<runtime> info --format {{.ID}}`.
+    pub daemon_id: String,
+    /// Явное подтверждение одноразовой тестовой среды.
+    pub acknowledge_disposable_environment: bool,
+    /// Явное подтверждение, что test mode — не production certification.
+    pub acknowledge_not_certified: bool,
 }
 
 /// Grant в operator-конфигурации.
@@ -456,9 +508,33 @@ const R8A_PERMISSIONS: [&str; 7] = [
     "sandbox.mount_write",
 ];
 
-/// Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
-/// останавливает daemon. Возвращает `(config, real_execution_enabled)`.
-pub fn load_r8a_config(path: &std::path::Path) -> Result<(R8aConfig, bool), PortError> {
+/// Фактический локальный environment runtime provider (host environment Core):
+/// тот же идентификатор, который `refresh_inventory` передаёт в
+/// `CliRuntimeProvider` для локальных Docker/Podman.
+pub fn local_runtime_environment_id()
+-> Result<harnessport_protocol::identity::EnvironmentId, PortError> {
+    let host = harnessport_environments::current_host();
+    harnessport_environments::local::host_environment_id(host)
+}
+
+/// Загружает operator-конфигурацию R8a на shipped daemon boundary: проверяет
+/// `runtime_test_mode.environment_id` против фактического локального
+/// environment runtime provider.
+pub fn load_r8a_config(path: &std::path::Path) -> Result<R8aConfig, PortError> {
+    let actual_environment = local_runtime_environment_id()?;
+    load_r8a_config_for_environment(path, &actual_environment)
+}
+
+/// То же с инжектированной identity фактического локального environment
+/// runtime provider (герметичные тесты без привязки к host OS).
+pub fn load_r8a_config_for_environment(
+    path: &std::path::Path,
+    actual_environment: &harnessport_protocol::identity::EnvironmentId,
+) -> Result<R8aConfig, PortError> {
+    // Загружает и валидирует operator-конфигурацию R8a. Fail-closed: любая ошибка
+    // останавливает daemon. Production default-deny сохраняется: `allow_real_execution=true`
+    // всегда отклоняется до фактической сертификации; отдельный ограниченный
+    // `runtime_test_mode` (disposable tests, НЕ certification) создаёт test executor.
     let bytes = std::fs::read(path).map_err(|error| {
         PortError::new(
             ErrorCode::EngineError,
@@ -471,16 +547,39 @@ pub fn load_r8a_config(path: &std::path::Path) -> Result<(R8aConfig, bool), Port
             format!("r8a-config {}: {error}", path.display()),
         )
     })?;
+    if file.allow_real_execution {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "production runtime certification не выполнена: allow_real_execution=true запрещено; \
+             допустим только ограниченный runtime_test_mode для disposable-тестов (не certification)",
+        ));
+    }
     let mount_policy = MountPolicy {
         allowed_roots: file.mount_roots.clone(),
     };
+    // Effective local endpoints задают host sockets, недоступные для bind
+    // mount в sandbox (включая env-overridden пути).
+    let docker_endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker)?;
+    let mut effective_endpoints = vec![docker_endpoint];
+    match harnessport_runtimes::local_endpoint(RuntimeKind::Podman) {
+        Ok(endpoint) => effective_endpoints.push(endpoint),
+        Err(error) => {
+            if std::env::var_os("HARNESSPORT_PODMAN_SOCKET").is_some() {
+                return Err(error);
+            }
+        }
+    }
+    let runtime_sockets =
+        harnessport_runtimes::runtime_socket_paths_for_endpoints(&effective_endpoints);
     for profile in &file.profiles {
-        profile.validate(&mount_policy).map_err(|error| {
-            PortError::new(
-                error.code,
-                format!("профиль {}: {}", profile.id, error.message),
-            )
-        })?;
+        profile
+            .validate_with_runtime_sockets(&mount_policy, &runtime_sockets)
+            .map_err(|error| {
+                PortError::new(
+                    error.code,
+                    format!("профиль {}: {}", profile.id, error.message),
+                )
+            })?;
     }
     let mut grants = Vec::with_capacity(file.grants.len());
     for grant in &file.grants {
@@ -507,98 +606,382 @@ pub fn load_r8a_config(path: &std::path::Path) -> Result<(R8aConfig, bool), Port
             task_id: grant.task_id.clone(),
         });
     }
-    if file.allow_real_execution {
-        // Реальное исполнение заблокировано до отдельной сертификации runtime:
-        // наличие CLI/сокета не доказывает capabilities, ownership и enforcement.
-        return Err(PortError::new(
-            ErrorCode::NotVerified,
-            "allow_real_execution=true заблокировано до сертификации runtime; \
-             используйте план/approve с default ApprovalGatedExecutor",
-        ));
-    }
-    let executor: std::sync::Arc<dyn harnessport_runtimes::ContainerExecutor> =
-        std::sync::Arc::new(ApprovalGatedExecutor);
-    Ok((
-        R8aConfig {
-            executor,
-            mount_policy,
-            profiles: file.profiles,
-            grants,
-        },
-        file.allow_real_execution,
-    ))
+    let (executor, runtime_test_mode): (
+        std::sync::Arc<dyn harnessport_runtimes::ContainerExecutor>,
+        Option<RuntimeTestMode>,
+    ) = match file.runtime_test_mode.as_ref() {
+        Some(test_file) => {
+            if !test_file.acknowledge_disposable_environment {
+                return Err(PortError::new(
+                    ErrorCode::NotVerified,
+                    "runtime_test_mode требует acknowledge_disposable_environment=true",
+                ));
+            }
+            if !test_file.acknowledge_not_certified {
+                return Err(PortError::new(
+                    ErrorCode::NotVerified,
+                    "runtime_test_mode требует acknowledge_not_certified=true (это не production certification)",
+                ));
+            }
+            let runtime = match test_file.runtime.as_str() {
+                "docker" => harnessport_runtimes::RuntimeKind::Docker,
+                "podman" => harnessport_runtimes::RuntimeKind::Podman,
+                _ => {
+                    return Err(PortError::invalid_input(
+                        "runtime_test_mode.runtime должен быть docker|podman",
+                    ));
+                }
+            };
+            let environment_id =
+                harnessport_protocol::identity::EnvironmentId::new(&test_file.environment_id)
+                    .map_err(|error| {
+                        PortError::invalid_input(format!(
+                            "runtime_test_mode.environment_id невалиден: {error}"
+                        ))
+                    })?;
+            if &environment_id != actual_environment {
+                return Err(PortError::invalid_input(format!(
+                    "runtime_test_mode.environment_id '{}' не совпадает с фактическим локальным environment runtime provider '{}'",
+                    environment_id.as_str(),
+                    actual_environment.as_str()
+                )));
+            }
+            let effective = harnessport_runtimes::local_endpoint(runtime)?;
+            if effective != test_file.endpoint {
+                return Err(PortError::invalid_input(
+                    "runtime_test_mode.endpoint не совпадает с effective local endpoint",
+                ));
+            }
+            let certified = CertifiedRuntimeExecutor::new(
+                SystemCommandRunner,
+                runtime,
+                &effective,
+                &test_file.daemon_id,
+            )?;
+            let mode = RuntimeTestMode {
+                environment_id,
+                runtime,
+                endpoint: effective,
+                daemon_id: test_file.daemon_id.trim().to_string(),
+            };
+            (std::sync::Arc::new(certified), Some(mode))
+        }
+        None => (std::sync::Arc::new(ApprovalGatedExecutor), None),
+    };
+    Ok(R8aConfig {
+        executor,
+        mount_policy,
+        profiles: file.profiles,
+        grants,
+        runtime_test_mode,
+        runtime_sockets,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const IMAGE: &str = "ghcr.io/acme/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     fn temp_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "harnessport-r8a-config-{}-{}",
+            "harnessport-r8a-config-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            IMAGE.len()
         ));
         std::fs::create_dir_all(&path).expect("dir");
         path
     }
 
-    const IMAGE: &str = "ghcr.io/acme/sandbox@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-    #[test]
-    fn valid_config_loads_gated_by_default() {
+    fn write_json(name: &str, value: &serde_json::Value) -> PathBuf {
         let dir = temp_dir();
-        let path = dir.join("r8a.json");
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"mount_roots":["/mnt/f/_Project"],"profiles":[{{"id":"sandbox-basic","image":"{IMAGE}","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"65532:65532","mounts":[],"writable_root":true}}],"grants":[{{"permission":"sandbox.create","environment_id":"env-host"}}]}}"#
-            ),
-        )
-        .expect("write");
-        let (config, real) = load_r8a_config(&path).expect("config");
-        assert!(!real, "реальное исполнение заблокировано");
-        assert_eq!(config.profiles.len(), 1);
-        assert_eq!(config.grants.len(), 1);
+        let path = dir.join(name);
+        std::fs::write(&path, value.to_string()).expect("write");
+        path
+    }
+
+    fn endpoint() -> String {
+        harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint")
+    }
+
+    fn profile_json() -> serde_json::Value {
+        serde_json::json!([{
+            "id": "sandbox-basic",
+            "image": IMAGE,
+            "network": "none",
+            "cpu_millis": 500,
+            "memory_mb": 512,
+            "pids": 64,
+            "user": "65532:65532",
+            "mounts": [],
+            "writable_root": true
+        }])
+    }
+
+    fn injected_environment_id() -> harnessport_protocol::identity::EnvironmentId {
+        harnessport_protocol::identity::EnvironmentId::new("provider-actual-env")
+            .expect("injected environment")
+    }
+
+    fn load_with_injected_environment(path: &std::path::Path) -> Result<R8aConfig, PortError> {
+        load_r8a_config_for_environment(path, &injected_environment_id())
+    }
+
+    fn test_mode_json() -> serde_json::Value {
+        serde_json::json!({
+            "environment_id": "provider-actual-env",
+            "runtime": "docker",
+            "endpoint": endpoint(),
+            "daemon_id": "daemon-abc",
+            "acknowledge_disposable_environment": true,
+            "acknowledge_not_certified": true
+        })
     }
 
     #[test]
-    fn real_execution_is_blocked_until_certified() {
-        let dir = temp_dir();
-        let path = dir.join("r8a.json");
-        std::fs::write(&path, r#"{"allow_real_execution":true}"#).expect("write");
-        let error = load_r8a_config(&path).expect_err("blocked");
+    fn valid_config_loads_gated_by_default() {
+        let path = write_json(
+            "r8a.json",
+            &serde_json::json!({
+                "mount_roots": ["/mnt/f/_Project"],
+                "profiles": profile_json(),
+                "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
+            }),
+        );
+        let config = load_r8a_config(&path).expect("config");
+        assert!(!config.executor.requires_runtime(), "default ApprovalGated");
+        assert_eq!(config.runtime_test_mode, None);
+        assert_eq!(config.profiles.len(), 1);
+        assert_eq!(config.grants.len(), 1);
+        assert!(
+            config
+                .runtime_sockets
+                .contains(&PathBuf::from("/var/run/docker.sock"))
+        );
+    }
+
+    #[test]
+    fn production_real_execution_is_always_rejected_even_with_test_fields() {
+        let alone = write_json(
+            "alone.json",
+            &serde_json::json!({"allow_real_execution": true}),
+        );
+        assert_eq!(
+            load_r8a_config(&alone).expect_err("blocked").code,
+            ErrorCode::NotVerified
+        );
+        let with_test_mode = write_json(
+            "with-test.json",
+            &serde_json::json!({
+                "allow_real_execution": true,
+                "runtime_test_mode": test_mode_json(),
+                "profiles": profile_json()
+            }),
+        );
+        let error = load_r8a_config(&with_test_mode).expect_err("blocked");
         assert_eq!(error.code, ErrorCode::NotVerified);
+        assert!(error.message.contains("certification"), "{error:?}");
+    }
+
+    #[test]
+    fn valid_runtime_test_mode_enables_only_test_executor_and_marks_not_certified() {
+        let path = write_json(
+            "test-mode.json",
+            &serde_json::json!({
+                "runtime_test_mode": test_mode_json(),
+                "profiles": profile_json(),
+                "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
+            }),
+        );
+        let config = load_with_injected_environment(&path).expect("test mode config");
+        assert!(config.executor.requires_runtime());
+        assert_eq!(
+            config.runtime_test_mode,
+            Some(RuntimeTestMode {
+                environment_id: injected_environment_id(),
+                runtime: RuntimeKind::Docker,
+                endpoint: endpoint(),
+                daemon_id: "daemon-abc".to_string(),
+            })
+        );
+        let socket = harnessport_runtimes::endpoint_socket_path(&endpoint());
+        if let Some(socket) = socket {
+            assert!(
+                config.runtime_sockets.contains(&socket),
+                "effective endpoint socket включён в запретные mount-пути"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_test_mode_rejects_missing_ack_bad_endpoint_and_legacy_cert_field() {
+        let base = serde_json::json!({
+            "runtime_test_mode": test_mode_json(),
+            "profiles": profile_json()
+        });
+
+        for (name, mutate) in [
+            ("no-ack-disposable", "acknowledge_disposable_environment"),
+            ("no-ack-not-certified", "acknowledge_not_certified"),
+        ] {
+            let mut value = base.clone();
+            value["runtime_test_mode"][mutate] = serde_json::json!(false);
+            assert_eq!(
+                load_with_injected_environment(&write_json(name, &value))
+                    .expect_err(name)
+                    .code,
+                ErrorCode::NotVerified,
+                "{name}"
+            );
+        }
+
+        let mut wrong_endpoint = base.clone();
+        wrong_endpoint["runtime_test_mode"]["endpoint"] =
+            serde_json::json!("unix:///run/other.sock");
+        assert_eq!(
+            load_with_injected_environment(&write_json("endpoint", &wrong_endpoint))
+                .expect_err("endpoint")
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut bad_runtime = base.clone();
+        bad_runtime["runtime_test_mode"]["runtime"] = serde_json::json!("lxc");
+        assert_eq!(
+            load_with_injected_environment(&write_json("runtime", &bad_runtime))
+                .expect_err("runtime")
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut bad_daemon = base.clone();
+        bad_daemon["runtime_test_mode"]["daemon_id"] = serde_json::json!("bad id");
+        assert_eq!(
+            load_with_injected_environment(&write_json("daemon", &bad_daemon))
+                .expect_err("daemon")
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut bad_environment = base.clone();
+        bad_environment["runtime_test_mode"]["environment_id"] = serde_json::json!("");
+        assert_eq!(
+            load_with_injected_environment(&write_json("environment", &bad_environment))
+                .expect_err("environment")
+                .code,
+            ErrorCode::InvalidInput
+        );
+
+        let mut unknown_field = base;
+        unknown_field["runtime_test_mode"]["extra"] = serde_json::json!(true);
+        assert!(load_with_injected_environment(&write_json("unknown", &unknown_field)).is_err());
+
+        let legacy = write_json(
+            "legacy-cert.json",
+            &serde_json::json!({
+                "allow_real_execution": true,
+                "runtime_certification": {
+                    "runtime": "docker",
+                    "endpoint": endpoint(),
+                    "daemon_id": "daemon-abc",
+                    "acknowledge_disposable_environment": true
+                }
+            }),
+        );
+        assert!(
+            load_with_injected_environment(&legacy).is_err(),
+            "старое поле отклонено"
+        );
+    }
+
+    #[test]
+    fn runtime_test_mode_environment_must_match_actual_local_provider() {
+        let base = serde_json::json!({
+            "runtime_test_mode": test_mode_json(),
+            "profiles": profile_json()
+        });
+
+        // Инжектированная фактическая identity provider: совпадение проходит.
+        let matching = load_with_injected_environment(&write_json("provider-match", &base))
+            .expect("matching injected provider environment");
+        assert_eq!(
+            matching
+                .runtime_test_mode
+                .as_ref()
+                .map(|mode| mode.environment_id.as_str()),
+            Some(injected_environment_id().as_str())
+        );
+
+        // Синтаксически валидный, но чужой environment_id отклоняется.
+        let mut foreign = base.clone();
+        foreign["runtime_test_mode"]["environment_id"] = serde_json::json!("env-foreign-valid");
+        let injected_error =
+            load_with_injected_environment(&write_json("foreign-injected", &foreign))
+                .expect_err("valid but foreign environment");
+        assert_eq!(injected_error.code, ErrorCode::InvalidInput);
+        assert!(
+            injected_error
+                .message
+                .contains("фактическим локальным environment runtime provider"),
+            "{injected_error:?}"
+        );
+
+        // Shipped boundary: фактический host environment принимается, чужой —
+        // отклоняется (без вызова Docker/Podman CLI).
+        let actual = local_runtime_environment_id().expect("actual local provider environment");
+        assert_ne!(actual.as_str(), "env-foreign-valid");
+        let mut matching_host = base;
+        matching_host["runtime_test_mode"]["environment_id"] = serde_json::json!(actual.as_str());
+        let loaded = load_r8a_config(&write_json("host-env-match", &matching_host))
+            .expect("matching actual local environment");
+        assert_eq!(
+            loaded
+                .runtime_test_mode
+                .as_ref()
+                .map(|mode| mode.environment_id.as_str()),
+            Some(actual.as_str())
+        );
+        assert_eq!(
+            load_r8a_config(&write_json("host-env-foreign", &foreign))
+                .expect_err("foreign via shipped boundary")
+                .code,
+            ErrorCode::InvalidInput
+        );
     }
 
     #[test]
     fn root_profile_and_unknown_fields_fail_closed() {
-        let dir = temp_dir();
-        let path = dir.join("root.json");
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"profiles":[{{"id":"bad","image":"{IMAGE}","network":"none","cpu_millis":500,"memory_mb":512,"pids":64,"user":"0:0","mounts":[],"writable_root":true}}]}}"#
-            ),
-        )
-        .expect("write");
-        let error = load_r8a_config(&path).expect_err("root");
-        assert_eq!(error.code, ErrorCode::PermissionRequired);
+        let path = write_json(
+            "root.json",
+            &serde_json::json!({
+                "profiles": [{
+                    "id": "bad", "image": IMAGE, "network": "none", "cpu_millis": 500,
+                    "memory_mb": 512, "pids": 64, "user": "0:0", "mounts": [], "writable_root": true
+                }]
+            }),
+        );
+        assert_eq!(
+            load_r8a_config(&path).expect_err("root").code,
+            ErrorCode::PermissionRequired
+        );
 
-        let unknown = dir.join("unknown.json");
-        std::fs::write(&unknown, r#"{"unknown":1}"#).expect("write");
+        let unknown = write_json("unknown.json", &serde_json::json!({"unknown": 1}));
         assert!(load_r8a_config(&unknown).is_err());
 
-        let bad_permission = dir.join("perm.json");
-        std::fs::write(
-            &bad_permission,
-            r#"{"grants":[{"permission":"container.destroy","environment_id":"env-host"}]}"#,
-        )
-        .expect("write");
-        let error = load_r8a_config(&bad_permission).expect_err("permission");
-        assert_eq!(error.code, ErrorCode::Unsupported);
+        let bad_permission = write_json(
+            "perm.json",
+            &serde_json::json!({"grants":[{"permission":"container.destroy","environment_id":"env-host"}]}),
+        );
+        assert_eq!(
+            load_r8a_config(&bad_permission)
+                .expect_err("permission")
+                .code,
+            ErrorCode::Unsupported
+        );
     }
 }

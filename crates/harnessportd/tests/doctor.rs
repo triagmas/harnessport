@@ -47,7 +47,7 @@ async fn refresh_with_fake_runner_is_hermetic() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    harnessportd::refresh_inventory_with_runner(&state, fake.clone(), None)
+    harnessportd::refresh_inventory_with_runner(&state, fake.clone(), None, None)
         .await
         .expect("refresh");
     assert!(
@@ -70,6 +70,7 @@ async fn doctor_report_is_read_only_and_lists_platforms() {
         true,
         fake.clone(),
         Some(std::path::PathBuf::from("/run/podman/podman.sock")),
+        None,
     )
     .await
     .expect("doctor");
@@ -108,7 +109,7 @@ async fn daemon_startup_populates_inventory() {
     let fake = FakeCli {
         calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     };
-    harnessportd::refresh_inventory_with_runner(&state, fake, None)
+    harnessportd::refresh_inventory_with_runner(&state, fake, None, None)
         .await
         .expect("inventory");
     let snapshot = state.inventory_snapshot();
@@ -418,6 +419,7 @@ async fn doctor_on_windows_intercepts_wsl_exe() {
         true,
         fake.clone(),
         Some(std::path::PathBuf::from("/run/podman/podman.sock")),
+        None,
     )
     .await
     .expect("doctor");

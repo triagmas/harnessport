@@ -215,13 +215,15 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         }
     }
     if let Some(path) = r8a_config {
-        let (config, real) = harnessportd::load_r8a_config(&path)?;
+        let config = harnessportd::load_r8a_config(&path)?;
+        let test_mode = config.runtime_test_mode.is_some();
         state.set_r8a_config(config);
-        if real {
+        if test_mode {
             eprintln!(
-                "r8a: включено реальное исполнение согласованных планов (allow_real_execution=true); \
-                 каждая контейнерная мутация (create/stop/remove) исполняется только через \
-                 approve с точным plan_digest"
+                "r8a: включён ограниченный runtime_test_mode для disposable-тестов \
+                 (НЕ production certification; production default-deny сохранён); \
+                 перед каждой мутацией проверяются immutable plan/identity; каждая мутация \
+                 исполняется только через approve с точным plan_digest"
             );
         }
     }

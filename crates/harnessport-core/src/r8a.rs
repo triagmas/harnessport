@@ -70,6 +70,45 @@ impl RuntimeGrant {
     }
 }
 
+/// Режим исполнения, закреплённый в durable ownership и plan digest.
+/// Legacy-записи без поля читаются как `PlanOnly` и не допускаются к
+/// реальному исполнению без нового плана/approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Только план/fixture; реальный executor не допускается.
+    #[default]
+    PlanOnly,
+    /// Ограниченный operator test mode для disposable runtime-тестов
+    /// (НЕ production certification).
+    RuntimeTest,
+}
+
+impl ExecutionMode {
+    /// Стабильная строка для plan digest/ownership.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExecutionMode::PlanOnly => "plan_only",
+            ExecutionMode::RuntimeTest => "runtime_test",
+        }
+    }
+}
+
+/// Ограниченный operator test mode для будущих disposable runtime-тестов.
+/// Наличие daemon id и acknowledgement НЕ является сертификацией production
+/// runtime; production остаётся default-deny до фактической сертификации.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeTestMode {
+    /// Единственный environment, в котором разрешён этот test mode.
+    pub environment_id: EnvironmentId,
+    /// Тестируемый runtime.
+    pub runtime: RuntimeKind,
+    /// Закреплённый effective local endpoint.
+    pub endpoint: String,
+    /// Ожидаемый daemon id (проверяется перед каждой мутацией).
+    pub daemon_id: String,
+}
+
 /// Конфигурация R8a (operator-provided; из клиента не меняется).
 #[derive(Clone)]
 pub struct R8aConfig {
@@ -81,6 +120,11 @@ pub struct R8aConfig {
     pub profiles: Vec<ExecutionProfile>,
     /// Явные grants.
     pub grants: Vec<RuntimeGrant>,
+    /// Ограниченный disposable test mode; `None` — production default-deny.
+    pub runtime_test_mode: Option<RuntimeTestMode>,
+    /// Host runtime sockets (стандартные + effective env), недоступные для
+    /// bind mount в sandbox.
+    pub runtime_sockets: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for R8aConfig {
@@ -90,6 +134,8 @@ impl std::fmt::Debug for R8aConfig {
             .field("mount_policy", &self.mount_policy)
             .field("profiles", &self.profiles.len())
             .field("grants", &self.grants.len())
+            .field("runtime_test_mode", &self.runtime_test_mode.is_some())
+            .field("runtime_sockets", &self.runtime_sockets.len())
             .finish()
     }
 }
@@ -101,6 +147,8 @@ impl Default for R8aConfig {
             mount_policy: MountPolicy::default(),
             profiles: Vec::new(),
             grants: Vec::new(),
+            runtime_test_mode: None,
+            runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
         }
     }
 }
@@ -191,6 +239,12 @@ pub struct OwnedSandbox {
     pub profile_fingerprint: String,
     /// Task-scope.
     pub task_id: Option<String>,
+    /// Режим исполнения, закреплённый в ownership/digest (legacy = PlanOnly).
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    /// Daemon id, закреплённый в ownership/digest (только RuntimeTest).
+    #[serde(default)]
+    pub daemon_id: Option<String>,
     /// Владелец Core.
     pub owner_pid: u32,
     /// Владелец Core (время старта).
@@ -296,20 +350,48 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn plan_digest(
-    environment: &str,
-    endpoint: &str,
-    task: Option<&str>,
-    request_key: &str,
-    profile: &str,
-    plan: &ActionPlan,
-) -> String {
+struct PlanIdentity<'a> {
+    environment: &'a str,
+    endpoint: &'a str,
+    daemon_id: Option<&'a str>,
+    execution_mode: ExecutionMode,
+    task: Option<&'a str>,
+    request_key: &'a str,
+    profile_fingerprint: &'a str,
+}
+
+impl<'a> PlanIdentity<'a> {
+    fn from_sandbox(sandbox: &'a OwnedSandbox) -> Self {
+        Self {
+            environment: &sandbox.environment_id,
+            endpoint: &sandbox.endpoint,
+            daemon_id: sandbox.daemon_id.as_deref(),
+            execution_mode: sandbox.execution_mode,
+            task: sandbox.task_id.as_deref(),
+            request_key: &sandbox.request_key,
+            profile_fingerprint: &sandbox.profile_fingerprint,
+        }
+    }
+}
+
+fn plan_digest(identity: PlanIdentity<'_>, plan: &ActionPlan) -> String {
+    let PlanIdentity {
+        environment,
+        endpoint,
+        daemon_id,
+        execution_mode,
+        task,
+        request_key,
+        profile_fingerprint: profile,
+    } = identity;
     let mut hasher = Sha256::new();
     for value in [
         format!("{:?}", plan.kind).as_str(),
         format!("{:?}", plan.action).as_str(),
         environment,
         endpoint,
+        daemon_id.unwrap_or(""),
+        execution_mode.as_str(),
         task.unwrap_or(""),
         request_key,
         profile,
@@ -335,18 +417,17 @@ fn profile_fingerprint(profile: &ExecutionProfile, runtime: RuntimeKind) -> Stri
 }
 
 fn binder(plan: ActionPlan, endpoint: &str) -> Result<ActionPlan, PortError> {
-    if !harnessport_runtimes::is_local_endpoint(endpoint) {
-        return Err(PortError::unsupported(
-            "runtime endpoint должен быть локальным",
-        ));
-    }
+    let endpoint = match plan.kind {
+        RuntimeKind::Docker => harnessport_runtimes::validate_docker_endpoint(endpoint)?,
+        RuntimeKind::Podman => harnessport_runtimes::validate_podman_socket(endpoint)?,
+    };
     let mut argv = plan.argv.clone();
     let flag = if plan.kind == RuntimeKind::Docker {
         "-H"
     } else {
         "--url"
     };
-    argv.insert(1, endpoint.to_string());
+    argv.insert(1, endpoint);
     argv.insert(1, flag.to_string());
     Ok(ActionPlan { argv, ..plan })
 }
@@ -743,11 +824,43 @@ async fn create_sandbox(
             "нужен scoped grant sandbox.create",
         ));
     }
+    if let Some(task_id) = body.task_id.as_deref() {
+        if task_id.is_empty()
+            || task_id.len() > 128
+            || task_id.chars().any(|symbol| symbol.is_control())
+        {
+            return fail(PortError::invalid_input("task_id невалиден"));
+        }
+        let registry = state.registry.lock().expect("registry");
+        match registry.get_r7_task(task_id) {
+            Ok(Some(record)) => {
+                if record.task.session_ref.installation.environment_id != environment {
+                    return fail(PortError::invalid_input(
+                        "task_id не принадлежит environment sandbox",
+                    ));
+                }
+            }
+            Ok(None) => {
+                return fail(PortError::new(
+                    ErrorCode::NotFound,
+                    "task_id не найден в Task Registry",
+                ));
+            }
+            Err(error) => {
+                return fail(PortError::new(
+                    ErrorCode::EngineError,
+                    format!("Task Registry недоступен: {error}"),
+                ));
+            }
+        }
+    }
     let profile = match config.profile(&body.profile_id) {
         Ok(profile) => profile,
         Err(error) => return fail(error),
     };
-    if let Err(error) = profile.validate(&config.mount_policy) {
+    if let Err(error) =
+        profile.validate_with_runtime_sockets(&config.mount_policy, &config.runtime_sockets)
+    {
         return fail(error);
     }
     if profile.mounts.iter().any(|mount| !mount.read_only)
@@ -767,6 +880,19 @@ async fn create_sandbox(
         Err(error) => return fail(error),
     };
     let fingerprint = profile_fingerprint(&profile, runtime);
+    let (execution_mode, daemon_id) = match &config.runtime_test_mode {
+        Some(test_mode)
+            if test_mode.environment_id == environment
+                && test_mode.runtime == runtime
+                && test_mode.endpoint == endpoint =>
+        {
+            (
+                ExecutionMode::RuntimeTest,
+                Some(test_mode.daemon_id.clone()),
+            )
+        }
+        _ => (ExecutionMode::PlanOnly, None),
+    };
     let id = format!("sbx-{}", fnv1a(&body.request_key));
     let mut plan = ActionPlan {
         kind: runtime,
@@ -786,11 +912,15 @@ async fn create_sandbox(
         Err(error) => return fail(error),
     };
     let digest = plan_digest(
-        environment.as_str(),
-        &endpoint,
-        body.task_id.as_deref(),
-        &body.request_key,
-        &fingerprint,
+        PlanIdentity {
+            environment: environment.as_str(),
+            endpoint: &endpoint,
+            daemon_id: daemon_id.as_deref(),
+            execution_mode,
+            task: body.task_id.as_deref(),
+            request_key: &body.request_key,
+            profile_fingerprint: &fingerprint,
+        },
         &plan,
     );
     let sandbox = OwnedSandbox {
@@ -803,6 +933,8 @@ async fn create_sandbox(
         endpoint: endpoint.clone(),
         profile_fingerprint: fingerprint.clone(),
         task_id: body.task_id.clone(),
+        execution_mode,
+        daemon_id: daemon_id.clone(),
         owner_pid: std::process::id(),
         owner_start: owner_start(),
         state: SandboxState::Planned,
@@ -832,6 +964,8 @@ async fn create_sandbox(
                     && existing.profile_fingerprint == fingerprint
                     && existing.task_id == body.task_id
                     && existing.runtime == format!("{runtime:?}").to_lowercase()
+                    && existing.execution_mode == execution_mode
+                    && existing.daemon_id == daemon_id
                 {
                     return Json(json!({
                         "sandbox": existing.clone(),
@@ -945,11 +1079,7 @@ async fn stop_sandbox(
             Ok(plan) => Json(json!({
                         "plan": plan,
                         "plan_digest": plan_digest(
-                &sandbox.environment_id,
-                &sandbox.endpoint,
-                sandbox.task_id.as_deref(),
-                &sandbox.request_key,
-                &sandbox.profile_fingerprint,
+                PlanIdentity::from_sandbox(&sandbox),
                 &plan,
             ),
                         "approval_required": true,
@@ -1058,11 +1188,7 @@ async fn remove_sandbox(
             Ok(plan) => Json(json!({
                         "plan": plan,
                         "plan_digest": plan_digest(
-                &sandbox.environment_id,
-                &sandbox.endpoint,
-                sandbox.task_id.as_deref(),
-                &sandbox.request_key,
-                &sandbox.profile_fingerprint,
+                PlanIdentity::from_sandbox(&sandbox),
                 &plan,
             ),
                         "approval_required": true,
@@ -1124,13 +1250,12 @@ async fn approve_sandbox(
     if let Err(error) = policy_allows(&config, &sandbox, action) {
         return fail(error);
     }
-    if config.executor.requires_runtime() {
-        // Реальное исполнение заблокировано до сертификации runtime: никаких
-        // вызовов процесса, независимо от наличия CLI в PATH.
-        return fail(PortError::new(
-            ErrorCode::NotVerified,
-            "реальное исполнение заблокировано до сертификации runtime",
-        ));
+    let runtime = match parse_runtime(&sandbox.runtime) {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(error),
+    };
+    if let Err(error) = real_execution_gate(&config, &sandbox, runtime) {
+        return fail(error);
     }
     // Атомарный claim: ровно один approve переводит запись в Executing.
     let previous_state = {
@@ -1185,14 +1310,7 @@ async fn approve_sandbox(
             }
         }
     };
-    let digest = plan_digest(
-        &sandbox.environment_id,
-        &sandbox.endpoint,
-        sandbox.task_id.as_deref(),
-        &sandbox.request_key,
-        &sandbox.profile_fingerprint,
-        &plan,
-    );
+    let digest = plan_digest(PlanIdentity::from_sandbox(&sandbox), &plan);
     let plan_matches = match action {
         "create" => sandbox.plan_digest.as_deref() == Some(digest.as_str()),
         _ => true,
@@ -1222,6 +1340,15 @@ async fn approve_sandbox(
                 })),
             )
                 .into_response();
+        }
+        Err(error) if error.code == ErrorCode::NotVerified => {
+            // Доказанный отказ сертифицированного/тестового исполнителя до
+            // dispatch (валидация плана или identity): мутация не выполнялась,
+            // ownership возвращается к предыдущему состоянию; нужен новый план.
+            if let Err(save_error) = set_state(&state, &id, previous_state) {
+                return fail(save_error);
+            }
+            return fail(error);
         }
         Err(error) => {
             // Неоднозначный исход: не откатываем и не повторяем; запись
@@ -1271,14 +1398,11 @@ async fn approve_sandbox(
                 }
             }
             let config = state.r8a_config.lock().expect("r8a config").clone();
-            if config.executor.requires_runtime() {
-                if let Err(error) = set_state(&state, &id, SandboxState::Created) {
-                    return fail(error);
+            if let Err(error) = real_execution_gate(&config, &updated, runtime) {
+                if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                    return fail(save_error);
                 }
-                return fail(PortError::new(
-                    ErrorCode::NotVerified,
-                    "реальное исполнение заблокировано до сертификации runtime",
-                ));
+                return fail(error);
             }
             if let Err(error) = policy_allows(&config, &updated, "create") {
                 if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
@@ -1351,6 +1475,14 @@ async fn approve_sandbox(
                     )
                         .into_response()
                 }
+                Err(error) if error.code == ErrorCode::NotVerified => {
+                    // Отказ до dispatch (start не запускался): контейнер остаётся
+                    // созданным, ownership сохраняется как created; новый план/approval.
+                    if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                        return fail(save_error);
+                    }
+                    fail(error)
+                }
                 Err(error) => {
                     // Неопределённый исход start: сохраняем Interrupted и ID.
                     if let Err(save_error) = set_state(&state, &id, SandboxState::Interrupted) {
@@ -1399,6 +1531,77 @@ async fn approve_sandbox(
     }
 }
 
+/// Production default-deny: реальное исполнение не разрешается сертификацией
+/// конфига. Допускается только явный ограниченный test mode для disposable
+/// runtime-тестов, и только если immutable identity (runtime/environment/
+/// endpoint/daemon id/execution mode) совпадает с durable ownership и plan
+/// digest. Legacy-записи без identity (PlanOnly/None) требуют нового плана и
+/// approval. Наличие daemon id/ack — не доказательство сертификации.
+fn real_execution_gate(
+    config: &R8aConfig,
+    sandbox: &OwnedSandbox,
+    runtime: RuntimeKind,
+) -> Result<(), PortError> {
+    if !config.executor.requires_runtime() {
+        return Ok(());
+    }
+    let Some(test_mode) = &config.runtime_test_mode else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "production runtime certification не выполнена: реальное исполнение заблокировано (допустим только ограниченный runtime_test_mode)",
+        ));
+    };
+    let Ok(environment) = EnvironmentId::new(&sandbox.environment_id) else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "ownership environment_id невалиден",
+        ));
+    };
+    if sandbox.execution_mode != ExecutionMode::RuntimeTest {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "ownership без runtime_test identity (legacy/plan_only): нужен новый план и approval",
+        ));
+    }
+    let Some(daemon_id) = sandbox.daemon_id.as_deref() else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "ownership без закреплённого daemon_id: нужен новый план и approval",
+        ));
+    };
+    if test_mode.environment_id != environment
+        || test_mode.runtime != runtime
+        || test_mode.endpoint != sandbox.endpoint
+        || test_mode.daemon_id != daemon_id
+    {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "immutable runtime identity изменилась (environment/runtime/endpoint/daemon_id/mode): нужен новый план и approval",
+        ));
+    }
+    // Для requires_runtime=true identity обязательна: None (например,
+    // OperatorExecutor или иной executor без закреплённой identity) не
+    // допускается до dispatch. Executor обязан предъявить ту же identity,
+    // что ownership/test mode: подмена executor A → B не должна доходить до
+    // dispatch и мутировать daemon B.
+    let Some(executor_identity) = config.executor.runtime_execution_identity() else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "executor без закреплённой runtime_execution_identity: нужен новый план и approval",
+        ));
+    };
+    if executor_identity.runtime != runtime
+        || executor_identity.endpoint != sandbox.endpoint
+        || executor_identity.daemon_id != daemon_id
+    {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "executor identity не совпадает с ownership/test mode: нужен новый план и approval",
+        ));
+    }
+    Ok(())
+}
+
 fn policy_allows(
     config: &R8aConfig,
     sandbox: &OwnedSandbox,
@@ -1435,7 +1638,7 @@ fn policy_allows(
         )));
     }
     let profile = config.profile(&sandbox.profile_id)?;
-    profile.validate(&config.mount_policy)?;
+    profile.validate_with_runtime_sockets(&config.mount_policy, &config.runtime_sockets)?;
     let runtime = parse_runtime(&sandbox.runtime)?;
     if profile_fingerprint(&profile, runtime) != sandbox.profile_fingerprint {
         return Err(PortError::new(
@@ -1616,6 +1819,183 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
     }
 
+    struct RuntimeExecutor;
+
+    #[async_trait::async_trait]
+    impl ContainerExecutor for RuntimeExecutor {
+        fn requires_runtime(&self) -> bool {
+            true
+        }
+
+        fn runtime_execution_identity(
+            &self,
+        ) -> Option<harnessport_runtimes::RuntimeExecutionIdentity> {
+            Some(harnessport_runtimes::RuntimeExecutionIdentity {
+                runtime: RuntimeKind::Docker,
+                endpoint: "unix:///var/run/docker.sock".to_string(),
+                daemon_id: "daemon-A".to_string(),
+            })
+        }
+
+        async fn execute(&self, _plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+            Err(PortError::new(ErrorCode::NotVerified, "test executor"))
+        }
+    }
+
+    struct IdentitylessRuntimeExecutor;
+
+    #[async_trait::async_trait]
+    impl ContainerExecutor for IdentitylessRuntimeExecutor {
+        fn requires_runtime(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, _plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+            Err(PortError::new(
+                ErrorCode::NotVerified,
+                "identityless test executor",
+            ))
+        }
+    }
+
+    fn test_sandbox() -> OwnedSandbox {
+        OwnedSandbox {
+            id: "sbx-test".to_string(),
+            runtime: "docker".to_string(),
+            container_id: None,
+            request_key: "req-test".to_string(),
+            profile_id: "sandbox-basic".to_string(),
+            environment_id: "env-host".to_string(),
+            endpoint: "unix:///var/run/docker.sock".to_string(),
+            profile_fingerprint: "0".repeat(64),
+            task_id: None,
+            execution_mode: ExecutionMode::RuntimeTest,
+            daemon_id: Some("daemon-A".to_string()),
+            owner_pid: std::process::id(),
+            owner_start: 1,
+            state: SandboxState::Planned,
+            plan: None,
+            plan_digest: None,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn real_execution_gate_default_denies_and_requires_immutable_test_identity() {
+        let sandbox = test_sandbox();
+        let default = R8aConfig::default();
+        real_execution_gate(&default, &sandbox, RuntimeKind::Docker).expect("fixture executor");
+
+        // Production default-deny: даже при полном test identity на записи,
+        // без явного operator test mode реальный executor запрещён.
+        let mut test_mode = default.clone();
+        test_mode.executor = Arc::new(RuntimeExecutor);
+        let error = real_execution_gate(&test_mode, &sandbox, RuntimeKind::Docker)
+            .expect_err("production default deny");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+
+        test_mode.runtime_test_mode = Some(RuntimeTestMode {
+            environment_id: EnvironmentId::new("env-host").expect("env"),
+            runtime: RuntimeKind::Podman,
+            endpoint: "unix:///run/user/1000/podman/podman.sock".to_string(),
+            daemon_id: "daemon-A".to_string(),
+        });
+        assert_eq!(
+            real_execution_gate(&test_mode, &sandbox, RuntimeKind::Docker)
+                .expect_err("wrong runtime")
+                .code,
+            ErrorCode::NotVerified
+        );
+
+        test_mode.runtime_test_mode = Some(RuntimeTestMode {
+            environment_id: EnvironmentId::new("env-host").expect("env"),
+            runtime: RuntimeKind::Docker,
+            endpoint: "unix:///var/run/docker.sock".to_string(),
+            daemon_id: "daemon-A".to_string(),
+        });
+        real_execution_gate(&test_mode, &sandbox, RuntimeKind::Docker).expect("test mode");
+
+        // requires_runtime=true с identity None (OperatorExecutor и подобные)
+        // не допускается даже при точном совпадении test mode и ownership.
+        let mut identityless = test_mode.clone();
+        identityless.executor = Arc::new(IdentitylessRuntimeExecutor);
+        let error = real_execution_gate(&identityless, &sandbox, RuntimeKind::Docker)
+            .expect_err("missing executor identity");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert!(
+            error.message.contains("runtime_execution_identity"),
+            "{error:?}"
+        );
+
+        // Test mode ограничен одним environment: другой environment в
+        // ownership/запросе не проходит даже при совпадении runtime/endpoint.
+        let mut foreign_env = sandbox.clone();
+        foreign_env.environment_id = "env-other".to_string();
+        assert_eq!(
+            real_execution_gate(&test_mode, &foreign_env, RuntimeKind::Docker)
+                .expect_err("foreign environment")
+                .code,
+            ErrorCode::NotVerified
+        );
+
+        // Legacy/plan-only запись без identity не переходит к реальному
+        // исполнению даже при включённом test mode — нужен новый план.
+        let mut legacy = sandbox.clone();
+        legacy.execution_mode = ExecutionMode::PlanOnly;
+        legacy.daemon_id = None;
+        assert_eq!(
+            real_execution_gate(&test_mode, &legacy, RuntimeKind::Docker)
+                .expect_err("legacy")
+                .code,
+            ErrorCode::NotVerified
+        );
+
+        // Смена daemon id (A → B) на том же endpoint ломает совпадение с
+        // durable ownership: нужен новый план.
+        let mut switched_daemon = sandbox.clone();
+        switched_daemon.daemon_id = Some("daemon-B".to_string());
+        assert_eq!(
+            real_execution_gate(&test_mode, &switched_daemon, RuntimeKind::Docker)
+                .expect_err("daemon switched")
+                .code,
+            ErrorCode::NotVerified
+        );
+
+        // Смена endpoint в ownership без нового плана также запрещена.
+        let mut switched_endpoint = sandbox.clone();
+        switched_endpoint.endpoint = "unix:///run/other.sock".to_string();
+        assert_eq!(
+            real_execution_gate(&test_mode, &switched_endpoint, RuntimeKind::Docker)
+                .expect_err("endpoint switched")
+                .code,
+            ErrorCode::NotVerified
+        );
+
+        // Невалидный environment в ownership отклоняется.
+        let mut bad_env = sandbox;
+        bad_env.environment_id = String::new();
+        assert_eq!(
+            real_execution_gate(&test_mode, &bad_env, RuntimeKind::Docker)
+                .expect_err("bad env")
+                .code,
+            ErrorCode::NotVerified
+        );
+    }
+
+    #[test]
+    fn legacy_owned_sandbox_json_loads_as_plan_only_without_identity() {
+        let legacy = r#"{
+            "id":"sbx-legacy","runtime":"docker","container_id":"ctr1",
+            "request_key":"req","profile_id":"sandbox-basic","environment_id":"env-host",
+            "endpoint":"unix:///var/run/docker.sock","profile_fingerprint":"00",
+            "task_id":null,"owner_pid":1,"owner_start":1,"state":"running",
+            "plan":null,"plan_digest":null,"created_at_ms":1
+        }"#;
+        let sandbox: OwnedSandbox = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(sandbox.execution_mode, ExecutionMode::PlanOnly);
+        assert_eq!(sandbox.daemon_id, None);
+    }
+
     #[test]
     fn state_restart_marks_executing_as_interrupted() {
         let directory = std::env::temp_dir().join(format!(
@@ -1635,6 +2015,8 @@ mod tests {
             endpoint: "unix:///var/run/docker.sock".to_string(),
             profile_fingerprint: "0".repeat(64),
             task_id: None,
+            execution_mode: ExecutionMode::PlanOnly,
+            daemon_id: None,
             owner_pid: 999_999,
             owner_start: 1,
             state: SandboxState::Executing,
@@ -1701,6 +2083,8 @@ mod tests {
                 "ghcr.io/acme/sandbox@sha256:{}",
                 "a".repeat(64)
             ))],
+            runtime_test_mode: None,
+            runtime_sockets: harnessport_runtimes::default_runtime_socket_paths(),
             grants: vec![RuntimeGrant {
                 permission: "sandbox.create".to_string(),
                 environment_id: environment.clone(),
@@ -1775,6 +2159,8 @@ mod tests {
                 endpoint: "unix:///var/run/docker.sock".to_string(),
                 profile_fingerprint: "0".repeat(64),
                 task_id: None,
+                execution_mode: ExecutionMode::PlanOnly,
+                daemon_id: None,
                 owner_pid: 999_999,
                 owner_start: 1,
                 state: SandboxState::Running,
