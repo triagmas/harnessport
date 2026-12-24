@@ -1579,19 +1579,25 @@ fn real_execution_gate(
             "immutable runtime identity изменилась (environment/runtime/endpoint/daemon_id/mode): нужен новый план и approval",
         ));
     }
-    // Executor обязан предъявить ту же identity, что ownership/test mode:
-    // подмена executor A → B при неизменном operator config не должна
-    // доходить до dispatch и мутировать daemon B.
-    if let Some(executor_identity) = config.executor.runtime_execution_identity() {
-        if executor_identity.runtime != runtime
-            || executor_identity.endpoint != sandbox.endpoint
-            || executor_identity.daemon_id != daemon_id
-        {
-            return Err(PortError::new(
-                ErrorCode::NotVerified,
-                "executor identity не совпадает с ownership/test mode: нужен новый план и approval",
-            ));
-        }
+    // Для requires_runtime=true identity обязательна: None (например,
+    // OperatorExecutor или иной executor без закреплённой identity) не
+    // допускается до dispatch. Executor обязан предъявить ту же identity,
+    // что ownership/test mode: подмена executor A → B не должна доходить до
+    // dispatch и мутировать daemon B.
+    let Some(executor_identity) = config.executor.runtime_execution_identity() else {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "executor без закреплённой runtime_execution_identity: нужен новый план и approval",
+        ));
+    };
+    if executor_identity.runtime != runtime
+        || executor_identity.endpoint != sandbox.endpoint
+        || executor_identity.daemon_id != daemon_id
+    {
+        return Err(PortError::new(
+            ErrorCode::NotVerified,
+            "executor identity не совпадает с ownership/test mode: нужен новый план и approval",
+        ));
     }
     Ok(())
 }
@@ -1821,8 +1827,34 @@ mod tests {
             true
         }
 
+        fn runtime_execution_identity(
+            &self,
+        ) -> Option<harnessport_runtimes::RuntimeExecutionIdentity> {
+            Some(harnessport_runtimes::RuntimeExecutionIdentity {
+                runtime: RuntimeKind::Docker,
+                endpoint: "unix:///var/run/docker.sock".to_string(),
+                daemon_id: "daemon-A".to_string(),
+            })
+        }
+
         async fn execute(&self, _plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
             Err(PortError::new(ErrorCode::NotVerified, "test executor"))
+        }
+    }
+
+    struct IdentitylessRuntimeExecutor;
+
+    #[async_trait::async_trait]
+    impl ContainerExecutor for IdentitylessRuntimeExecutor {
+        fn requires_runtime(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, _plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
+            Err(PortError::new(
+                ErrorCode::NotVerified,
+                "identityless test executor",
+            ))
         }
     }
 
@@ -1882,6 +1914,18 @@ mod tests {
             daemon_id: "daemon-A".to_string(),
         });
         real_execution_gate(&test_mode, &sandbox, RuntimeKind::Docker).expect("test mode");
+
+        // requires_runtime=true с identity None (OperatorExecutor и подобные)
+        // не допускается даже при точном совпадении test mode и ownership.
+        let mut identityless = test_mode.clone();
+        identityless.executor = Arc::new(IdentitylessRuntimeExecutor);
+        let error = real_execution_gate(&identityless, &sandbox, RuntimeKind::Docker)
+            .expect_err("missing executor identity");
+        assert_eq!(error.code, ErrorCode::NotVerified);
+        assert!(
+            error.message.contains("runtime_execution_identity"),
+            "{error:?}"
+        );
 
         // Test mode ограничен одним environment: другой environment в
         // ownership/запросе не проходит даже при совпадении runtime/endpoint.

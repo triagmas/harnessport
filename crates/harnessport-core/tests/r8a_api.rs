@@ -17,7 +17,7 @@ use harnessport_protocol::identity::{
 use harnessport_protocol::task::{TASK_ACCEPTED, TaskRecord, TaskRef};
 use harnessport_runtimes::{
     ActionOutcome, ActionPlan, CertifiedRuntimeExecutor, ContainerCandidate, ContainerExecutor,
-    ContainerState, Control, Origin, PlanAction, RuntimeInventory, RuntimeKind,
+    ContainerState, Control, OperatorExecutor, Origin, PlanAction, RuntimeInventory, RuntimeKind,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2063,4 +2063,84 @@ async fn r8a_executor_switch_a_to_b_between_create_and_start_has_no_b_mutation()
             .iter()
             .any(|command| command == "start")
     );
+}
+
+fn identityless_operator_config(
+    endpoint: &str,
+    daemon_id: &str,
+    runner: ScriptedRunner,
+) -> R8aConfig {
+    let executor: Arc<dyn ContainerExecutor> = Arc::new(OperatorExecutor::new(runner));
+    test_config(executor, Some(test_mode(endpoint, daemon_id)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_identityless_real_executor_before_approve_rejected_zero_calls_ownership_planned() {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let (id, digest) =
+        create_planned(fixture.address, &fixture.token, "req-identityless-before").await;
+
+    // Подмена на публичный OperatorExecutor: requires_runtime=true, но
+    // runtime_execution_identity = None при точном совпадении test mode.
+    let identityless_runner = ScriptedRunner::new("daemon-A");
+    fixture.state.set_r8a_config(identityless_operator_config(
+        &endpoint,
+        "daemon-A",
+        identityless_runner.clone(),
+    ));
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert!(
+        identityless_runner.calls.lock().expect("calls").is_empty(),
+        "zero runtime calls для executor без identity"
+    );
+    assert!(identityless_runner.mutation_commands().is_empty());
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Planned,
+        "ownership сохранён как Planned"
+    );
+    assert!(fixture.runner_a.mutation_commands().is_empty());
+    assert!(fixture.runner_b.mutation_commands().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_identityless_real_executor_between_create_and_start_rejected_zero_calls_ownership_created()
+ {
+    let dir = TempDir::new();
+    let fixture = setup_two_daemon_fixture(&dir.0).await;
+    let endpoint = harnessport_runtimes::local_endpoint(RuntimeKind::Docker).expect("endpoint");
+    let (id, digest) =
+        create_planned(fixture.address, &fixture.token, "req-identityless-mid").await;
+
+    let identityless_runner = ScriptedRunner::new("daemon-A");
+    let config_identityless =
+        identityless_operator_config(&endpoint, "daemon-A", identityless_runner.clone());
+    let state_hook = fixture.state.clone();
+    fixture.runner_a.set_after_create_hook(move || {
+        state_hook.set_r8a_config(config_identityless.clone());
+    });
+    let response = approve_sandbox(fixture.address, &fixture.token, &id, &digest).await;
+    assert!(response.starts_with("HTTP/1.1 501"), "{response}");
+    assert!(
+        identityless_runner.calls.lock().expect("calls").is_empty(),
+        "start не дошёл до identity-less executor: zero runtime calls"
+    );
+    assert!(identityless_runner.mutation_commands().is_empty());
+    assert_eq!(
+        fixture.state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Created,
+        "create выполнен A, ownership сохранён как Created"
+    );
+    assert_eq!(fixture.runner_a.mutation_commands(), vec!["create"]);
+    assert!(
+        !fixture
+            .runner_a
+            .commands()
+            .iter()
+            .any(|command| command == "start")
+    );
+    assert!(fixture.runner_b.mutation_commands().is_empty());
 }
