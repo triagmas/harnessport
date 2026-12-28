@@ -1,0 +1,23 @@
+T3 result: FAIL / BLOCKED at mandatory pre-dockerd isolation preflight (no API cycle run)
+plan_commit: 6b2fe256b168b1514e136fde9018ac4ab1ffd51c
+build_sha: 2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1
+build_rc: 0 (offline locked release, 47.64s)
+harnessportd_sha256: 40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff
+run_id: t3-docker-2026-12-24-01
+
+First failed preflight checks (before docker.service; dockerd never started):
+- 9p automount active: /mnt/c /mnt/d /mnt/e /mnt/f /mnt/g /mnt/h /mnt/i (9p drvfs) and /mnt/wslg present.
+- WSL interop active: /proc/sys/fs/binfmt_misc/WSLInterop present; /run/WSL has 1_interop, 2_interop, 418_interop sockets.
+- /etc/wsl.conf has only [boot] systemd=true (no automount/interop disable).
+- Runtime service baseline not clean: containerd.service active/enabled, /usr/bin/containerd PID 263; /var/lib/docker pre-existed (Dec 23) with engine-id and directories, containers empty.
+
+Not executed: docker.service/docker.socket start, dockerd, image pull, harnessportd start, any API request (0 HTTP), sandbox create/approve/start/verify/stop/remove, container/image/network/volume creation.
+Rollback: no test resources to remove; terminated r8a-runtime last (rc 0); r8a-runtime Stopped; VHDX size 2327838720 both before/after; F: free 41976524800 bytes; no WSL isolation fixes applied; no deletions inside distro; no package installs; no source/docs changes.
+Preserved F: artifacts measured by du: build worktree 238025662 bytes + LOGDIR 8632730 bytes = 246658392 bytes (within 4 GiB cap); F: free after rollback 41976524800 bytes (baseline 42116546560). All logs under LOGDIR.
+Issue #18: OPEN. Windows: BLOCKED. T4-T5/R8b/R9: NOT STARTED. Production certification: NOT CLAIMED.
+
+## Audit correction (post-run review)
+- Disk-budget monitoring gap: the release build was launched as a single cargo command without a concurrent watchdog. df -B1 /mnt/f was sampled before build (42116546560 free) and only after build/termination (41869684736 after build; 41976524800 after rollback). No peak usage, no periodic free-space/VHDX sampling and no automatic kill-on-budget-breach occurred during the build or WSL startup.
+- The post-run artifact measurement (246658392 bytes) proves only final retained size, not peak or compliance throughout the build; "free floor 4 GiB throughout / new bytes <=4 GiB during build" was therefore NOT demonstrated by this run.
+- The distro/API disk checks were not exercised because the run stopped at isolation preflight; VHDX size was recorded only before/after (2327838720 bytes both), not continuously.
+- Next permitted T3 run precondition: run each bounded build/pull/action under an external F:-only watchdog (pre-check floors; sample /mnt/f free bytes and VHDX size at least each second in F: logs; on breach or loss of monitoring, terminate only the T3-owned process group, wait, then ordered rollback; record peak); missing monitor = do not start.

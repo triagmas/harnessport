@@ -1,0 +1,36 @@
+start_utc=2026-12-24T07:44:11Z
+main_head=6b2fe256b168b1514e136fde9018ac4ab1ffd51c
+main_branch=master
+main_status:
+## master...origin/master
+ M .gitignore
+worktrees:
+/mnt/f/_Project/DSH WSL                                                   6b2fe25 [master]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r1-core-contracts    a61fee9 [impl/r1-core-contracts]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r2-environment-layer fab0adf [impl/r2-environment-layer]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r3-dsh-adapter       b7d61d8 [impl/r3-dsh-adapter]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r4-pi-adapter        ae87589 [impl/r4-pi-adapter]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r5-opencode-codex    be6db44 [impl/r5-opencode-codex]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r6-live-attach       83dde9e [impl/r6-live-attach]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r7-backend-api       7843133 [impl/r7-backend-api]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-gate-35a6ae7     35a6ae7 (detached HEAD)
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-local-containers 7c34975 [impl/r8a-local-containers]
+/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-runtime          62ec64e [impl/r8a-runtime]
+stash:
+stash@{0}: On master: local .gitignore before ff to origin/master
+build_sha=2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1
+docs_head=6b2fe256b168b1514e136fde9018ac4ab1ffd51c
+diff_M_to_docs_head:
+README.md
+ROADMAP.md
+docs/reviews/2026-12-23-r8a-t2-evidence.md
+docs/superpowers/plans/2026-12-24-r8a-t3-docker-runtime.md
+df_f:
+Filesystem        1B-blocks         Used   Available Use% Mounted on
+F:\            960178941952 918062395392 42116546560  96% /mnt/f
+uname:
+Linux SeibonPC 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 GNU/Linux
+toolchains:
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+v22.23.5
