@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 27 new synthetic regressions for review 8139982957 findings (including bounded guest restart) |
+| `test_r8a_t3_closure1.py` | 28 new synthetic regressions for review 8139982957 findings (including bounded guest restart) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -66,10 +66,13 @@ mock helpers and processes.
   during the stopped interval. The original guest baseline is retained, so
   cumulative guest growth after ready→stopped→ready is measured against the
   first ready snapshot. Ready returning true after an observed stopped sample
-  completes the transition; timeout, marker disappearance/mutation, invalid
-  marker, excess restart count, stale metrics, or ready=false after completion
-  (without a new declared transition) fail closed as monitoring errors. After
-  completion the stale marker cannot authorize a later unannounced stop.
+  completes the transition **only if the deadline has not passed**; the
+  deadline is checked before recovery, so a late ready sample after timeout is
+  a fail-closed timeout (not success). Timeout, marker disappearance/mutation,
+  invalid marker, excess restart count, stale metrics, or ready=false after
+  completion (without a new declared transition) fail closed as monitoring
+  errors. After completion the stale marker cannot authorize a later
+  unannounced stop.
 - **Final distro termination exception:** the rollback hook writes
   `--guest-stop-marker` only before the final terminate step; only then may a
   fresh ready=false be accepted for that last step. Restart and final-stop
@@ -203,16 +206,17 @@ metrics and hashes, not walked each sample.
 ## Synthetic test evidence (Closure #1)
 
 Run on F:-only mocks: `python3 -m unittest test_f_only_watchdog.py
-test_r8a_t3_closure1.py -v` → **35 tests, OK**, 19.347 s (verbose names in the
+test_r8a_t3_closure1.py -v` → **36 tests, OK**, 20.354 s (verbose names in the
 log). Full log retained at `/mnt/f/_tmp/closure1-all-tests.log` and in
 `docs/reviews/2026-12-28-r8a-t3a-closure1-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (including `closure1-*`).
-This covers original 8 plus 27 regressions: event exception, blocked writer,
+This covers original 8 plus 28 regressions: event exception, blocked writer,
 post-Popen hook exception, pre-Popen cancellation, escaped/detached launcher,
 stop hook nonzero/timeout, monitoring during stop and rollback hooks, guest
 floor/growth/monitor loss, bounded R2 guest restart ready→stopped→ready with
-host monitoring active and baseline preserved, restart timeout/unannounced
-loss/runner marker declaration, single-guard cumulative stage baseline, hook
+host monitoring active and baseline preserved, late readiness after deadline
+fails closed, restart timeout/unannounced loss/runner marker declaration,
+single-guard cumulative stage baseline, hook
 ownership (PID/starttime/cmdline/scope), stop/cleanup separation, fail-closed
 cleanup on uncertain stop/ownership, stage timeout residual, supervisor
 heartbeat loss/emergency/no-restart/residual reporting, and guest-monitor

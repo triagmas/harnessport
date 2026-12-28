@@ -1705,7 +1705,13 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 if not guest_ready:
                                     rs["saw_unready"] = True
                                     rs["transition_ready_false_samples"] = int(rs.get("transition_ready_false_samples", 0)) + 1
-                                if guest_ready and rs["saw_unready"]:
+                                deadline_exceeded = rs["deadline_mono"] is not None and now > float(rs["deadline_mono"])
+                                # Deadline is enforced BEFORE accepting recovery: a
+                                # ready sample that arrives after the declared window
+                                # is late recovery (timeout), not success.
+                                if deadline_exceeded and (rs["saw_unready"] or not guest_ready):
+                                    failure_msg = "guest_restart_timeout"
+                                elif guest_ready and rs["saw_unready"]:
                                     rs["state"] = "completed"
                                     rs["completed_mono"] = now
                                     restart_events.append(("guest_restart_completed", {
@@ -1713,15 +1719,13 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                         "count": rs["count"],
                                         "duration_ms": round((now - float(rs.get("started_mono") or now)) * 1000.0, 3),
                                     }))
-                                elif guest_ready and not rs["saw_unready"] and rs["deadline_mono"] is not None and now > float(rs["deadline_mono"]):
+                                elif guest_ready and not rs["saw_unready"] and deadline_exceeded:
                                     # Declared window elapsed while the guest remained ready
                                     # throughout (restart not exercised); close the marker window
                                     # so it cannot permit a later unannounced stop.
                                     rs["state"] = "completed"
                                     rs["completed_mono"] = now
                                     restart_events.append(("guest_restart_closed_unused", {"request_id": rid}))
-                                elif (not guest_ready) and rs["deadline_mono"] is not None and now > float(rs["deadline_mono"]):
-                                    failure_msg = "guest_restart_timeout"
                                 if rs["state"] == "in_progress" and not guest_ready:
                                     restart_permits_unready = True
                     unready_allowed = guest_stopping or restart_permits_unready

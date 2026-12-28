@@ -782,6 +782,39 @@ class WatchdogClosure1Tests(ClosureBase):
         self.assert_child_stopped()
         self.assert_inproc_stopped()
 
+    def test_guest_restart_late_readiness_fails_closed(self):
+        metrics = self.run_dir / "guest-restart-late-metrics.json"
+        marker = self.run_dir / "guest-restart-late.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        # Interval 300 ms > timeout 150 ms: after the transition starts with an
+        # unready sample, the next sample is ready=true but after the deadline.
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            guest_metrics=metrics, require_guest=True,
+            interval_ms=300, max_gap_ms=600,
+            extra=self.restart_extra(marker, timeout_ms=150),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_restart_marker(marker, "late-restart")
+        self.write_metrics(metrics, False)
+        events = self.logs / "events.jsonl"
+        self.assertTrue(wait_for(lambda: events.exists() and '"event":"guest_restart_started"' in events.read_text(encoding="utf-8"), timeout=8), "restart transition did not start")
+        # Provide ready=true promptly, but the monitor's next sample occurs
+        # only after the 150 ms deadline.  This must still fail closed.
+        stop_flag, th = self.start_metric_updater(metrics, True, run_bytes=1000)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_restart_timeout", summary["primary_reason"])
+        self.assertEqual(summary["guest_restart"]["state"], "in_progress")
+        self.assertNotEqual(summary["guest_restart"]["state"], "completed")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
     def test_guest_ready_loss_without_restart_marker_still_fails(self):
         metrics = self.run_dir / "guest-loss-metrics.json"
         marker = self.run_dir / "guest-restart-unused.json"

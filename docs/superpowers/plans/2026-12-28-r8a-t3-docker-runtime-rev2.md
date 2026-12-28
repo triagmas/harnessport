@@ -106,10 +106,12 @@ its accepted API, image, sandbox and verification requirements).
   monitoring stays active and the original budget baseline is **never reset**,
   so a host breach still aborts and cumulative guest growth after
   ready→stopped→ready is measured against the first ready baseline. Returning
-  ready=true after an observed stopped sample ends the window; timeout,
-  invalid/missing marker, excess restarts, stale metrics, or ready=false after
-  completion (without a new declared transition) fail closed. This is separate
-  from the final distro-termination stop marker in §5.3/§6.
+  ready=true after an observed stopped sample ends the window only if the
+  deadline has not passed (deadline is enforced before accepting recovery, so
+  late ready still fails closed); timeout, invalid/missing marker, excess
+  restarts, stale metrics, or ready=false after completion (without a new
+  declared transition) fail closed. This is separate from the final
+  distro-termination stop marker in §5.3/§6.
 - **Enforceability caveat:** polling at 250 ms/1 s is a backstop, not proof of
   a hard cap. Reserves are headroom for bounded stop/rollback, not a guarantee.
   Any stage with a true hard limit must have an enforceable quota where
@@ -402,8 +404,9 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   `--guest-restart-marker`/`--guest-restart-timeout-ms`/`--guest-restart-max-count`
   transition allows fresh ready=false only during the approved R2 targeted
   restart, keeping host/VHDX/artifact monitoring active and preserving the
-  original budget baseline; timeout/invalid/missing marker/extra restarts or
-  ready=false after completion fail closed. The separate `--guest-stop-marker`
+  original budget baseline; deadline is enforced before accepting recovery,
+  and timeout/invalid/missing marker/extra restarts or ready=false after
+  completion fail closed. The separate `--guest-stop-marker`
   covers only final distro termination. Stop and
   rollback hooks are shell-free bounded argv arrays; exceptions/timeouts in
   hooks or evidence cannot bypass child-tree cleanup. Pre-Popen cancellation
@@ -527,12 +530,14 @@ cleanup hooks are also the watchdog/supervisor rollback path.
 ## 8. Remaining risks / status
 
 - Attempt 1 T3: FAIL/BLOCKED at isolation preflight; API/container cycle NOT RUN.
-- Closure #1 (PR #21 review 8139982957): tools/plan revised; **35/35 synthetic
-  F:-only tests pass** (original 8 + 27 regressions, log
+- Closure #1 (PR #21 review 8139982957): tools/plan revised; **36/36 synthetic
+  F:-only tests pass** (original 8 + 28 regressions, log
   `docs/reviews/2026-12-28-r8a-t3a-closure1-tests.txt`); no real WSL/Docker/
   Podman/registry action performed. The R2 restart transition is explicitly
   bounded and tested ready→stopped→ready under one guard with host monitoring
-  active and baseline preserved. Pending owner re-review; PR #21 not merged.
+  active and baseline preserved; late readiness after the deadline is tested
+  to fail closed (deadline checked before recovery). Pending owner re-review;
+  PR #21 not merged.
 - Isolation after `/etc/wsl.conf` change: **NOT VERIFIED** (WSL not run in T3a);
   WSLg/shared `/mnt/wsl` may remain, forcing VM alternative. Baseline
   containerd PID changes across the targeted restart; snapshot authority is
