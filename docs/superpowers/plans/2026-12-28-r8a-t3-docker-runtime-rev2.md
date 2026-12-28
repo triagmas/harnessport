@@ -392,24 +392,30 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    paths); non-destructive safe stop/termination still runs, residuals are
    recorded. Verified `removed`/`never_created` state explicitly skips repeat
    deletion (not ambiguity). Test path deletion is a **separate**
-   `test_path_cleanup_commands` phase (step 5a), never part of terminate, and
-   also requires stop confirmation.
+   `test_path_cleanup` fixed structured operation phase (step 5a), never part
+   of terminate, and also requires stop confirmation.
 5. **rollback phase ordered test daemons:** stop test-owned `harnessportd`,
    then test-owned dockerd (`dockerd.pid`), then test-owned containerd
    (`containerd.pid`); verify PID + starttime + cmdline/run marker (+ cgroup
    unit/scope where provided) before each signal, SIGTERM then bounded SIGKILL,
    verify gone. Mismatch/uncertainty skips that stage and records residual.
-5a. **rollback phase test path cleanup (separate; after test daemons):** runs
-   only when preserve evidence succeeded, ownership is verified, the stop
+5a. **rollback phase test path cleanup (fixed operation; after test daemons):**
+   runs only when preserve evidence succeeded, ownership is verified, the stop
    record is run-bound confirmed, owned container/image cleanup succeeded, and
-   all ordered test-daemon stages are confirmed stopped. It may delete **only**
-   approved exact test-owned paths at or under
-   `/var/lib/harnessport/t3`, `/var/lib/harnessport/t3-workspace`, and
-   `/run/harnessport-t3`. Config validation rejects wildcards/globs, parent
-   traversal (`..`), the parent `/var/lib/harnessport`, baseline paths
-   (`/var/lib/docker`, `/var/lib/containers`, `/var/run/docker.sock`,
-   `/etc/wsl.conf`), and arbitrary absolute targets before any action; no
-   prune/prefix/wildcard deletion. If any precondition or daemon stage is
+   all ordered test-daemon stages are confirmed stopped. It is **not** an
+   arbitrary command/argv phase: the hook executes a built-in fixed filesystem
+   operation over the exact current-run path set
+   `{/var/lib/harnessport/t3, /var/lib/harnessport/t3-workspace,
+   /run/harnessport-t3}` (config `test_path_cleanup: {"root": ..., "paths":
+   [exact three]}`, unknown keys/extra commands, wildcard/glob, relative paths,
+   parent traversal, duplicates or any other target are rejected before any
+   action). `root` is `/` when the hook executes inside the test-owned guest
+   for real T3; synthetic/mock tests use an existing real non-symlink sandbox
+   directory under `--f-root` and never touch guest/host paths. The operation
+   walks each path component with `O_NOFOLLOW`/directory fds, `lstat`s every
+   entry, refuses any symlink component or symlink entry (fail closed, no
+   traversal, outside targets untouched; residual/nonzero) and never runs an
+   external command for path deletion. If any precondition or daemon stage is
    unconfirmed, the phase is skipped and a residual is recorded.
 6. **rollback phase termination last:** write the validated one-shot
    `r8a-t3-guest-terminal/v1` marker (run-bound, phase
@@ -423,11 +429,11 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    watchdog accepts terminal ready=false only with fresh explicit
    `distro_state=stopped` inside the bounded deadline; probe loss/errors are
    not stopped. Residuals make the hook exit nonzero; never restart or retry
-   blindly. Test-owned path deletion is performed only in the separate phase
-   5a after ordered test-daemon stages and before this final terminate; it is
-   skipped when stop or daemon stages are unconfirmed, and the terminate phase
-   itself contains no test-path deletion. A concurrent `hook.lock` makes the
-   second pass fail closed.
+   blindly. Test-owned path deletion is performed only in the fixed-operation
+   phase 5a after ordered test-daemon stages and before this final terminate;
+   it is skipped when stop or daemon stages are unconfirmed, and the terminate
+   phase itself contains no test-path deletion. A concurrent `hook.lock` makes
+   the second pass fail closed.
 
 ## 6. F:-only guard, outer supervisor and hooks (Closure #1 implementation)
 
@@ -491,11 +497,14 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   `container_state`; local processes require PID + `/proc/PID/stat` starttime +
   `run_marker` in cmdline + optional cgroup unit/scope; baseline/unrelated
   processes are never signalled. Destructive cleanup (container/image and the
-  separate test-path phase) requires preserved evidence, validated run-bound
-  stop confirmation, verified ownership and present/removed/never-created
-  state; otherwise deletion is skipped with recorded residuals and safe
-  stop/terminate still runs. Hook lock serializes passes. All actions are
-  bounded shell-free argv arrays.
+  separate fixed test-path operation) requires preserved evidence, validated
+  run-bound stop confirmation, verified ownership and
+  present/removed/never-created state; otherwise deletion is skipped with
+  recorded residuals and safe stop/terminate still runs. Test-path deletion is
+  a built-in fixed operation over the exact three current-run paths with
+  O_NOFOLLOW/lstat symlink refusal and no external argv; tests use an F:
+  sandbox root, real T3 uses guest root `/`. Hook lock serializes passes. Other
+  actions are bounded shell-free argv arrays.
 
 Invocation (future separate approval only): the supervisor config
 (`schema r8a-t3-supervisor/v1`) is a run-owned F: JSON built from this plan's
@@ -504,8 +513,9 @@ VHDX `/mnt/f/WSL/r8a-runtime/ext4.vhdx`, artifact `RUN_DIR`, guest probe argv,
 watchdog argv (limits/guest/restart-marker/stop-marker values above), and
 hook/emergency argv pointing at `t3_hooks.py` + the hook config. The hook config
 (`schema r8a-t3-hooks/v1`) carries the v2 ownership manifest, verification
-command, API stop commands, preserve/cleanup/**test_path_cleanup**/stage/
-terminate argv arrays and `guest_stop_marker=RUN_DIR/guest-terminated.marker`
+command, API stop commands, preserve/cleanup/stage/terminate argv arrays, the
+structured fixed `test_path_cleanup` object (`root` + exact `paths`; no
+external command) and `guest_stop_marker=RUN_DIR/guest-terminated.marker`
 (one-shot validated final termination only; separate from R2).
 The stage config (`schema r8a-t3-stages/v1`) lists R1-R5 stages and sets
 `guest_restart_marker=RUN_DIR/guest-restart.marker` only on the R2 restart

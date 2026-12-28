@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 50 synthetic regressions: 28 for Closure #1 and 22 for Closure #2 (review 8142232832 + path-deletion allowlist follow-up) |
+| `test_r8a_t3_closure1.py` | 53 synthetic regressions: 28 for Closure #1 and 25 for Closure #2 (review 8142232832 + fixed path-cleanup correction) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -186,15 +186,16 @@ executed by T3a. Example shapes (mock argv in tests only):
   those pins exactly, include `daemon`, `run_id`, and an explicit
   `container_state` in `present/removed/never_created`; `stop` section with
   `api_stop_commands` and optional local `owned_processes`; `rollback` section
-  with ordered `preserve_evidence_commands`, `cleanup_commands`, separate
-  `test_path_cleanup_commands` (targets restricted to explicit approved exact
-  paths at/under `/var/lib/harnessport/t3`,
-  `/var/lib/harnessport/t3-workspace`, and `/run/harnessport-t3`; config
-  validation rejects wildcards/globs, `..` traversal, parent
-  `/var/lib/harnessport`, baseline paths `/var/lib/docker`,
-  `/var/lib/containers`, `/var/run/docker.sock`, `/etc/wsl.conf` and arbitrary
-  absolute targets), `stop_stages`, `terminate_commands`, optional
-  `verify_terminated_commands`, optional `guest_stop_marker`, and timeouts.
+  with ordered `preserve_evidence_commands`, `cleanup_commands`, structured
+  fixed `test_path_cleanup` object (`{"root": ..., "paths": [exact three
+  current-run paths]}`, no external command/argv; `root` is `/` inside the
+  real guest or an existing non-symlink F: sandbox directory for synthetic
+  tests; config validation rejects unknown keys/extra commands, wildcard/glob,
+  relative paths, `..`, duplicates, any target other than the exact set
+  `/var/lib/harnessport/t3`, `/var/lib/harnessport/t3-workspace`,
+  `/run/harnessport-t3`, and non-F: non-`/` roots), `stop_stages`,
+  `terminate_commands`, optional `verify_terminated_commands`, optional
+  `guest_stop_marker`, and timeouts.
 
 Hook semantics:
 
@@ -208,11 +209,15 @@ Hook semantics:
   `r8a-t3-stop-status/v1`, hook=stop, matching run_id, success and
   stop_confirmed) → clean exact owned container/image while daemon is alive →
   stop test-owned daemon stages in listed order (`harnessportd`, `dockerd`,
-  `containerd`) → delete test-owned paths in the separate
-  `test_path_cleanup_commands` phase → terminate daemon/distro last. Path
-  deletion runs only after container cleanup and all test-daemon stages are
-  confirmed, is limited to the explicit allowlist above, and is skipped with a
-  residual otherwise; the terminate phase contains no path deletion. Failed evidence preservation,
+  `containerd`) → run the built-in fixed `test_path_cleanup` operation over the
+  exact current-run paths → terminate daemon/distro last. The fixed operation
+  never executes external argv: it walks components with `O_NOFOLLOW`/dirfd,
+  `lstat`s every entry and refuses any symlink component/entry without
+  traversing (fail closed/residual), removes only the three exact paths, runs
+  only after container cleanup and all test-daemon stages are confirmed, runs
+  from guest root `/` in real T3 or an F: sandbox root in synthetic tests, and
+  is skipped with a residual otherwise; the terminate phase contains no path
+  deletion. Failed evidence preservation,
   unconfirmed stop, wrong daemon/partial ID, or ambiguous ownership **inhibit
   all deletion** (container cleanup and test path cleanup); non-destructive
   stop/terminate still run as safe emergency shutdown, residuals are recorded,
@@ -261,11 +266,11 @@ metrics and hashes, not walked each sample.
 
 Run on F:-only mocks:
 `python3 -m unittest test_f_only_watchdog.py test_r8a_t3_closure1.py -v` →
-**58 tests, OK**, 35.225 s. Full log retained at
+**61 tests, OK**, 37.445 s. Full log retained at
 `/mnt/f/_tmp/closure2-all-tests.log` and
 `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (`closure1-*` and
-`closure2-*`). This is original 8 + 28 Closure #1 + 22 Closure #2 regressions:
+`closure2-*`). This is original 8 + 28 Closure #1 + 25 Closure #2 regressions:
 Closure #2 covers continuous host sampling/cleanup samples on initial reserve
 breach with a transient hard-limit spike and no PASS, guest/host/VHDX channel
 loss recorded as explicit unknown/degraded metrics while healthy channels keep
@@ -278,5 +283,5 @@ stopped, failed preserve/wrong daemon/partial ID/stale stop record → zero
 delete calls with safe stop still running, verified removed/never-created
 skipping deletion, separate test-path cleanup gated on stop confirmation,
 fatal cleanup exception not claimed complete, and supervisor rejection of a
-matching exit=2 summary with unverified cleanup, plus path-cleanup allowlist rejection of wildcard/baseline/traversal targets and ordering after test-daemon stages. Real
+matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, removal only after confirmed daemon stages, and corrected full-cycle assertion. Real
 WSL/Docker/VHDX/API behavior remains NOT VERIFIED.
