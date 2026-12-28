@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 22 new synthetic regressions for review 8139982957 findings |
+| `test_r8a_t3_closure1.py` | 27 new synthetic regressions for review 8139982957 findings (including bounded guest restart) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -50,11 +50,30 @@ mock helpers and processes.
   plus `--require-guest-metrics` (T3 sets both). The supervisor runs the
   approved guest probe argv periodically and writes a fresh atomic JSON
   snapshot (`ready`, `guest_free_bytes`, `guest_run_bytes`); missing/stale/
-  malformed metrics or ready loss fail closed as monitoring errors. Guest free
-  floor+reserve and guest run-owned growth max+reserve are evaluated per
-  sample; baseline is the first ready snapshot and never reset. Before final
-  distro termination the rollback hook may write `--guest-stop-marker`; only
-  then may a fresh ready=false be accepted for that last step.
+  malformed metrics or ready loss fail closed as monitoring errors (a bounded
+  3×20 ms retry tolerates transient F:/drvfs atomic-replace ENOENT; a truly
+  missing/stale snapshot still fails). Guest free floor+reserve and guest
+  run-owned growth max+reserve are evaluated per sample; baseline is the first
+  ready snapshot and is never reset.
+- **Bounded guest-restart transition (R2 targeted restart):** the runner may
+  declare `guest_restart_marker` on the restart stage; it writes an atomic
+  `r8a-t3-guest-restart/v1` marker before the stage can terminate the distro.
+  With `--guest-restart-marker`, `--guest-restart-timeout-ms` (default 60 s)
+  and `--guest-restart-max-count` (default 1), ready=false is accepted only
+  while that bounded transition is in progress, and only if the probe keeps
+  writing fresh ready=false snapshots. Host free/artifact/VHDX monitoring stays
+  active and the original baseline is not reset; a host breach still aborts 10
+  during the stopped interval. The original guest baseline is retained, so
+  cumulative guest growth after ready→stopped→ready is measured against the
+  first ready snapshot. Ready returning true after an observed stopped sample
+  completes the transition; timeout, marker disappearance/mutation, invalid
+  marker, excess restart count, stale metrics, or ready=false after completion
+  (without a new declared transition) fail closed as monitoring errors. After
+  completion the stale marker cannot authorize a later unannounced stop.
+- **Final distro termination exception:** the rollback hook writes
+  `--guest-stop-marker` only before the final terminate step; only then may a
+  fresh ready=false be accepted for that last step. Restart and final-stop
+  markers have separate semantics.
 - **Hooks:** `--stop-command-json` runs before `--rollback-command-json`;
   both are mandatory with `--require-hooks`. Hook stdout/stderr, exit code,
   timeout, hashes and time are recorded; hook failure/timeout forces exit
@@ -115,10 +134,14 @@ executed by T3a. Example shapes (mock argv in tests only):
   then runs one bounded emergency stop→rollback pass, reports residuals, and
   never restarts the watchdog.
 - **Stage runner config** (`schema: r8a-t3-stages/v1`): `run_id`, `run_dir`,
-  ordered `stages` of `{name, argv, timeout_ms}`. It runs without a shell,
-  stops at first timeout/nonzero, records `stage-results.json`, and uses a
-  child subreaper to detect/stop detached stage descendants; escaped work makes
-  the runner exit nonzero.
+  ordered `stages` of `{name, argv, timeout_ms}` and optional
+  `guest_restart_marker` (new F: path, written atomically before that stage;
+  the restart stage must wait for post-restart guest readiness/verification
+  before succeeding). It runs without a shell, stops at first timeout/nonzero,
+  records `stage-results.json`, and uses a child subreaper to detect/stop
+  detached stage descendants; escaped work makes the runner exit nonzero. The
+  supervisor/watchdog argv must pass the same `--guest-restart-marker` plus
+  bounded timeout/count; dry-run lists declared markers.
 - **Hooks config** (`schema: r8a-t3-hooks/v1`): `run_id`, `run_marker`
   (required token in every owned process cmdline), `run_dir`, ownership
   manifest `{run_id, container:{id,image_id,labels}}` plus a read-only
@@ -162,8 +185,13 @@ metrics and hashes, not walked each sample.
 - Polling is a backstop, not an enforceable kernel quota; see the hard-limit
   caveat above. Guest metrics are only as good as the approved probe and its
   freshness bound; initial ready=false is allowed only within
-  `--guest-ready-grace-ms`, then fails closed. Final distro termination is the
-  only accepted ready=false step, gated by the stop marker.
+  `--guest-ready-grace-ms`, then fails closed. After the guest first reports
+  ready, ready=false is accepted only within one explicitly declared bounded
+  restart transition (host monitoring stays active, baseline is not reset) or
+  for the final distro-termination step gated by the separate stop marker. A
+  real R2 restart therefore shows ready→stopped→ready under the same guard;
+  any unannounced ready loss, transition timeout, or restart beyond the
+  declared count fails closed.
 - A blocked F: writer cannot block controller cleanup (async evidence/bounded
   writes), but evidence may be delayed/lost; the guard reports this as
   monitoring/evidence failure when observed.
@@ -175,14 +203,16 @@ metrics and hashes, not walked each sample.
 ## Synthetic test evidence (Closure #1)
 
 Run on F:-only mocks: `python3 -m unittest test_f_only_watchdog.py
-test_r8a_t3_closure1.py` → **30 tests, OK**, 16.066 s (verbose names in the log). Full log retained at
-`/mnt/f/_tmp/closure1-all-tests.log` and in
+test_r8a_t3_closure1.py -v` → **35 tests, OK**, 19.347 s (verbose names in the
+log). Full log retained at `/mnt/f/_tmp/closure1-all-tests.log` and in
 `docs/reviews/2026-12-28-r8a-t3a-closure1-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (including `closure1-*`).
-This covers original 8 plus 22 regressions: event exception, blocked writer,
+This covers original 8 plus 27 regressions: event exception, blocked writer,
 post-Popen hook exception, pre-Popen cancellation, escaped/detached launcher,
 stop hook nonzero/timeout, monitoring during stop and rollback hooks, guest
-floor/growth/monitor loss, single-guard cumulative stage baseline, hook
+floor/growth/monitor loss, bounded R2 guest restart ready→stopped→ready with
+host monitoring active and baseline preserved, restart timeout/unannounced
+loss/runner marker declaration, single-guard cumulative stage baseline, hook
 ownership (PID/starttime/cmdline/scope), stop/cleanup separation, fail-closed
 cleanup on uncertain stop/ownership, stage timeout residual, supervisor
 heartbeat loss/emergency/no-restart/residual reporting, and guest-monitor

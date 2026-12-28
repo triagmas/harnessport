@@ -97,6 +97,19 @@ its accepted API, image, sandbox and verification requirements).
   free floor ≥2 GiB before runtime start and ≥1 GiB throughout with reserve
   256 MiB; guest run-owned growth max 512 MiB + reserve 64 MiB; sampling
   interval 250 ms (maximum allowed 1000 ms).
+- **Bounded guest restart transition (R2):** because R2 must run a targeted
+  `--terminate r8a-runtime` / restart, the R2 runner stage declares a single new
+  `guest_restart_marker` before termination and the watchdog runs with
+  `--guest-restart-marker`, `--guest-restart-timeout-ms` (default 60,000 ms)
+  and `--guest-restart-max-count` (default 1). Within that declared window the
+  probe must keep writing fresh ready=false snapshots; host free/artifact/VHDX
+  monitoring stays active and the original budget baseline is **never reset**,
+  so a host breach still aborts and cumulative guest growth after
+  ready→stopped→ready is measured against the first ready baseline. Returning
+  ready=true after an observed stopped sample ends the window; timeout,
+  invalid/missing marker, excess restarts, stale metrics, or ready=false after
+  completion (without a new declared transition) fail closed. This is separate
+  from the final distro-termination stop marker in §5.3/§6.
 - **Enforceability caveat:** polling at 250 ms/1 s is a backstop, not proof of
   a hard cap. Reserves are headroom for bounded stop/rollback, not a guarantee.
   Any stage with a true hard limit must have an enforceable quota where
@@ -157,7 +170,12 @@ executed in T3a**. `WSL_EXE` denotes the approved
 4. **Targeted restart only:** `WSL_EXE --terminate r8a-runtime`; verify
    `wsl.exe -l -v` shows only `r8a-runtime` transitioned and other distros
    were not terminated/changed. Start only `r8a-runtime` as root for read-only
-   verification. Never use `wsl --shutdown` or change `.wslconfig`.
+   verification. Never use `wsl --shutdown` or change `.wslconfig`. Under the
+   guard, this step is executed inside the R2 runner stage carrying
+   `guest_restart_marker` (declared before termination); the probe must write
+   fresh ready=false while stopped and fresh ready=true once restarted, with
+   host monitoring active and the budget baseline unchanged (§2, §6). The
+   stage must wait for post-restart verification/readiness before succeeding.
 5. **Mandatory post-restart verification (all recorded to F: RUN_DIR):**
    - **Systemd:** PID 1 `systemd`; `systemctl is-system-running` healthy;
      `containerd.service` baseline active/enabled; Docker/Podman
@@ -380,7 +398,13 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   through child stop and both hooks. Host free/artifact/VHDX budgets with one
   immutable preflight baseline; VHDX logical and allocated bytes tracked
   separately; guest free/run growth from fresh `--guest-metrics-file` under
-  `--require-guest-metrics`; missing/stale/ready loss fails closed. Stop and
+  `--require-guest-metrics`; missing/stale/ready loss fails closed. A bounded
+  `--guest-restart-marker`/`--guest-restart-timeout-ms`/`--guest-restart-max-count`
+  transition allows fresh ready=false only during the approved R2 targeted
+  restart, keeping host/VHDX/artifact monitoring active and preserving the
+  original budget baseline; timeout/invalid/missing marker/extra restarts or
+  ready=false after completion fail closed. The separate `--guest-stop-marker`
+  covers only final distro termination. Stop and
   rollback hooks are shell-free bounded argv arrays; exceptions/timeouts in
   hooks or evidence cannot bypass child-tree cleanup. Pre-Popen cancellation
   prevents spawn. Child subreaper detects escaped/reparented stage work; a
@@ -398,9 +422,13 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   PID+starttime-validated heartbeat child, invokes bounded emergency
   stop→rollback hooks once, reports residuals and never restarts. Exit 16.
 - `t3_stage_runner.py`: guard child executing ordered stage argv arrays without
-  a shell, per-stage timeouts, stage logs/results under RUN_DIR. Enables child
-  subreaper; detached/escaped stage descendants are stopped and make exit
-  nonzero (so watchdog sees child failure and runs hooks).
+  a shell, per-stage timeouts, stage logs/results under RUN_DIR. Supports
+  optional per-stage `guest_restart_marker` (new F: path): writes the atomic
+  `r8a-t3-guest-restart/v1` declaration before the R2 restart stage runs and
+  never resets the watchdog baseline; the stage must verify post-restart
+  readiness before success. Enables child subreaper; detached/escaped stage
+  descendants are stopped and make exit nonzero (so watchdog sees child
+  failure and runs hooks).
 - `t3_hooks.py`: concrete `stop`/`rollback` hooks implementing §5.3.
   Ownership: manifest exact IDs/labels + verification command output exact
   match; local processes require PID + `/proc/PID/stat` starttime + `run_marker`
@@ -413,13 +441,14 @@ Invocation (future separate approval only): the supervisor config
 (`schema r8a-t3-supervisor/v1`) is a run-owned F: JSON built from this plan's
 `RUN_ID`, `RUN_DIR=/mnt/f/_tmp/<RUN_ID>` (new), `GUARD_DIR=RUN_DIR/guard` (new),
 VHDX `/mnt/f/WSL/r8a-runtime/ext4.vhdx`, artifact `RUN_DIR`, guest probe argv,
-watchdog argv (limits/guest/stop-marker values above), and hook/emergency argv
-pointing at `t3_hooks.py` + the hook config. The hook config
+watchdog argv (limits/guest/restart-marker/stop-marker values above), and
+hook/emergency argv pointing at `t3_hooks.py` + the hook config. The hook config
 (`schema r8a-t3-hooks/v1`) carries the ownership manifest, verification
 command, API stop commands, preserve/cleanup/stage/terminate argv arrays and
-`guest_stop_marker=RUN_DIR/guest-terminated.marker`. The stage config
-(`schema r8a-t3-stages/v1`) lists R1-R5 stages; no per-stage guard/baseline is
-created. All command argv targets and paths are validated under F: by these
+`guest_stop_marker=RUN_DIR/guest-terminated.marker` (final termination only).
+The stage config (`schema r8a-t3-stages/v1`) lists R1-R5 stages and sets
+`guest_restart_marker=RUN_DIR/guest-restart.marker` only on the R2 restart
+stage; no per-stage guard/baseline is created. All command argv targets and paths are validated under F: by these
 tools; real T3 config is dry-run reviewed before approval. `LOG_DIR` is not
 created before the guard; the runner creates artifacts inside the already
 monitored `RUN_DIR` after the single baseline is captured.
@@ -459,9 +488,15 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   `RUN_DIR`/`GUARD_DIR` are new (GUARD_DIR does not pre-exist when the
   watchdog starts); attempt-1 LOG_DIR is untouched.
 - **R2 Guarded isolation remediation + verification:** execute §3 in a runner
-  stage; record all checks; go/no-go gate. Fail => rollback §5.3 via hooks and
-  stop; if WSLg/shared mounts remain => local remediation BLOCKED, present §4
-  VM proposal, no weakening.
+  stage; record all checks; go/no-go gate. The targeted `--terminate`/restart
+  is the declared bounded guest-restart transition: the R2 stage carries
+  `guest_restart_marker` (written before termination), the R2 stage waits for
+  post-restart readiness/verification, the probe writes fresh ready=false then
+  ready=true, host/VHDX/artifact monitoring stays active, and the budget
+  baseline is never reset. A timeout, invalid/missing marker, extra restart,
+  stale metrics, or ready=false outside the window/count fails closed (exit
+  11). Fail => rollback §5.3 via hooks and stop; if WSLg/shared mounts remain
+  => local remediation BLOCKED, present §4 VM proposal, no weakening.
 - **R3 Guarded baseline/runtime startup:** snapshot baseline §5.1 **after**
   targeted restart; validate effective run-owned config/env/paths (§5.2);
   create run-owned dirs; start test-owned containerd+dockerd and verify §5.2;
@@ -492,10 +527,12 @@ cleanup hooks are also the watchdog/supervisor rollback path.
 ## 8. Remaining risks / status
 
 - Attempt 1 T3: FAIL/BLOCKED at isolation preflight; API/container cycle NOT RUN.
-- Closure #1 (PR #21 review 8139982957): tools/plan revised; **30/30 synthetic
-  F:-only tests pass** (original 8 + 22 regressions, log
+- Closure #1 (PR #21 review 8139982957): tools/plan revised; **35/35 synthetic
+  F:-only tests pass** (original 8 + 27 regressions, log
   `docs/reviews/2026-12-28-r8a-t3a-closure1-tests.txt`); no real WSL/Docker/
-  Podman/registry action performed. Pending owner re-review; PR #21 not merged.
+  Podman/registry action performed. The R2 restart transition is explicitly
+  bounded and tested ready→stopped→ready under one guard with host monitoring
+  active and baseline preserved. Pending owner re-review; PR #21 not merged.
 - Isolation after `/etc/wsl.conf` change: **NOT VERIFIED** (WSL not run in T3a);
   WSLg/shared `/mnt/wsl` may remain, forcing VM alternative. Baseline
   containerd PID changes across the targeted restart; snapshot authority is
@@ -509,8 +546,11 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   between-sample overshoot; hard limits require enforceable quota or reserved
   headroom with known write bound, otherwise stage NOT ENFORCED/BLOCKED.
   Guest probe readiness/value quality depends on the approved probe command and
-  freshness bound; final distro termination is the only accepted ready=false
-  step, gated by the stop marker.
+  freshness bound. After the guest first reports ready, ready=false is accepted
+  only inside the declared bounded R2 restart transition (host monitoring
+  active, original baseline preserved; timeout/count enforced) or for the final
+  distro-termination step gated by the separate stop marker; any unannounced
+  ready loss fails closed.
 - Baseline containerd/Docker separation: designed, **NOT VERIFIED** on real
   runtime; baseline containerd/data untouched in T3a. Effective config/paths/
   listeners and sanitized env must be validated at run time; any baseline path/

@@ -154,6 +154,8 @@ class Limits:
     guest_growth_reserve_bytes: int = 64 * 1024 ** 2
     guest_metrics_max_age_ms: int = 3000
     guest_ready_grace_ms: int = 120_000
+    guest_restart_timeout_ms: int = 60_000
+    guest_restart_max_count: int = 1
     stop_timeout_ms: int = 10_000
     rollback_timeout_ms: int = 30_000
     child_grace_ms: int = 2_000
@@ -176,6 +178,8 @@ def validate_limits(args: argparse.Namespace) -> Limits:
         guest_growth_reserve_bytes=args.guest_growth_reserve_bytes,
         guest_metrics_max_age_ms=args.guest_metrics_max_age_ms,
         guest_ready_grace_ms=args.guest_ready_grace_ms,
+        guest_restart_timeout_ms=args.guest_restart_timeout_ms,
+        guest_restart_max_count=args.guest_restart_max_count,
         stop_timeout_ms=args.stop_timeout_ms,
         rollback_timeout_ms=args.rollback_timeout_ms,
         child_grace_ms=args.child_grace_ms,
@@ -207,6 +211,10 @@ def validate_limits(args: argparse.Namespace) -> Limits:
         raise ConfigError("guest growth reserve must be smaller than guest growth hard max")
     if limits.guest_metrics_max_age_ms <= 0 or limits.guest_ready_grace_ms < 0:
         raise ConfigError("guest metrics max age must be positive and ready grace non-negative")
+    if limits.guest_restart_timeout_ms <= 0:
+        raise ConfigError("--guest-restart-timeout-ms must be positive")
+    if not (1 <= limits.guest_restart_max_count <= 8):
+        raise ConfigError("--guest-restart-max-count must be in 1..8")
     if limits.stop_timeout_ms <= 0 or limits.rollback_timeout_ms <= 0 or limits.child_grace_ms < 0:
         raise ConfigError("timeouts must be positive and child grace non-negative")
     return limits
@@ -337,26 +345,51 @@ def measure_vhdx(path: Path, policy: PathPolicy) -> int:
 
 def read_guest_metrics(path: Path, policy: PathPolicy, limits: Limits) -> dict[str, Any]:
     policy.still_under_root(path, "guest metrics")
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise MonitorError(f"guest metrics stat failed {path}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise MonitorError(f"guest metrics is a symlink: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise MonitorError(f"guest metrics is not a regular file: {path}")
-    if int(st.st_size) > MAX_GUEST_METRICS_BYTES:
-        raise MonitorError(f"guest metrics exceeds {MAX_GUEST_METRICS_BYTES} bytes: {path}")
+    # F: is commonly a drvfs mount; an atomic replace by the guest-probe
+    # writer can transiently hide the destination for a few microseconds.
+    # Retry only a missing path a bounded number of times; a truly missing or
+    # stale snapshot still fails closed.
+    st = None
+    data = None
+    last_missing: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                raise MonitorError(f"guest metrics is a symlink: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise MonitorError(f"guest metrics is not a regular file: {path}")
+            if int(st.st_size) > MAX_GUEST_METRICS_BYTES:
+                raise MonitorError(f"guest metrics exceeds {MAX_GUEST_METRICS_BYTES} bytes: {path}")
+            raw = path.read_bytes()
+            if len(raw) > MAX_GUEST_METRICS_BYTES:
+                raise ValueError("guest metrics too large")
+            data = json.loads(raw.decode("utf-8"))
+            last_missing = None
+            break
+        except FileNotFoundError as exc:
+            last_missing = exc
+            st = None
+            data = None
+            if attempt < 2:
+                time.sleep(0.02)
+                continue
+        except MonitorError:
+            raise
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError):
+                last_missing = exc
+                if attempt < 2:
+                    time.sleep(0.02)
+                    continue
+            raise MonitorError(f"guest metrics read/parse failed: {type(exc).__name__}: {exc}") from exc
+        except Exception as exc:
+            raise MonitorError(f"guest metrics read/parse failed: {type(exc).__name__}: {exc}") from exc
+    if st is None or data is None:
+        raise MonitorError(f"guest metrics read/parse failed: {type(last_missing).__name__}: {last_missing}")
     age_ms = max(0.0, (time.time() - float(st.st_mtime)) * 1000.0)
     if age_ms > float(limits.guest_metrics_max_age_ms):
         raise MonitorError(f"guest metrics stale: age_ms={age_ms:.3f} max={limits.guest_metrics_max_age_ms}")
-    try:
-        raw = path.read_bytes()
-        if len(raw) > MAX_GUEST_METRICS_BYTES:
-            raise ValueError("guest metrics too large")
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise MonitorError(f"guest metrics read/parse failed: {type(exc).__name__}: {exc}") from exc
     if not isinstance(data, dict):
         raise MonitorError("guest metrics must be a JSON object")
     ready = data.get("ready")
@@ -382,6 +415,48 @@ def read_guest_metrics(path: Path, policy: PathPolicy, limits: Limits) -> dict[s
         if isinstance(data.get("guest_used_bytes"), int):
             out["guest_used_bytes"] = int(data["guest_used_bytes"])
     return out
+
+
+def read_guest_restart_marker(path: Path, policy: PathPolicy) -> Optional[dict[str, Any]]:
+    """Read the approved bounded guest-restart transition marker.
+
+    Missing marker is None; malformed/symlink/oversize marker is a monitor
+    failure.  The marker only declares a bounded ready=false transition; it
+    never resets budget baselines or suspends host/F:/VHDX monitoring.
+    """
+    policy.still_under_root(path, "guest restart marker")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MonitorError(f"guest restart marker stat failed: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MonitorError(f"guest restart marker is a symlink: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MonitorError(f"guest restart marker is not a regular file: {path}")
+    if int(st.st_size) > MAX_GUEST_METRICS_BYTES:
+        raise MonitorError(f"guest restart marker exceeds {MAX_GUEST_METRICS_BYTES} bytes")
+    try:
+        raw = path.read_bytes()
+        if len(raw) > MAX_GUEST_METRICS_BYTES:
+            raise ValueError("marker too large")
+        data = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        raise MonitorError(f"guest restart marker read/parse failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != "r8a-t3-guest-restart/v1":
+        raise MonitorError("guest restart marker schema must be r8a-t3-guest-restart/v1")
+    request_id = data.get("request_id")
+    if not isinstance(request_id, str) or not request_id or len(request_id) > 200:
+        raise MonitorError("guest restart marker request_id must be non-empty string <=200 chars")
+    return {
+        "schema": "r8a-t3-guest-restart/v1",
+        "request_id": request_id,
+        "declared_utc": data.get("declared_utc") if isinstance(data.get("declared_utc"), str) else None,
+        "mtime_ns": int(st.st_mtime_ns),
+    }
 
 
 def take_sample(
@@ -1211,6 +1286,9 @@ def build_args() -> argparse.Namespace:
     p.add_argument("--guest-metrics-max-age-ms", type=int, default=3000)
     p.add_argument("--guest-ready-grace-ms", type=int, default=120_000)
     p.add_argument("--guest-stop-marker", default=None, help="optional F:-local marker written before final distro termination; permits guest ready=false during that final step only")
+    p.add_argument("--guest-restart-marker", default=None, help="F:-local marker written by the approved runner before a targeted distro restart; permits one bounded ready=false transition")
+    p.add_argument("--guest-restart-timeout-ms", type=int, default=60_000)
+    p.add_argument("--guest-restart-max-count", type=int, default=1)
     p.add_argument("--stop-timeout-ms", type=int, default=10_000)
     p.add_argument("--rollback-timeout-ms", type=int, default=30_000)
     p.add_argument("--child-grace-ms", type=int, default=2_000)
@@ -1241,6 +1319,7 @@ def run_watchdog(args: argparse.Namespace) -> int:
     artifact_paths: list[Path] = []
     guest_metrics_file: Optional[Path] = None
     guest_stop_marker: Optional[Path] = None
+    guest_restart_marker: Optional[Path] = None
     require_guest = False
     try:
         limits = validate_limits(args)
@@ -1277,6 +1356,14 @@ def run_watchdog(args: argparse.Namespace) -> int:
             raise ConfigError("--require-guest-metrics requires --guest-metrics-file")
         if args.guest_stop_marker:
             guest_stop_marker = policy.resolve(args.guest_stop_marker, "--guest-stop-marker")
+            if guest_stop_marker.exists():
+                raise ConfigError(f"--guest-stop-marker must not pre-exist: {guest_stop_marker}")
+        if args.guest_restart_marker:
+            if not require_guest:
+                raise ConfigError("--guest-restart-marker requires --require-guest-metrics")
+            guest_restart_marker = policy.resolve(args.guest_restart_marker, "--guest-restart-marker")
+            if guest_restart_marker.exists():
+                raise ConfigError(f"--guest-restart-marker must not pre-exist: {guest_restart_marker}")
         log_dir.mkdir(parents=False, exist_ok=False)
         artifact_paths = []
         seen_a: set[str] = set()
@@ -1375,6 +1462,9 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 "artifacts": [str(p) for p in artifact_paths],
                 "guest_metrics_file": str(guest_metrics_file) if guest_metrics_file else None,
                 "guest_stop_marker": str(guest_stop_marker) if guest_stop_marker else None,
+                "guest_restart_marker": str(guest_restart_marker) if guest_restart_marker else None,
+                "guest_restart_timeout_ms": limits.guest_restart_timeout_ms,
+                "guest_restart_max_count": limits.guest_restart_max_count,
                 "require_guest_metrics": require_guest,
                 "heartbeat_path": str(log_dir / "heartbeat.json"),
                 "limits": dataclasses.asdict(limits),
@@ -1394,6 +1484,12 @@ def run_watchdog(args: argparse.Namespace) -> int:
         }
         if extra:
             summary.update(extra)
+        if shared is not None:
+            try:
+                with shared["lock"]:
+                    summary["guest_restart"] = json.loads(json.dumps(shared.get("guest_restart")))
+            except Exception:
+                summary["guest_restart"] = None
         safe_evidence_event(evidence, evidence_errors, "finished", final_exit_code=final_code, status=summary["status"], primary_reason=primary_reason)
         evidence.close(timeout=1.0)
         heartbeat.stop(timeout=0.5)
@@ -1492,6 +1588,19 @@ def run_watchdog(args: argparse.Namespace) -> int:
             "sample_count": 1,
             "guest_ever_ready": bool(pre_sample.get("guest_ready")),
             "child_start_mono": None,
+            "guest_restart": {
+                "marker_path": str(guest_restart_marker) if guest_restart_marker else None,
+                "timeout_ms": limits.guest_restart_timeout_ms,
+                "max_count": limits.guest_restart_max_count,
+                "observed_request_id": None,
+                "count": 0,
+                "state": "idle" if guest_restart_marker is not None else "disabled",
+                "started_mono": None,
+                "deadline_mono": None,
+                "saw_unready": False,
+                "completed_mono": None,
+                "transition_ready_false_samples": 0,
+            },
         }
 
         def set_abort(reason: str, code: int) -> bool:
@@ -1541,59 +1650,111 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 shared["abort_mono"] = time.monotonic()
                     return
                 breaches = evaluate_metrics(sample, limits)
+                restart_marker = None
+                restart_parse_error: Optional[str] = None
+                if guest_restart_marker is not None:
+                    try:
+                        restart_marker = read_guest_restart_marker(guest_restart_marker, policy)
+                    except MonitorError as exc:
+                        restart_parse_error = str(exc)
+                restart_events: list[tuple[str, dict[str, Any]]] = []
+                failure_msg: Optional[str] = None
                 with shared["lock"]:
+                    now = time.monotonic()
                     peaks.update(sample)
                     shared["last_sample"] = sample
-                    shared["last_success_mono"] = time.monotonic()
+                    shared["last_success_mono"] = now
                     shared["seq"] = seq
                     shared["sample_count"] += 1
-                    if sample.get("guest_ready"):
-                        shared["guest_ever_ready"] = True
                     guest_ready = bool(sample.get("guest_ready"))
+                    if guest_ready:
+                        shared["guest_ever_ready"] = True
                     guest_started = shared["child_start_mono"]
                     cleanup_started = bool(shared["cleanup_started"])
                     guest_stopping = bool(cleanup_started and guest_stop_marker is not None and guest_stop_marker.exists())
-                    if require_guest and not guest_ready and not guest_stopping:
-                        if (not shared["guest_ever_ready"]) and guest_started is not None and (time.monotonic() - guest_started) * 1000.0 > limits.guest_ready_grace_ms:
-                            msg = "guest_metrics_not_ready"
-                            if cleanup_started:
-                                shared["cleanup_monitor_error"] = msg
-                            else:
-                                shared["monitor_error"] = msg
-                                if shared["abort_reason"] is None:
-                                    shared["abort_reason"] = msg
-                                    shared["abort_code"] = EXIT_MONITOR
-                                    shared["abort_mono"] = time.monotonic()
+                    rs = shared["guest_restart"]
+                    restart_permits_unready = False
+                    if guest_restart_marker is not None:
+                        if restart_parse_error is not None:
+                            failure_msg = f"guest_restart_marker_invalid:{restart_parse_error}"
+                        elif restart_marker is None:
+                            if rs["state"] == "in_progress":
+                                failure_msg = "guest_restart_marker_disappeared"
+                        else:
+                            rid = restart_marker["request_id"]
+                            if rs["observed_request_id"] != rid:
+                                if rs["state"] == "in_progress":
+                                    failure_msg = "guest_restart_marker_changed_in_progress"
+                                elif rs["count"] >= limits.guest_restart_max_count:
+                                    failure_msg = "guest_restart_limit_exceeded"
+                                else:
+                                    rs["count"] += 1
+                                    rs["observed_request_id"] = rid
+                                    rs["state"] = "in_progress"
+                                    rs["started_mono"] = now
+                                    rs["deadline_mono"] = now + (limits.guest_restart_timeout_ms / 1000.0)
+                                    rs["saw_unready"] = False
+                                    rs["completed_mono"] = None
+                                    rs["transition_ready_false_samples"] = 0
+                                    restart_events.append(("guest_restart_started", {
+                                        "request_id": rid,
+                                        "count": rs["count"],
+                                        "timeout_ms": limits.guest_restart_timeout_ms,
+                                    }))
+                            if failure_msg is None and rs["state"] == "in_progress":
+                                if not guest_ready:
+                                    rs["saw_unready"] = True
+                                    rs["transition_ready_false_samples"] = int(rs.get("transition_ready_false_samples", 0)) + 1
+                                if guest_ready and rs["saw_unready"]:
+                                    rs["state"] = "completed"
+                                    rs["completed_mono"] = now
+                                    restart_events.append(("guest_restart_completed", {
+                                        "request_id": rid,
+                                        "count": rs["count"],
+                                        "duration_ms": round((now - float(rs.get("started_mono") or now)) * 1000.0, 3),
+                                    }))
+                                elif guest_ready and not rs["saw_unready"] and rs["deadline_mono"] is not None and now > float(rs["deadline_mono"]):
+                                    # Declared window elapsed while the guest remained ready
+                                    # throughout (restart not exercised); close the marker window
+                                    # so it cannot permit a later unannounced stop.
+                                    rs["state"] = "completed"
+                                    rs["completed_mono"] = now
+                                    restart_events.append(("guest_restart_closed_unused", {"request_id": rid}))
+                                elif (not guest_ready) and rs["deadline_mono"] is not None and now > float(rs["deadline_mono"]):
+                                    failure_msg = "guest_restart_timeout"
+                                if rs["state"] == "in_progress" and not guest_ready:
+                                    restart_permits_unready = True
+                    unready_allowed = guest_stopping or restart_permits_unready
+                    if failure_msg is None and require_guest and not guest_ready and not unready_allowed:
+                        if (not shared["guest_ever_ready"]) and guest_started is not None and (now - guest_started) * 1000.0 > limits.guest_ready_grace_ms:
+                            failure_msg = "guest_metrics_not_ready"
                         elif shared["guest_ever_ready"]:
-                            msg = "guest_metrics_lost_after_ready"
-                            if cleanup_started:
-                                shared["cleanup_monitor_error"] = msg
-                            else:
-                                shared["monitor_error"] = msg
-                                if shared["abort_reason"] is None:
-                                    shared["abort_reason"] = msg
-                                    shared["abort_code"] = EXIT_MONITOR
-                                    shared["abort_mono"] = time.monotonic()
-                    if cleanup_started and breaches:
-                        shared["cleanup_breaches"].extend(breaches)
-                    if shared["cleanup_monitor_error"] is not None:
-                        pass
-                    elif (not cleanup_started) and breaches:
-                        if shared["abort_reason"] is None:
+                            failure_msg = "guest_metrics_lost_after_ready"
+                    if failure_msg is not None:
+                        if cleanup_started:
+                            shared["cleanup_monitor_error"] = failure_msg
+                        else:
+                            shared["monitor_error"] = failure_msg
+                            if shared["abort_reason"] is None:
+                                shared["abort_reason"] = failure_msg
+                                shared["abort_code"] = EXIT_MONITOR
+                                shared["abort_mono"] = now
+                    else:
+                        if cleanup_started and breaches:
+                            shared["cleanup_breaches"].extend(breaches)
+                        if shared["cleanup_monitor_error"] is None and (not cleanup_started) and breaches and shared["abort_reason"] is None:
                             shared["abort_reason"] = f"threshold:{breaches[0]['metric']}:{breaches[0]['kind']}"
                             shared["abort_code"] = EXIT_THRESHOLD
-                            shared["abort_mono"] = time.monotonic()
+                            shared["abort_mono"] = now
+                for ev_kind, ev_fields in restart_events:
+                    safe_evidence_event(evidence, evidence_errors, ev_kind, **ev_fields)
                 safe_evidence_sample(evidence, evidence_errors, sample, breaches)
+                if failure_msg is not None:
+                    safe_evidence_event(evidence, evidence_errors, "monitor_error", error=failure_msg)
+                    return
                 if breaches and not cleanup_started:
                     safe_evidence_event(evidence, evidence_errors, "threshold_breach", breaches=breaches, sample_seq=seq)
                     return
-                if not cleanup_started:
-                    with shared["lock"]:
-                        abort_now = shared["abort_reason"] is not None
-                        if abort_now and shared["abort_reason"] in ("monitor_error", "guest_metrics_not_ready", "guest_metrics_lost_after_ready"):
-                            return
-                if require_guest and not guest_ready and shared["cleanup_started"]:
-                    pass
                 interval_recorded = sample.get("sample_interval_ms")
                 if interval_recorded is not None and float(interval_recorded) > float(MAX_SAMPLE_INTERVAL_MS):
                     with shared["lock"]:

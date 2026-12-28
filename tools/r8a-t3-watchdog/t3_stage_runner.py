@@ -60,7 +60,13 @@ def load_stage_config(config_path: Path, f_root: Path) -> dict[str, Any]:
         timeout_ms = stage.get("timeout_ms", 120_000)
         if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0:
             raise HookError(f"stages[{idx}].timeout_ms must be positive integer")
-        normalized.append({"name": name, "argv": argv, "timeout_ms": timeout_ms})
+        marker_raw = stage.get("guest_restart_marker")
+        marker_path = None
+        if marker_raw is not None:
+            marker_path = resolve_under_f(f_root, str(marker_raw), f"stages[{idx}].guest_restart_marker", must_exist=False)
+            if marker_path.exists():
+                raise HookError(f"stages[{idx}].guest_restart_marker must not pre-exist: {marker_path}")
+        normalized.append({"name": name, "argv": argv, "timeout_ms": timeout_ms, "_guest_restart_marker": marker_path})
     cfg["_stages"] = normalized
     return cfg
 
@@ -104,6 +110,7 @@ def run_runner(args: argparse.Namespace) -> int:
             "run_id": cfg["run_id"],
             "run_dir": str(run_dir),
             "stages": [s["name"] for s in stages],
+            "guest_restart_markers": [str(s["_guest_restart_marker"]) for s in stages if s["_guest_restart_marker"] is not None],
         }, ensure_ascii=False))
         return 0
 
@@ -133,9 +140,25 @@ def run_runner(args: argparse.Namespace) -> int:
             "stderr_path": str(err_path),
             "errors": [],
             "escaped_processes": [],
+            "guest_restart_marker": str(stage["_guest_restart_marker"]) if stage["_guest_restart_marker"] is not None else None,
         }
         proc = None
+        marker = stage.get("_guest_restart_marker")
         try:
+            if marker is not None:
+                # Declare the approved bounded guest restart transition before
+                # the stage can terminate the distro.  The watchdog keeps all
+                # host/VHDX/artifact monitoring and the original budget
+                # baseline; it only permits guest ready=false within the
+                # configured deadline/count.  A stage may declare one marker.
+                if marker.exists():
+                    raise HookError(f"guest_restart_marker already exists: {marker}")
+                fw.write_json_atomic(marker, {
+                    "schema": "r8a-t3-guest-restart/v1",
+                    "run_id": cfg["run_id"],
+                    "request_id": f"{cfg['run_id']}:{name}",
+                    "declared_utc": utc_now(),
+                })
             with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
                 try:
                     proc = subprocess.Popen(

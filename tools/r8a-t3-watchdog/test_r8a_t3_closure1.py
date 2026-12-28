@@ -219,6 +219,14 @@ elif mode == "detached":
     (run_dir / "stage_escaped_pid.txt").write_text(str(p.pid), encoding="utf-8")
 elif mode == "sleep":
     time.sleep(int(sys.argv[2]) / 1000.0)
+elif mode == "marker_present":
+    import json as _json
+    mp = Path(sys.argv[2])
+    if not mp.exists():
+        raise SystemExit(4)
+    data = _json.loads(mp.read_text(encoding="utf-8"))
+    if data.get("schema") != "r8a-t3-guest-restart/v1":
+        raise SystemExit(5)
 raise SystemExit(0)
 '''
 
@@ -387,6 +395,36 @@ class ClosureBase(unittest.TestCase):
         else:
             payload["error"] = "synthetic_not_ready"
         write_json(path, payload)
+
+    def write_restart_marker(self, path: Path, request_id: str = "restart-1"):
+        write_json(path, {
+            "schema": "r8a-t3-guest-restart/v1",
+            "run_id": self.base.name,
+            "request_id": request_id,
+            "declared_utc": "synthetic",
+        })
+
+    def start_metric_updater(self, path: Path, ready: bool, *, free: int = 8 * 1024 ** 3, run_bytes: int = 1000):
+        stop = threading.Event()
+
+        def _loop():
+            while not stop.is_set():
+                self.write_metrics(path, ready, free=free, run_bytes=run_bytes)
+                time.sleep(0.04)
+
+        th = threading.Thread(target=_loop, daemon=True)
+        th.start()
+        return stop, th
+
+    def restart_extra(self, marker: Path, timeout_ms: int = 5000, max_count: int = 1):
+        return [
+            "--guest-free-hard-floor-bytes", "1073741824", "--guest-free-reserve-bytes", "268435456",
+            "--guest-growth-hard-max-bytes", "600000", "--guest-growth-reserve-bytes", "100000",
+            "--guest-metrics-max-age-ms", "1200", "--guest-ready-grace-ms", "5000",
+            "--guest-restart-marker", str(marker),
+            "--guest-restart-timeout-ms", str(timeout_ms),
+            "--guest-restart-max-count", str(max_count),
+        ]
 
 
 class WatchdogClosure1Tests(ClosureBase):
@@ -654,6 +692,138 @@ class WatchdogClosure1Tests(ClosureBase):
         self.assertIn(("vhdx_allocated_growth:v", "hard_max"), b2)
         self.assertIn(("guest_free_bytes", "hard_floor"), b2)
         self.assertIn(("guest_growth_bytes", "hard_max"), b2)
+
+
+    def test_guest_restart_ready_stopped_ready_preserves_baseline(self):
+        metrics = self.run_dir / "guest-restart-metrics.json"
+        marker = self.run_dir / "guest-restart.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            guest_metrics=metrics, require_guest=True,
+            extra=self.restart_extra(marker, timeout_ms=5000),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_restart_marker(marker)
+        # Guest ready -> stopped (fresh ready=false, within declared transition) -> ready.
+        stop_flag, th = self.start_metric_updater(metrics, False)
+        time.sleep(0.35)
+        stop_flag.set(); th.join(timeout=2)
+        self.write_metrics(metrics, True, run_bytes=1000 + 450_000)
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            self.write_metrics(metrics, True, run_bytes=1000 + 450_000)
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 12, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIsNone(summary.get("monitor_error"), summary)
+        gr = summary["guest_restart"]
+        self.assertEqual(gr["state"], "completed")
+        self.assertEqual(gr["count"], 1)
+        self.assertGreaterEqual(gr["transition_ready_false_samples"], 1)
+        self.assertEqual(summary["last_sample"]["guest_baseline_run_bytes"], 1000)
+        self.assertEqual(summary["peaks"]["guest_growth_peak_bytes"], 450_000)
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_host_monitoring_aborts_during_guest_restart_transition(self):
+        metrics = self.run_dir / "guest-restart-host-metrics.json"
+        marker = self.run_dir / "guest-restart-host.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            guest_metrics=metrics, require_guest=True,
+            extra=self.restart_extra(marker, timeout_ms=5000),
+            vhdx_hard=400_000, vhdx_reserve=100_000,
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_restart_marker(marker, "host-monitor-restart")
+        stop_flag, th = self.start_metric_updater(metrics, False)
+        try:
+            time.sleep(0.15)
+            with open(self.vhdx, "ab") as fh:
+                fh.write(b"h" * 350_000); fh.flush(); os.fsync(fh.fileno())
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 10, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("vhdx_growth", summary["primary_reason"])
+        self.assertEqual(summary["guest_restart"]["count"], 1)
+        self.assertEqual(summary["guest_restart"]["state"], "in_progress")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_restart_timeout_fails_closed(self):
+        metrics = self.run_dir / "guest-restart-timeout-metrics.json"
+        marker = self.run_dir / "guest-restart-timeout.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            guest_metrics=metrics, require_guest=True,
+            extra=self.restart_extra(marker, timeout_ms=250),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_restart_marker(marker, "timeout-restart")
+        stop_flag, th = self.start_metric_updater(metrics, False)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_restart_timeout", summary["primary_reason"])
+        self.assertEqual(summary["guest_restart"]["state"], "in_progress")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_ready_loss_without_restart_marker_still_fails(self):
+        metrics = self.run_dir / "guest-loss-metrics.json"
+        marker = self.run_dir / "guest-restart-unused.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            guest_metrics=metrics, require_guest=True,
+            extra=self.restart_extra(marker, timeout_ms=5000),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        stop_flag, th = self.start_metric_updater(metrics, False)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_metrics_lost_after_ready", summary["primary_reason"])
+        self.assertEqual(summary["guest_restart"]["count"], 0)
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_runner_declares_guest_restart_marker_before_stage(self):
+        marker = self.run_dir / "runner-guest-restart.json"
+        stage_cfg = self.run_dir / "stage-restart-config.json"
+        stage_cfg.write_text(json.dumps({
+            "schema": "r8a-t3-stages/v1",
+            "run_id": self.base.name,
+            "run_dir": str(self.run_dir),
+            "stages": [{
+                "name": "restart-stub",
+                "argv": [sys.executable, str(self.helpers / "runner_stage.py"), "marker_present", str(marker)],
+                "timeout_ms": 3000,
+                "guest_restart_marker": str(marker),
+            }],
+        }), encoding="utf-8")
+        res = subprocess.run([sys.executable, str(RUNNER), "--f-root", "/mnt/f", "--config", str(stage_cfg)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = self.read_json(marker)
+        self.assertEqual(data["schema"], "r8a-t3-guest-restart/v1")
+        self.assertEqual(data["run_id"], self.base.name)
 
 
 class HooksClosure1Tests(ClosureBase):

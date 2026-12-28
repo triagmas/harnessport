@@ -20,9 +20,14 @@ test_event_exception_still_stops_child_and_hooks (test_r8a_t3_closure1.WatchdogC
 test_guest_floor_breach_aborts_and_cleans (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_floor_breach_aborts_and_cleans) ... ok
 test_guest_growth_is_cumulative_from_baseline (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_growth_is_cumulative_from_baseline) ... ok
 test_guest_monitor_loss_aborts (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_monitor_loss_aborts) ... ok
+test_guest_ready_loss_without_restart_marker_still_fails (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_ready_loss_without_restart_marker_still_fails) ... ok
+test_guest_restart_ready_stopped_ready_preserves_baseline (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_restart_ready_stopped_ready_preserves_baseline) ... ok
+test_guest_restart_timeout_fails_closed (test_r8a_t3_closure1.WatchdogClosure1Tests.test_guest_restart_timeout_fails_closed) ... ok
 test_hook_post_popen_exception_still_runs_rollback (test_r8a_t3_closure1.WatchdogClosure1Tests.test_hook_post_popen_exception_still_runs_rollback) ... ok
+test_host_monitoring_aborts_during_guest_restart_transition (test_r8a_t3_closure1.WatchdogClosure1Tests.test_host_monitoring_aborts_during_guest_restart_transition) ... ok
 test_monitoring_continues_during_stop_and_rollback_hooks (test_r8a_t3_closure1.WatchdogClosure1Tests.test_monitoring_continues_during_stop_and_rollback_hooks) ... ok
 test_monitoring_continues_during_stop_hook (test_r8a_t3_closure1.WatchdogClosure1Tests.test_monitoring_continues_during_stop_hook) ... ok
+test_runner_declares_guest_restart_marker_before_stage (test_r8a_t3_closure1.WatchdogClosure1Tests.test_runner_declares_guest_restart_marker_before_stage) ... ok
 test_runner_detached_stage_launcher_is_not_success (test_r8a_t3_closure1.WatchdogClosure1Tests.test_runner_detached_stage_launcher_is_not_success) ... ok
 test_runner_stages_share_single_guard_baseline (test_r8a_t3_closure1.WatchdogClosure1Tests.test_runner_stages_share_single_guard_baseline) ... ok
 test_stop_hook_nonzero_and_timeout_are_bounded (test_r8a_t3_closure1.WatchdogClosure1Tests.test_stop_hook_nonzero_and_timeout_are_bounded) ... ok
@@ -30,6 +35,6 @@ test_success_with_detached_descendant_is_not_success (test_r8a_t3_closure1.Watch
 test_unit_allocated_vhdx_and_guest_metrics (test_r8a_t3_closure1.WatchdogClosure1Tests.test_unit_allocated_vhdx_and_guest_metrics) ... ok
 
 ----------------------------------------------------------------------
-Ran 30 tests in 16.066s
+Ran 35 tests in 19.347s
 
 OK
