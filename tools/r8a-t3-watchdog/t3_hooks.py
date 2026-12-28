@@ -9,7 +9,9 @@ mock argv helpers under /mnt/f/_tmp).
 Contract:
 - ``stop`` performs only ownership-verified freeze/stop API mutations and
   stops locally owned workload processes.  It never deletes containers/images
-  or daemons.
+  or daemons.  Empty stop/owned lists never confirm a stop by themselves:
+  stop must either execute a real stop action or explicitly verify the owned
+  container state as removed/never_created.
 - ``rollback`` runs strictly in order: preserve evidence, verify exact
   ownership/stop confirmation, clean owned container/image while daemon is
   alive, stop test-owned daemon stages in listed order (harnessportd, dockerd,
@@ -17,7 +19,11 @@ Contract:
   test-owned paths (O_NOFOLLOW/lstat, mountinfo and fd mount-id refusal), then
   terminate the daemon/distro last.  Path cleanup never executes external argv.  If stop/ownership is uncertain, destructive cleanup
   is skipped (fail closed), later non-destructive stop/terminate steps still
-  run, residuals are reported and exit is nonzero.
+  run, residuals are reported and exit is nonzero.  Destructive rollback
+  requires non-empty preserve commands, never accepts
+  ``require_stop_confirmation:false`` as a bypass, and requires non-empty
+  daemon stages with real stop operations and ownership evidence before any
+  cleanup argv runs.
 - Local process ownership requires PID + /proc starttime + run marker in
   cmdline (and optional unit/scope cgroup substring).  Baseline processes
   without the run marker are never signalled.
@@ -307,6 +313,8 @@ def read_mountpoints(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> lis
         raise HookError(f"mountinfo_unavailable:{exc}") from exc
     mountpoints: list[str] = []
     for line in text.splitlines():
+        if "\x00" in line:
+            raise HookError("mountinfo_nul_byte")
         if not line.strip():
             raise HookError("mountinfo_malformed:blank_line")
         parts = line.split()
@@ -710,12 +718,20 @@ def hook_stop(cfg: dict[str, Any], f_root: Path) -> int:
             raise HookError("config.stop missing/not object")
         timeout_ms = int(stop.get("timeout_ms", 10_000))
         api_cmds = validate_cmd_list(stop.get("api_stop_commands"), "stop.api_stop_commands")
+        owned, proc_errors = validate_owned_processes(stop.get("owned_processes"), cfg["run_marker"], "stop.owned_processes")
+        if proc_errors:
+            status["errors"].extend(proc_errors)
+        # A stop with no operation is never confirmed merely because lists are
+        # empty.  Absent resources must be explicitly verified as removed or
+        # never_created by the ownership check; otherwise stop fails closed.
         if api_cmds:
             own = validate_container_ownership(cfg, f_root, run_dir, "stop", log_dir)
             status["ownership"] = own
             if not own["verified"]:
                 status["errors"].append(f"ownership_uncertain:{own['reason']}")
                 status["stop_confirmed"] = False
+            elif own.get("container_state") in ("removed", "never_created"):
+                status["verified_no_resource"] = own.get("container_state")
             elif own.get("container_state") != "present":
                 status["errors"].append(f"ownership_container_state_not_present:{own.get('container_state')}")
                 status["stop_confirmed"] = False
@@ -726,10 +742,16 @@ def hook_stop(cfg: dict[str, Any], f_root: Path) -> int:
                     if not res.get("success"):
                         status["errors"].append(f"api_stop_failed:{idx}:exit={res.get('exit_code')}")
                         break
-        owned, proc_errors = validate_owned_processes(stop.get("owned_processes"), cfg["run_marker"], "stop.owned_processes")
-        if proc_errors:
-            status["errors"].extend(proc_errors)
-        elif owned:
+        elif not owned and not proc_errors:
+            own = validate_container_ownership(cfg, f_root, run_dir, "stop", log_dir)
+            status["ownership"] = own
+            state = own.get("container_state") if own.get("verified") else None
+            if own.get("verified") and state in ("removed", "never_created"):
+                status["verified_no_resource"] = state
+            else:
+                status["errors"].append("stop_no_operation_configured_or_verified_absent_state")
+                status["stop_confirmed"] = False
+        if owned:
             stopped = fw.stop_owned_pids(owned, max(100, min(timeout_ms, 2000)))
             status["owned_processes"] = stopped
             if not stopped["stopped"]:
@@ -795,17 +817,27 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         terminate_timeout_ms = int(rb.get("terminate_timeout_ms", 15_000))
 
         # Phase 1: preserve evidence before any deletion/termination.
-        preserve_results = []
-        for idx, argv in enumerate(preserve_cmds):
-            res = run_action(f"rollback-preserve-{idx:02d}", argv, stop_timeout_ms, log_dir, run_dir)
-            preserve_results.append(res)
-            if not res.get("success"):
-                status["errors"].append(f"preserve_evidence_failed:{idx}:exit={res.get('exit_code')}")
-        preserve_ok = all(r.get("success") for r in preserve_results)
+        # Destructive configurations must declare at least one real preserve
+        # command; an empty list is not evidence preservation.
+        destructive_needed = bool(cleanup_cmds or path_cleanup_cfg is not None)
+        preserve_required = destructive_needed
+        if preserve_required and not preserve_cmds:
+            preserve_results = []
+            preserve_ok = False
+            status["errors"].append("preserve_evidence_commands_missing")
+            status["cleanup_skipped_reason"] = "preserve_evidence_not_configured"
+            status["residuals"].append("preserve_evidence_not_configured")
+        else:
+            preserve_results = []
+            for idx, argv in enumerate(preserve_cmds):
+                res = run_action(f"rollback-preserve-{idx:02d}", argv, stop_timeout_ms, log_dir, run_dir)
+                preserve_results.append(res)
+                if not res.get("success"):
+                    status["errors"].append(f"preserve_evidence_failed:{idx}:exit={res.get('exit_code')}")
+            preserve_ok = all(r.get("success") for r in preserve_results)
         status["phases"].append({"name": "preserve_evidence", "actions": preserve_results, "success": preserve_ok})
 
         # Phase 2: ownership + run-bound stop confirmation before destructive cleanup.
-        destructive_needed = bool(cleanup_cmds or path_cleanup_cfg is not None)
         ownership_required = destructive_needed or bool(cfg.get("ownership"))
         own: dict[str, Any] = {"verified": True, "reason": None, "skipped": True, "container_state": None}
         if ownership_required:
@@ -814,18 +846,24 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         stop_confirmed = False
         stop_reason: Optional[str] = None
         stop_status = None
-        if not preserve_ok:
+        if not preserve_ok and status["cleanup_skipped_reason"] is None:
             status["cleanup_skipped_reason"] = "evidence_preservation_failed"
         stop_ok, stop_reason, stop_status = validate_stop_status(run_dir, cfg["run_id"])
         if stop_reason is not None and stop_reason not in ("missing", "not_confirmed"):
             status["errors"].append(f"stop_status_invalid:{stop_reason}")
         stop_confirmed = bool(stop_ok)
-        require_stop = bool(rb.get("require_stop_confirmation", destructive_needed))
+        config_stop_bypass = bool(destructive_needed and rb.get("require_stop_confirmation") is False)
+        if config_stop_bypass:
+            status["errors"].append("config_require_stop_confirmation_false_forbidden")
+            status["residuals"].append("config_require_stop_confirmation_false_forbidden")
+        require_stop = True if destructive_needed else bool(rb.get("require_stop_confirmation", False))
         if status["cleanup_skipped_reason"] is None:
-            if require_stop and not stop_confirmed:
-                status["cleanup_skipped_reason"] = "stop_not_confirmed"
+            if config_stop_bypass:
+                status["cleanup_skipped_reason"] = "require_stop_confirmation_false_forbidden"
             elif destructive_needed and not own.get("verified"):
                 status["cleanup_skipped_reason"] = f"ownership_uncertain:{own.get('reason')}"
+            elif require_stop and not stop_confirmed:
+                status["cleanup_skipped_reason"] = "stop_not_confirmed"
         ownership_phase = {
             "name": "ownership_and_stop_confirmation",
             "ownership": own,
@@ -833,7 +871,8 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             "stop_confirmed": stop_confirmed,
             "stop_reason": stop_reason,
             "require_stop_confirmation": require_stop,
-            "success": bool((not require_stop or stop_confirmed) and (not ownership_required or own.get("verified")) and preserve_ok),
+            "config_stop_bypass": config_stop_bypass,
+            "success": bool((not require_stop or stop_confirmed) and (not ownership_required or own.get("verified")) and preserve_ok and not config_stop_bypass),
         }
         status["phases"].append(ownership_phase)
         if not ownership_phase["success"]:
@@ -841,9 +880,55 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                 status["cleanup_skipped_reason"] = "cleanup_preconditions_unsatisfied"
             if preserve_ok:
                 status["errors"].append("cleanup_preconditions_unsatisfied")
-        destructive_allowed = bool(status["cleanup_skipped_reason"] is None)
         cleanup_state = own.get("container_state") if own.get("verified") else None
         cleanup_not_needed = bool(cleanup_state in ("removed", "never_created"))
+
+        # Mandatory daemon preconditions: deletion is never allowed on an empty
+        # or no-op stop-stages list, nor on a stage without ownership evidence.
+        # This is checked before any cleanup argv so a missing confirmation
+        # yields zero cleanup calls and untouched test paths.
+        stages = rb.get("stop_stages", [])
+        if not isinstance(stages, list):
+            raise HookError("rollback.stop_stages must be a list")
+        daemon_deletion_required = bool(path_cleanup_cfg is not None or (cleanup_cmds and not cleanup_not_needed))
+        daemon_stages_ready = True
+        if daemon_deletion_required:
+            if not stages:
+                daemon_stages_ready = False
+                status["errors"].append("daemon_stages_not_configured")
+                status["residuals"].append("daemon_stages_not_configured")
+                if status["cleanup_skipped_reason"] is None:
+                    status["cleanup_skipped_reason"] = "daemon_stages_not_configured"
+            else:
+                for sidx, stage in enumerate(stages):
+                    if not isinstance(stage, dict):
+                        daemon_stages_ready = False
+                        status["errors"].append(f"daemon_stage_{sidx}_invalid")
+                        status["residuals"].append(f"daemon_stage_{sidx}_invalid")
+                        continue
+                    name = stage.get("name")
+                    if not isinstance(name, str) or not STAGE_NAME_RE.match(name):
+                        daemon_stages_ready = False
+                        status["errors"].append(f"daemon_stage_{sidx}_invalid_name")
+                        status["residuals"].append(f"daemon_stage_{sidx}_invalid_name")
+                        continue
+                    cmds_raw = stage.get("commands")
+                    owned_raw = stage.get("owned_processes")
+                    has_cmds = isinstance(cmds_raw, list) and len(cmds_raw) > 0
+                    has_owned = isinstance(owned_raw, list) and len(owned_raw) > 0
+                    verify_raw = stage.get("verify_ownership_command")
+                    has_verify = isinstance(verify_raw, list) and len(verify_raw) > 0
+                    if not (has_cmds or has_owned):
+                        daemon_stages_ready = False
+                        status["errors"].append(f"daemon_stage_no_operation:{name}")
+                        status["residuals"].append(f"daemon_stage_no_operation:{name}")
+                    elif not (has_owned or has_verify or stage.get("commands_need_no_process_ownership") is True):
+                        daemon_stages_ready = False
+                        status["errors"].append(f"daemon_stage_missing_ownership_confirmation:{name}")
+                        status["residuals"].append(f"daemon_stage_missing_ownership_confirmation:{name}")
+                if not daemon_stages_ready and status["cleanup_skipped_reason"] is None:
+                    status["cleanup_skipped_reason"] = "daemon_stages_unconfirmed"
+        destructive_allowed = bool(status["cleanup_skipped_reason"] is None)
 
         # Phase 3: exact owned container/image cleanup while daemon is alive.
         cleanup_results = []
@@ -870,10 +955,7 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             cleanup_phase_success = True
 
         # Phase 4: ordered test-owned daemon stages (harnessportd -> dockerd -> containerd).
-        stages = rb.get("stop_stages", [])
-        if not isinstance(stages, list):
-            raise HookError("rollback.stop_stages must be a list")
-        stop_stages_ok = True
+        stop_stages_ok = bool(stages) and daemon_stages_ready
         for sidx, stage in enumerate(stages):
             if not isinstance(stage, dict):
                 status["errors"].append(f"stage_{sidx}_invalid")
