@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 59 synthetic regressions: 28 for Closure #1 and 31 for Closure #2 (review 8142232832 + path-cleanup/mount-safety/deletion-gate corrections) |
+| `test_r8a_t3_closure1.py` | 61 synthetic regressions: 28 for Closure #1 and 33 for Closure #2 (review 8142232832 + path-cleanup/mount-safety/deletion-gate/preflight corrections) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -234,10 +234,12 @@ Hook semantics:
   (`preserve_evidence_commands_missing`), never accepts
   `require_stop_confirmation:false` (config error/residual, cleanup skipped),
   and requires non-empty `stop_stages` where every stage has a real stop
-  operation (commands or owned processes) plus ownership evidence (owned
-  processes, verify command, or explicit
-  `commands_need_no_process_ownership:true`); empty or no-op stages prevent all
-  cleanup argv before deletion. Failed evidence preservation,
+  operation and confirmed ownership **before the first cleanup argv**:
+  stage argv is validated with `validate_cmd_list` (so `commands:[[]]` is
+  rejected), and ownership is confirmed by validated live
+  `owned_processes` records or a successful executed
+  `verify_ownership_command` result; empty, no-op, invalid-argv or
+  unverified-ownership stages prevent all cleanup argv before deletion. Failed evidence preservation,
   unconfirmed stop, wrong daemon/partial ID, or ambiguous ownership **inhibit
   all deletion** (container cleanup and test path cleanup); non-destructive
   stop/terminate still run as safe emergency shutdown, residuals are recorded,
@@ -286,11 +288,11 @@ metrics and hashes, not walked each sample.
 
 Run on F:-only mocks:
 `python3 -m unittest test_f_only_watchdog.py test_r8a_t3_closure1.py -v` →
-**67 tests, OK**, 47.388 s. Full log retained at
+**69 tests, OK**, 43.950 s. Full log retained at
 `/mnt/f/_tmp/closure2-all-tests.log` and
 `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (`closure1-*` and
-`closure2-*`). This is original 8 + 28 Closure #1 + 31 Closure #2 regressions:
+`closure2-*`). This is original 8 + 28 Closure #1 + 33 Closure #2 regressions:
 Closure #2 covers continuous host sampling/cleanup samples on initial reserve
 breach with a transient hard-limit spike and no PASS, guest/host/VHDX channel
 loss recorded as explicit unknown/degraded metrics while healthy channels keep
@@ -303,5 +305,5 @@ stopped, failed preserve/wrong daemon/partial ID/stale stop record → zero
 delete calls with safe stop still running, verified removed/never-created
 skipping deletion, separate test-path cleanup gated on stop confirmation,
 fatal cleanup exception not claimed complete, and supervisor rejection of a
-matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, mount-crossing refusal via synthetic mountinfo (below/exact target and unavailable mountinfo fail closed), malformed/truncated/NUL-containing mountinfo records failing closed without deletion (including the 5-field truncated record, invalid separator/IDs/escapes, and NUL in source/options/fstype), removal only after confirmed daemon stages, no-op stop rejection and explicit verified-absent stop acceptance, rejection of `require_stop_confirmation:false`, missing preserve commands and empty/no-op daemon confirmations with zero cleanup argv and intact path sentinels, and corrected full-cycle assertion. Real
+matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, mount-crossing refusal via synthetic mountinfo (below/exact target and unavailable mountinfo fail closed), malformed/truncated/NUL-containing mountinfo records failing closed without deletion (including the 5-field truncated record, invalid separator/IDs/escapes, and NUL in source/options/fstype), removal only after confirmed daemon stages, no-op stop rejection and explicit verified-absent stop acceptance, rejection of `require_stop_confirmation:false`, missing preserve commands and empty/no-op daemon confirmations with zero cleanup argv and intact path sentinels, preflight rejection of `commands:[[]]` and failed stage ownership verification before any cleanup argv with sentinels intact, and corrected full-cycle assertion. Real
 WSL/Docker/VHDX/API behavior remains NOT VERIFIED.
