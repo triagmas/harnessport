@@ -415,7 +415,13 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    walks each path component with `O_NOFOLLOW`/directory fds, `lstat`s every
    entry, refuses any symlink component or symlink entry (fail closed, no
    traversal, outside targets untouched; residual/nonzero) and never runs an
-   external command for path deletion. If any precondition or daemon stage is
+   external command for path deletion. It also refuses any mount crossing:
+   before deleting anything it scans `/proc/self/mountinfo` and aborts the
+   whole operation if any mount point is at or beneath any target, and every
+   directory fd opened during traversal must have an fdinfo `mnt_id` equal to
+   the root mount id (fail closed if mountinfo/fdinfo is unavailable); the
+   guest setup must still guarantee no mounts at/beneath these targets, with
+   this check as runtime enforcement. If any precondition or daemon stage is
    unconfirmed, the phase is skipped and a residual is recorded.
 6. **rollback phase termination last:** write the validated one-shot
    `r8a-t3-guest-terminal/v1` marker (run-bound, phase
@@ -502,8 +508,10 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   present/removed/never-created state; otherwise deletion is skipped with
   recorded residuals and safe stop/terminate still runs. Test-path deletion is
   a built-in fixed operation over the exact three current-run paths with
-  O_NOFOLLOW/lstat symlink refusal and no external argv; tests use an F:
-  sandbox root, real T3 uses guest root `/`. Hook lock serializes passes. Other
+  O_NOFOLLOW/lstat symlink refusal, mountinfo/fd mount-id crossing refusal,
+  and no external argv; tests use an F: sandbox root and synthetic mountinfo
+  (live mount creation not performed), real T3 uses guest root `/`. Hook lock
+  serializes passes. Other
   actions are bounded shell-free argv arrays.
 
 Invocation (future separate approval only): the supervisor config
@@ -642,6 +650,10 @@ cleanup hooks are also the watchdog/supervisor rollback path.
 - Baseline containerd/Docker separation: designed, **NOT VERIFIED** on real
   runtime; baseline containerd/data untouched in T3a. Effective config/paths/
   listeners and sanitized env must be validated at run time; any baseline path/
-  listener or drift aborts.
+  listener or drift aborts. The fixed test-path cleanup was verified with
+  synthetic mountinfo (refuses mounts at/beneath targets and unavailable
+  mountinfo); an actual live-mount crossing in WSL was not created/run and
+  remains NOT VERIFIED. The approved real run must also verify the guest setup
+  has no mounts at/beneath the test-owned target paths before cleanup.
 - Windows gate, Docker/Podman A/B/C, production certification, roadmap
   T4/T5/R8b/R9: **NOT VERIFIED / NOT STARTED**. Issue #18 remains OPEN.

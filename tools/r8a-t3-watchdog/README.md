@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 53 synthetic regressions: 28 for Closure #1 and 25 for Closure #2 (review 8142232832 + fixed path-cleanup correction) |
+| `test_r8a_t3_closure1.py` | 54 synthetic regressions: 28 for Closure #1 and 26 for Closure #2 (review 8142232832 + fixed path-cleanup/mount-safety correction) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -190,7 +190,9 @@ executed by T3a. Example shapes (mock argv in tests only):
   fixed `test_path_cleanup` object (`{"root": ..., "paths": [exact three
   current-run paths]}`, no external command/argv; `root` is `/` inside the
   real guest or an existing non-symlink F: sandbox directory for synthetic
-  tests; config validation rejects unknown keys/extra commands, wildcard/glob,
+  tests; the operation refuses mounts at/beneath targets via mountinfo and fd
+  mount-id checks and fails closed if mountinfo/fdinfo is unavailable; config
+  validation rejects unknown keys/extra commands, wildcard/glob,
   relative paths, `..`, duplicates, any target other than the exact set
   `/var/lib/harnessport/t3`, `/var/lib/harnessport/t3-workspace`,
   `/run/harnessport-t3`, and non-F: non-`/` roots), `stop_stages`,
@@ -216,7 +218,10 @@ Hook semantics:
   traversing (fail closed/residual), removes only the three exact paths, runs
   only after container cleanup and all test-daemon stages are confirmed, runs
   from guest root `/` in real T3 or an F: sandbox root in synthetic tests, and
-  is skipped with a residual otherwise; the terminate phase contains no path
+  is skipped with a residual otherwise; it refuses any mount point at or
+  beneath a target (pre-scan of `/proc/self/mountinfo`, plus every opened
+  directory's fdinfo `mnt_id` must equal the root mount id) and fails closed if
+  mountinfo/fdinfo is unavailable. The terminate phase contains no path
   deletion. Failed evidence preservation,
   unconfirmed stop, wrong daemon/partial ID, or ambiguous ownership **inhibit
   all deletion** (container cleanup and test path cleanup); non-destructive
@@ -266,11 +271,11 @@ metrics and hashes, not walked each sample.
 
 Run on F:-only mocks:
 `python3 -m unittest test_f_only_watchdog.py test_r8a_t3_closure1.py -v` →
-**61 tests, OK**, 37.445 s. Full log retained at
+**62 tests, OK**, 39.484 s. Full log retained at
 `/mnt/f/_tmp/closure2-all-tests.log` and
 `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (`closure1-*` and
-`closure2-*`). This is original 8 + 28 Closure #1 + 25 Closure #2 regressions:
+`closure2-*`). This is original 8 + 28 Closure #1 + 26 Closure #2 regressions:
 Closure #2 covers continuous host sampling/cleanup samples on initial reserve
 breach with a transient hard-limit spike and no PASS, guest/host/VHDX channel
 loss recorded as explicit unknown/degraded metrics while healthy channels keep
@@ -283,5 +288,5 @@ stopped, failed preserve/wrong daemon/partial ID/stale stop record → zero
 delete calls with safe stop still running, verified removed/never-created
 skipping deletion, separate test-path cleanup gated on stop confirmation,
 fatal cleanup exception not claimed complete, and supervisor rejection of a
-matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, removal only after confirmed daemon stages, and corrected full-cycle assertion. Real
+matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, mount-crossing refusal via synthetic mountinfo (below/exact target and unavailable mountinfo fail closed), removal only after confirmed daemon stages, and corrected full-cycle assertion. Real
 WSL/Docker/VHDX/API behavior remains NOT VERIFIED.
