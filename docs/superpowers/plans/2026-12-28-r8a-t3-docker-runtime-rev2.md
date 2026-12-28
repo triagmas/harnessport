@@ -10,6 +10,16 @@
 > restart verification; (2) the test-owned containerd/Docker runtime approach
 > and baseline preservation; and (3) the real T3 rerun. T4–T5, R8b/R9,
 > production certification and Windows gate remain out of scope.
+>
+> **Closure #1 (PR #21 review 8139982957, 2026-12-28):** the F:-only tooling
+> and this plan were revised to close P1-01/P1-02/P1-03/P2: bounded async
+> evidence/heartbeat and guaranteed child cleanup; one end-to-end guard with an
+> immutable baseline, continuous monitoring through stop/rollback, guest
+> free/usage metrics and separate logical/allocated VHDX tracking; concrete
+> `t3_supervisor.py` + `t3_stage_runner.py` + `t3_hooks.py` orchestration with
+> PID+starttime+cmdline+unit/scope ownership validation and fail-closed
+> rollback; and consistent phase/LOG_DIR/baseline wording below. 30/30
+> synthetic F:-only tests pass; no real WSL/Docker run occurred.
 
 **Original baseline plan (preserved):**
 `docs/superpowers/plans/2026-12-24-r8a-t3-docker-runtime.md` at master
@@ -68,19 +78,30 @@ its accepted API, image, sandbox and verification requirements).
   if absent from the test-owned data root; digest/ID/platform/layer mismatch or
   pull over budget aborts.
 - `RUN_ID` for the next approved run must be a new ID (for example
-  `t3-docker-YYYY-MM-DD-NN`), new F: `LOG_DIR`, new test-owned paths; never
-  overwrite attempt-1 logs or reuse a non-zero LOG_DIR.
+  `t3-docker-YYYY-MM-DD-NN`), new run root `RUN_DIR` on F: with nested new
+  `GUARD_DIR=RUN_DIR/guard` as the watchdog `--log-dir` (historical name
+  `LOG_DIR` is not reused), and new test-owned paths; never overwrite
+  attempt-1 logs or reuse a non-zero run/guard directory. `RUN_DIR` is created
+  by `t3_supervisor.py`; `GUARD_DIR` must not pre-exist when the watchdog starts.
 - `T3_ENV_ID`/`T3_DAEMON_ID`: discovered at run time from the copied binary and
   test-owned daemon; recorded before use.
 - Resource/disk limits remain: container CPU 0.5 core, RAM 512 MiB, PIDs 64,
   network none, read-only rootfs, non-root 65532:65532, `/tmp` tmpfs 64 MiB
   noexec/nosuid/nodev, `/workspace` RO and `/data` RW under test-owned dirs,
   verification-to-stop deadline 120 s.
-- Host/distro budgets enforced by watchdog: F: free hard floor 4 GiB + reserve
-  512 MiB; artifact hard max 4 GiB + reserve 256 MiB; VHDX growth hard max
-  512 MiB + reserve 64 MiB; VHDX absolute size measured and recorded (optional
-  absolute cap if approved); distro free floor ≥2 GiB before runtime start
-  and ≥1 GiB throughout; sampling interval 250 ms (maximum allowed 1000 ms).
+- Host/distro budgets under the **single end-to-end guard** (Closure #1):
+  F: free hard floor 4 GiB + reserve 512 MiB; artifact hard max 4 GiB + reserve
+  256 MiB; VHDX growth hard max 512 MiB + reserve 64 MiB; VHDX absolute size
+  measured and recorded (optional absolute cap if approved); VHDX **logical**
+  `st_size` and **allocated** `st_blocks*512` tracked/capped separately; guest
+  free floor ≥2 GiB before runtime start and ≥1 GiB throughout with reserve
+  256 MiB; guest run-owned growth max 512 MiB + reserve 64 MiB; sampling
+  interval 250 ms (maximum allowed 1000 ms).
+- **Enforceability caveat:** polling at 250 ms/1 s is a backstop, not proof of
+  a hard cap. Reserves are headroom for bounded stop/rollback, not a guarantee.
+  Any stage with a true hard limit must have an enforceable quota where
+  available or reserved headroom backed by a known write bound; otherwise the
+  stage must not run and is marked NOT ENFORCED/BLOCKED (§6, §8).
 
 ## 3. Isolation remediation plan — only `r8a-runtime`, reversible
 
@@ -113,23 +134,36 @@ All commands below require the separate remediation approval; they were **NOT
 executed in T3a**. `WSL_EXE` denotes the approved
 `/mnt/c/Windows/System32/wsl.exe`; no C: access is authorized in T3a.
 
-1. **Backup first (F: and inside distro):** record `sha256sum /etc/wsl.conf`,
-   copy exact bytes via stdin to `LOG_DIR/wsl.conf.orig` and to
-   `/var/lib/harnessport/t3a/wsl.conf.orig` (new backup file only), mode 0600.
-   Verify backup SHA-256 equals current; abort if distro is not `r8a-runtime`
-   or backup differs. Record `wsl.exe -l -v` before: `r8a-runtime` Stopped is
-   baseline; other distros must not be changed by this step.
-2. **Atomic write only the target file:** create temporary file in `/etc` with
-   exact candidate content, `chmod 0644`, `mv` over `/etc/wsl.conf`, verify
-   `sha256sum` and `cat` equal candidate. Do not touch `/etc/fstab`.
-3. **Targeted restart only:** `WSL_EXE --terminate r8a-runtime`; verify
+1. **Verify identity + expected baseline before replacing:** require
+   `WSL_DISTRO_NAME=r8a-runtime`, a non-symlink regular `/etc/wsl.conf`,
+   `lstat` size/mode/uid/gid/mtime, exact bytes, and SHA-256 recorded. In
+   attempt 1 the file contained only `[boot] systemd=true`; the expected
+   baseline literal is `[boot]\nsystemd=true\n` (20 bytes, SHA-256
+   `ca76852426d685301ce8b4461d2bc40d1901c93aea8c0b4b684707c94e4cf507`).
+   If current bytes/hash differ, **STOP** (unexpected baseline) rather than
+   overwrite; no other `/etc/wsl.conf` keys are authorized.
+2. **Backup first (F: and inside distro):** copy exact verified bytes via stdin
+   to new paths `RUN_DIR/wsl.conf.orig` and
+   `/var/lib/harnessport/t3a/wsl.conf.orig` (both must be absent; regular files,
+   mode 0600, root-owned; never overwrite). Verify each backup's SHA-256, size
+   and metadata equal the recorded current file; abort on any difference or
+   if `wsl.exe -l -v` does not show `r8a-runtime` Stopped (other distros must
+   not be changed by this step).
+3. **Atomic write only the target file:** re-check target still matches the
+   verified baseline hash and is not a symlink; create a temporary regular file
+   in `/etc`, exact candidate content, `chmod 0644`, fsync, atomic rename over
+   `/etc/wsl.conf`; verify target lstat (regular, not link, mode 0644) and
+   SHA-256/content equal candidate. Do not touch `/etc/fstab` or any other file.
+4. **Targeted restart only:** `WSL_EXE --terminate r8a-runtime`; verify
    `wsl.exe -l -v` shows only `r8a-runtime` transitioned and other distros
    were not terminated/changed. Start only `r8a-runtime` as root for read-only
    verification. Never use `wsl --shutdown` or change `.wslconfig`.
-4. **Mandatory post-restart verification (all recorded to F: LOG_DIR):**
+5. **Mandatory post-restart verification (all recorded to F: RUN_DIR):**
    - **Systemd:** PID 1 `systemd`; `systemctl is-system-running` healthy;
      `containerd.service` baseline active/enabled; Docker/Podman
-     service/socket inactive/disabled as baseline.
+     service/socket inactive/disabled as baseline. The baseline containerd
+     PID/starttime/cgroup **must be snapshotted again after this restart**
+     (PID changes are expected); do not compare PIDs across the restart.
    - **Mounts/shared surfaces:** `findmnt -rn -o
      TARGET,FSTYPE,SOURCE,OPTIONS,PROPAGATION` and `/proc/mounts` must show:
      no `9p`, `drvfs`, `plan9`, `virtiofs`; no `/mnt/c`, `/mnt/d`, `/mnt/e`,
@@ -151,7 +185,7 @@ executed in T3a**. `WSL_EXE` denotes the approved
    - **Actual isolation:** `test ! -e /mnt/c` … `/mnt/i`, `/mnt/wsl`,
      `/mnt/wslg`; no host drive/drvfs accessible; no Windows interop; no
      test-owned runtime started yet; VHDX still on F:.
-5. **Go/no-go gate:** local `r8a-runtime` settings are locally sufficient
+6. **Go/no-go gate:** local `r8a-runtime` settings are locally sufficient
    **only if every check above passes** (in particular WSLg and `/mnt/wsl`
    shared mounts/sockets are gone or the owner explicitly approves a revised
    isolation boundary; this plan does not weaken the strict gate). If WSLg or
@@ -159,7 +193,7 @@ executed in T3a**. `WSL_EXE` denotes the approved
    **STOP — local-only remediation FAIL/BLOCKED; do not unmount host-shared
    infrastructure, do not change global `.wslconfig`, do not weaken preflight;
    propose the separate F: VM alternative (§4) for owner review.**
-6. **Reversible rollback of this change:** restore exact original bytes from
+7. **Reversible rollback of this change:** restore exact original bytes from
    `/var/lib/harnessport/t3a/wsl.conf.orig` (or F: backup via approved stdin) to
    `/etc/wsl.conf`, verify SHA-256 equals `wsl.conf.orig`, `WSL_EXE --terminate
    r8a-runtime`, start only `r8a-runtime` to verify original mounts/interop
@@ -183,10 +217,11 @@ QEMU/other hypervisor VM on F: proposed for owner decision). Requirements:
 - Install Docker/containerd inside the VM only under separate owner approval;
   use test-owned data root/socket/state inside VM exactly as §5; no host
   systemd services or `/var/lib/docker` touched.
-- Run the same T3 API/sandbox verification, external watchdog monitoring the
-  VM disk VHDX on F: and F: artifact/free space, same stop/rollback hooks
-  (stop guest test processes, preserve evidence, stop/delete only owned VM
-  after approval), same budgets.
+- Run the same T3 API/sandbox verification under the same single-guard
+  supervisor/watchdog monitoring the VM disk VHDX on F: and F: artifact/free
+  space, with the same stop/rollback ownership/order hooks (stop guest test
+  processes, preserve evidence, stop/delete only owned VM after approval),
+  guest probe and budgets.
 - Do not deploy or create the VM in T3a; owner must first confirm hypervisor
   availability, exact F: paths, network/offline image policy and rollback.
   Without an approved alternative, T3 stays BLOCKED.
@@ -200,9 +235,12 @@ disabled; Podman inactive/disabled; `/var/lib/docker` pre-existed with
 exists; `/etc/docker/daemon.json` absent; no `/var/run/docker.sock`. Never stop,
 disable, delete, migrate or prune the baseline containerd/service/data.
 
-### 5.1 Baseline snapshot (read-only, before any test mutation)
+### 5.1 Baseline snapshot (read-only, after targeted restart, before test mutation)
 
-Record in F: `LOG_DIR/baseline-runtime.txt`:
+The authoritative baseline snapshot is taken **after** the §3.2 targeted
+restart (the pre-restart attempt-1 snapshot is historical only): containerd
+PID/starttime/cgroup change across restart, so PID identity is never compared
+across it. Record in F: `RUN_DIR/baseline-runtime.txt`:
 - `systemctl show -p ActiveState,SubState,UnitFileState` for `docker.service`,
   `docker.socket`, `containerd.service`, `containerd.socket`, `podman.service`,
   `podman.socket`; `pgrep -af` PIDs/command lines for containerd/dockerd/podman;
@@ -231,13 +269,31 @@ where appropriate):
   `containerd config default`; never edit system config),
   `/var/lib/harnessport/t3/docker-data`, `/var/lib/harnessport/t3/docker-cli-config`,
   `/var/lib/harnessport/t3/logs`, `/var/lib/harnessport/t3/state`,
-  `/var/lib/harnessport/t3/bin` (reused binary mode 0555);
+  `/var/lib/harnessport/t3/bin` (reused binary mode 0555, copied from the
+  guard-verified `RUN_DIR/harnessportd` inside the guarded stage; no rebuild);
 - runtime/sockets: `/run/harnessport-t3/containerd.sock`,
   `/run/harnessport-t3/docker.sock`, `/run/harnessport-t3/containerd-state`,
   `/run/harnessport-t3/docker-exec`, PID files
   `/run/harnessport-t3/containerd.pid`, `/run/harnessport-t3/dockerd.pid`;
 - workspace: `/var/lib/harnessport/t3-workspace/readonly` (root 0755),
   `/var/lib/harnessport/t3-workspace/writable` (65532:65532 0750).
+
+**Effective-config and environment validation before startup (mandatory):**
+- Run test-owned processes with a minimal explicit environment (e.g. `env -i`
+  plus only `PATH`, run-owned `HOME`/`DOCKER_CONFIG`, `LANG=C`, `TZ=UTC`). Do
+  not inherit unsanitized `DOCKER_*`, `CONTAINERD_*`, proxy or config-path
+  overrides; reject rather than silently accepting conflicting inherited env.
+- Generate/parse the effective run-owned containerd config (do not edit
+  `/etc/containerd/config.toml`): every `root`, `state`, socket/address and
+  plugin root/socket path must resolve under `/var/lib/harnessport/t3` or
+  `/run/harnessport-t3`; reject any `/var/lib/containerd`, `/run/containerd`,
+  `/var/lib/docker`, `/var/run/docker.sock`, system plugin directory/socket or
+  external listener before daemon start. Record the effective config digest.
+- Validate the dockerd argv/environment and effective API/data/exec roots;
+  only `/run/harnessport-t3/docker.sock` may be exposed (root-only Unix socket),
+  no TCP/external listener, no baseline paths. After start verify `ss -ltnup`
+  and `ss -lx` show no unexpected listeners/sockets and `docker info` roots are
+  run-owned.
 
 Future approved startup (test-owned processes only; never start
 `docker.service`/`docker.socket`):
@@ -277,97 +333,157 @@ Future approved startup (test-owned processes only; never start
 
 ### 5.3 Baseline/runtime rollback (exact order; no baseline deletion)
 
-1. Stop API mutations; capture sanitized logs/evidence to F: LOG_DIR.
-2. Resolve/stop/remove exactly owned test container and pinned image (only if
-   absent at baseline) using test-owned socket; no prune, no prefix removal.
-3. Stop test-owned `harnessportd`, then test-owned dockerd PID from
-   `dockerd.pid`, then test-owned containerd PID from `containerd.pid`; verify
-   PID + starttime/command line before signal; SIGTERM then bounded SIGKILL;
-   verify both gone.
-4. Verify baseline containerd PID/starttime/unit active+enabled unchanged,
-   `/var/lib/docker/engine-id` hash and inventory unchanged,
-   `/var/lib/containers` untouched, Docker/Podman units still inactive/disabled,
-   no `/var/run/docker.sock`, no test TCP listener.
-5. Remove only approved test-owned paths/dirs under
-   `/var/lib/harnessport/t3`, `/var/lib/harnessport/t3-workspace`,
-   `/run/harnessport-t3` (after exact verification; never wildcard-delete
-   `/var/lib/harnessport` or any baseline path).
-6. Terminate distro last (or restore `/etc/wsl.conf` first only if approved
-   rollback of isolation); verify `r8a-runtime` Stopped and baseline service
-   data preserved. If ownership/stop uncertain: fail closed, preserve evidence,
-   report residual state; no uncertain deletion.
+Implemented by `tools/r8a-t3-watchdog/t3_hooks.py` (stop + rollback), wired as
+the watchdog hooks and supervisor emergency fallback. Exact fixed order:
 
-## 6. External F:-only watchdog (mandatory for every bounded stage)
+1. **stop hook (watchdog first hook):** verify exact ownership (manifest
+   `{run_id, container.id, image_id, labels}` + read-only verification command
+   output must match; labels include `harnessport.owner=core`,
+   `harnessport.sandbox=<run_id>`) and run only bounded freeze/stop API
+   mutations. Optionally stop locally owned workload processes after PID +
+   `/proc` starttime + `run_marker` in cmdline (+ optional unit/scope) checks.
+   It never deletes containers/images or stops daemons. A failed/uncertain stop
+   is reported and does not get bypassed.
+2. **rollback hook, phase preserve_evidence:** capture sanitized logs/evidence
+   to F: before any deletion or termination.
+3. **rollback phase ownership/stop confirmation:** require verified ownership
+   and `stop-status.json` success/stop_confirmed before any destructive cleanup.
+4. **rollback phase owned cleanup (daemon alive):** resolve/stop/remove exactly
+   the owned test container and pinned image (only if absent at baseline) using
+   the test-owned socket and exact IDs; no prune/prefix/wildcard. If stop or
+   ownership is uncertain, **skip this phase** (fail closed), preserve evidence,
+   and record residuals.
+5. **rollback phase ordered test daemons:** stop test-owned `harnessportd`,
+   then test-owned dockerd (`dockerd.pid`), then test-owned containerd
+   (`containerd.pid`); verify PID + starttime + cmdline/run marker (+ cgroup
+   unit/scope where provided) before each signal, SIGTERM then bounded SIGKILL,
+   verify gone. Mismatch/uncertainty skips that stage and records residual.
+6. **rollback phase termination last:** write the guest-stop marker (only for
+   this final step), verify baseline containerd (post-restart PID/starttime/
+   unit) active+enabled, `/var/lib/docker/engine-id` hash/inventory unchanged,
+   `/var/lib/containers` untouched, Docker/Podman units inactive/disabled, no
+   `/var/run/docker.sock`/test TCP listener, then remove only approved exact
+   test-owned paths under `/var/lib/harnessport/t3`,
+   `/var/lib/harnessport/t3-workspace`, `/run/harnessport-t3` (never
+   wildcard-delete `/var/lib/harnessport` or baseline path). Terminate
+   `r8a-runtime` last (restore `/etc/wsl.conf` first only on approved rollback
+   of isolation, exact verified bytes/hash) and verify Stopped + baseline data
+   preserved. Residuals make the hook exit nonzero; never restart or retry
+   blindly. A concurrent `hook.lock` makes the second pass fail closed.
 
-Tool: `tools/r8a-t3-watchdog/f_only_watchdog.py` and tests in the same
-directory; design/exit codes in `tools/r8a-t3-watchdog/README.md`. It is external
-to the child, uses only F:-local state/evidence, and never calls WSL/Docker/
-Podman itself. Every bounded build/start/isolation/pull/API stage is run as a
-watchdog child under `--require-hooks` (build is skipped via binary reuse).
+## 6. F:-only guard, outer supervisor and hooks (Closure #1 implementation)
 
-Required watchdog behavior (implemented and synthetically tested in T3a):
-- sample interval configurable up to 1000 ms (T3 uses 250 ms); observed gaps
-  >1000 ms or >`max-sample-gap-ms`, sample exceptions, missing/unreadable VHDX/
-  artifact path or evidence-write failure fail closed (exit 11);
-- monitor F: free space (`statvfs`), absolute VHDX size + growth relative to
-  preflight baseline, artifact total/new bytes relative to baseline;
-- emergency reserve triggers **before** hard limits: free below
-  `floor + reserve` (4 GiB + 512 MiB), artifacts above `4 GiB - 256 MiB`,
-  VHDX growth above `512 MiB - 64 MiB`; hard limit breaches also abort;
-- stop actual test processes: own child process group/session plus tracked
-  descendants (PID + `/proc` starttime, including setsid descendants), then
-  JSON-argv `--stop-command-json` for in-distro test-owned processes;
-  `--rollback-command-json` runs after stop and writes bounded stdout/stderr,
-  exit code, timeout, hashes and timestamps;
-- preserve `timeseries.jsonl` (flush+fsync every sample), `events.jsonl`,
-  atomic `last-state.json`, `summary.json` (peaks/breaches/primary and final
-  exit codes), `stop.json`, `rollback.json`, `exit-code.txt`, child/hook logs;
-- exit codes: 0 success; 2 config; 10 threshold/reserve; 11 monitoring; 12
-  cancellation (SIGINT/SIGTERM/cancel-file); 13 child failure; 14 stop failure;
-  15 rollback failure. Success does not invoke abort hooks; all non-success
-  paths run stop + rollback and record evidence.
-- **T3 invocation:** `python3 "/mnt/f/_Project/DSH WSL/tools/r8a-t3-watchdog/f_only_watchdog.py"`
-  with `--f-root /mnt/f`, new F: `--log-dir`, `--vhdx
-  /mnt/f/WSL/r8a-runtime/ext4.vhdx`, `--artifact LOG_DIR` and run-owned F:
-  temp dirs only, limits above, `--command-json` = bounded stage runner,
-  `--stop-command-json` = hook that kills only test-owned PIDs inside
-  `r8a-runtime` (PID files `/run/harnessport-t3/*.pid` and
-  `/var/lib/harnessport/t3/*.pid`, verified cmdline/starttime; fallback
-  targeted `--terminate r8a-runtime` only if exact PID stop fails, recording
-  that baseline containerd stops only via distro termination and baseline data
-  remains intact), `--rollback-command-json` = ordered §5.3 rollback + wsl.conf
-  restoration only if approved, `--require-hooks`. `LOG_DIR` must be new; no
-  pre-existing data or logs overwritten.
-- If the watchdog itself is SIGKILLed or host power is lost, hooks cannot run;
-  the outer approved runner must supervise the watchdog and preserve
-  last-state/timeseries; this residual limitation is explicitly recorded.
+Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
+- `f_only_watchdog.py`: external guard for **one** bounded child. No
+  WSL/Docker/Podman/registry call. Asynchronous bounded evidence writer/queue,
+  bounded JSON writes, independent heartbeat thread; sampler stays active
+  through child stop and both hooks. Host free/artifact/VHDX budgets with one
+  immutable preflight baseline; VHDX logical and allocated bytes tracked
+  separately; guest free/run growth from fresh `--guest-metrics-file` under
+  `--require-guest-metrics`; missing/stale/ready loss fails closed. Stop and
+  rollback hooks are shell-free bounded argv arrays; exceptions/timeouts in
+  hooks or evidence cannot bypass child-tree cleanup. Pre-Popen cancellation
+  prevents spawn. Child subreaper detects escaped/reparented stage work; a
+  launcher exit 0 with leftover work is not success. Monitoring through
+  stop/rollback records `cleanup_breaches`/`cleanup_monitor_error`.
+- `t3_supervisor.py`: outer F:-only runner and independent heartbeat monitor.
+  Creates a **new** `RUN_DIR` and nested new `GUARD_DIR` (never reuses a
+  pre-existing LOG_DIR; `--log-dir` is `GUARD_DIR`, while `--artifact` is the
+  run root containing binary copy/stations). Starts the guest probe loop
+  (fresh ready/not-ready snapshot under RUN_DIR), launches **one** watchdog
+  wrapping `t3_stage_runner.py` for the entire run (binary copy, isolation,
+  runtime start, API cycle, between-stage work, stop/rollback), and monitors
+  `GUARD_DIR/heartbeat.json` independently. On heartbeat loss/hang or watchdog
+  exit 14/15/missing/mismatched summary, it stops only its watchdog group and
+  PID+starttime-validated heartbeat child, invokes bounded emergency
+  stop→rollback hooks once, reports residuals and never restarts. Exit 16.
+- `t3_stage_runner.py`: guard child executing ordered stage argv arrays without
+  a shell, per-stage timeouts, stage logs/results under RUN_DIR. Enables child
+  subreaper; detached/escaped stage descendants are stopped and make exit
+  nonzero (so watchdog sees child failure and runs hooks).
+- `t3_hooks.py`: concrete `stop`/`rollback` hooks implementing §5.3.
+  Ownership: manifest exact IDs/labels + verification command output exact
+  match; local processes require PID + `/proc/PID/stat` starttime + `run_marker`
+  in cmdline + optional cgroup unit/scope; baseline/unrelated processes are
+  never signalled. Destructive cleanup requires confirmed stop and verified
+  ownership; otherwise skipped with recorded residuals. Hook lock serializes
+  passes. All actions are bounded shell-free argv arrays.
 
-## 7. Revised T3 task sequence (future approval only)
+Invocation (future separate approval only): the supervisor config
+(`schema r8a-t3-supervisor/v1`) is a run-owned F: JSON built from this plan's
+`RUN_ID`, `RUN_DIR=/mnt/f/_tmp/<RUN_ID>` (new), `GUARD_DIR=RUN_DIR/guard` (new),
+VHDX `/mnt/f/WSL/r8a-runtime/ext4.vhdx`, artifact `RUN_DIR`, guest probe argv,
+watchdog argv (limits/guest/stop-marker values above), and hook/emergency argv
+pointing at `t3_hooks.py` + the hook config. The hook config
+(`schema r8a-t3-hooks/v1`) carries the ownership manifest, verification
+command, API stop commands, preserve/cleanup/stage/terminate argv arrays and
+`guest_stop_marker=RUN_DIR/guest-terminated.marker`. The stage config
+(`schema r8a-t3-stages/v1`) lists R1-R5 stages; no per-stage guard/baseline is
+created. All command argv targets and paths are validated under F: by these
+tools; real T3 config is dry-run reviewed before approval. `LOG_DIR` is not
+created before the guard; the runner creates artifacts inside the already
+monitored `RUN_DIR` after the single baseline is captured.
 
-- **T0 Approval gate (blocking):** owner separately approves exact isolation
-  change, baseline runtime plan, watchdog invocation/hook commands, new RUN_ID
-  and LOG_DIR, and T3 rerun. Missing/ambiguous approval = NOT STARTED/BLOCKED.
-- **T1 Provenance/reused binary:** record main HEAD/status/worktrees/stash; verify
-  docs-only delta from `BUILD_SHA`; verify worktree HEAD/tree/clean/binary SHA
-  as §2; create new LOG_DIR; read-only F: VHDX check (`/mnt/f/WSL/r8a-runtime/ext4.vhdx`
-  size 2,327,838,720 baseline from attempt 1, mtime, F: free ≥ floor+reserve);
-  copy reused binary to LOG_DIR/harnessportd; verify SHA; **no cargo rebuild**.
-- **T2 Isolation remediation + verification:** execute §3 under watchdog;
-  record all checks; go/no-go gate. Fail => rollback config as §3.6 and stop;
-  if WSLg/shared mounts remain => local remediation BLOCKED, present §4 VM
-  proposal, no weakening.
-- **T3 Baseline/runtime startup:** snapshot baseline §5.1; create test-owned
-  dirs/copy binary; start test-owned containerd+dockerd and verify §5.2; no
-  system docker service, no baseline data changes.
-- **T4-T5 API sandbox cycle:** retain all accepted Rev 1 checks (daemon identity,
-  pinned image inspect/pull, doctor/env ID, limited test-mode harnessportd on
-  loopback 127.0.0.1:41801, one owned sandbox create/approve/start/verify/stop/
-  remove within 120 s, negative socket refusal, cgroup/mount/cap checks,
-  redacted logs/token handling); adapt only endpoint/data/config paths per §5.
-- **T6 Ordered rollback:** §5.3 plus watchdog hooks; preserve evidence; if
-  isolation change was applied, restore `/etc/wsl.conf` only on approved
-  rollback and verify; terminate `r8a-runtime` last as baseline Stopped.
-- **T7 Report/stop:** PASS only for one real bounded Docker owned-sandbox run
+**Enforceability policy:** the reserve triggers emergency stop before hard
+limits (host free < floor+512 MiB, artifact > 4 GiB−256 MiB, VHDX growth >
+512 MiB−64 MiB, guest free < 1 GiB+256 MiB, guest growth > 512 MiB−64 MiB;
+hard breaches also abort). Because polling/stop is not a hard quota, each
+write-heavy stage must declare a known write bound or use an enforceable quota
+(e.g., qgroup/loop/cgroup storage quota where the approved environment
+supports it); if the bound/quota cannot be established, the stage is not
+started (NOT ENFORCED/BLOCKED), and the report must not claim floor/cap
+compliance as proved by polling alone. A SIGKILL/power loss of the supervisor
+itself cannot run hooks; the outer supervisor reduces (not eliminates) this
+residual risk, which is explicitly reported.
+
+## 7. Revised T3 runbook phases (future approval only; unambiguous labels)
+
+Phase labels below are runbook labels and do not rename roadmap phases R8a/R8b
+(or roadmap T4/T5). All phases R1-R5 execute inside the **single** guard
+(`t3_supervisor.py` → one `f_only_watchdog.py` → `t3_stage_runner.py`); R5
+cleanup hooks are also the watchdog/supervisor rollback path.
+
+- **R0 Approval gate (blocking):** owner separately approves exact isolation
+  change, post-restart baseline snapshot, test-owned runtime plan, run-owned
+  supervisor/hook/stage configs and argv, new `RUN_ID`, new `RUN_DIR` and
+  nested `GUARD_DIR`, and T3 rerun (all R1-R5 artifacts under RUN_DIR). Missing/ambiguous approval =
+  NOT STARTED/BLOCKED.
+- **R1 Guarded provenance/run-root (stage inside one guard):** supervisor
+  creates new `RUN_DIR` + `RUN_DIR/supervisor`; heartbeat/guest probe start;
+  runner stage records main HEAD/status/worktrees/stash, docs-only delta from
+  `BUILD_SHA`, worktree HEAD/tree/clean/binary SHA (§2), read-only VHDX check
+  (baseline size 2,327,838,720 B, mtime, F: free ≥ floor+reserve), copies
+  reused binary into `RUN_DIR/harnessportd` and verifies SHA; **no cargo
+  rebuild**. These artifacts are inside the already monitored `RUN_DIR`; the
+  baseline is the guard's single preflight baseline, never reset per stage.
+  `RUN_DIR`/`GUARD_DIR` are new (GUARD_DIR does not pre-exist when the
+  watchdog starts); attempt-1 LOG_DIR is untouched.
+- **R2 Guarded isolation remediation + verification:** execute §3 in a runner
+  stage; record all checks; go/no-go gate. Fail => rollback §5.3 via hooks and
+  stop; if WSLg/shared mounts remain => local remediation BLOCKED, present §4
+  VM proposal, no weakening.
+- **R3 Guarded baseline/runtime startup:** snapshot baseline §5.1 **after**
+  targeted restart; validate effective run-owned config/env/paths (§5.2);
+  create run-owned dirs; start test-owned containerd+dockerd and verify §5.2;
+  no system docker service, no baseline data changes.
+- **R4 Guarded API/sandbox verification (roadmap R8a):** retain all accepted
+  Rev 1 checks (daemon identity, pinned image inspect/pull, doctor/env ID,
+  limited test-mode harnessportd on loopback 127.0.0.1:41801, one owned sandbox
+  create/approve/start/verify/stop/remove within 120 s, negative socket
+  refusal, cgroup/mount/cap checks, redacted logs/token handling); adapt only
+  endpoint/data/config paths per §5. These are roadmap R8a checks, not roadmap
+  T4/T5.
+- **R5 Guarded ordered rollback/teardown:** execute §5.3 through
+  `t3_hooks.py stop` then `t3_hooks.py rollback` (watchdog hooks and supervisor
+  emergency fallback): preserve evidence, verify ownership/stop, clean owned
+  container/image while daemon alive, stop test-owned daemons in order, write
+  guest-stop marker, terminate `r8a-runtime` last (restore `/etc/wsl.conf` only
+  on approved isolation rollback, exact verified bytes/hash). On any abort or
+  uncertain preconditions, no unsafe deletion; residuals reported. Success
+  normal path may run R5 cleanup as the final guarded stage; the same hooks are
+  used for abort (hooks not skipped on watchdog failure). Hook failure yields
+  exit 14/15; supervisor emergency yields 16 and never restarts.
+- **R6 Report/stop:** PASS only for one real bounded Docker owned-sandbox run
   if every check/evidence/rollback passes; otherwise FAIL/BLOCKED with first
   failed assertion and rollback outcome. Always label TEST MODE / NOT
   CERTIFICATION. Do not merge/deploy/close Issue #18/start next phase; stop
@@ -376,14 +492,28 @@ Required watchdog behavior (implemented and synthetically tested in T3a):
 ## 8. Remaining risks / status
 
 - Attempt 1 T3: FAIL/BLOCKED at isolation preflight; API/container cycle NOT RUN.
+- Closure #1 (PR #21 review 8139982957): tools/plan revised; **30/30 synthetic
+  F:-only tests pass** (original 8 + 22 regressions, log
+  `docs/reviews/2026-12-28-r8a-t3a-closure1-tests.txt`); no real WSL/Docker/
+  Podman/registry action performed. Pending owner re-review; PR #21 not merged.
 - Isolation after `/etc/wsl.conf` change: **NOT VERIFIED** (WSL not run in T3a);
-  WSLg/shared `/mnt/wsl` may remain, forcing VM alternative.
+  WSLg/shared `/mnt/wsl` may remain, forcing VM alternative. Baseline
+  containerd PID changes across the targeted restart; snapshot authority is
+  post-restart (§5.1).
 - Reused binary provenance: verified by exact SHA/tree/hash/copy; no rebuild
   performed; preflight must re-check; binary lacks embedded build SHA string.
-- Watchdog: implemented and synthetically tested on F: (8/8 PASS); not run on
-  real WSL/Docker yet; SIGKILL/power-loss residual risk; sampling is not a
-  kernel cap; reserves bounded by sample interval.
+- Watchdog/supervisor/hooks: implemented and synthetically tested on F: mocks;
+  **not run on real WSL/Docker/VHDX**. SIGKILL/power loss of the supervisor
+  still cannot execute fallback. **Polling is a backstop, not a kernel quota or
+  proof of floor/cap compliance:** sampling/reserve headroom cannot prevent
+  between-sample overshoot; hard limits require enforceable quota or reserved
+  headroom with known write bound, otherwise stage NOT ENFORCED/BLOCKED.
+  Guest probe readiness/value quality depends on the approved probe command and
+  freshness bound; final distro termination is the only accepted ready=false
+  step, gated by the stop marker.
 - Baseline containerd/Docker separation: designed, **NOT VERIFIED** on real
-  runtime; baseline containerd/data untouched in T3a.
-- Windows gate, Docker/Podman A/B/C, production certification, T4/T5/R8b/R9:
-  **NOT VERIFIED / NOT STARTED**. Issue #18 remains OPEN.
+  runtime; baseline containerd/data untouched in T3a. Effective config/paths/
+  listeners and sanitized env must be validated at run time; any baseline path/
+  listener or drift aborts.
+- Windows gate, Docker/Podman A/B/C, production certification, roadmap
+  T4/T5/R8b/R9: **NOT VERIFIED / NOT STARTED**. Issue #18 remains OPEN.

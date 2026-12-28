@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""F:-only stop/rollback hooks for the R8a T3 supervisor/watchdog (dry-run/mocks).
+
+The hooks are shell-free and path-confined to --f-root.  They never call
+WSL/Docker/Podman themselves; environment actions are supplied as bounded argv
+arrays in a run-owned JSON config (future T3 approval only; synthetic tests use
+mock argv helpers under /mnt/f/_tmp).
+
+Contract:
+- ``stop`` performs only ownership-verified freeze/stop API mutations and
+  stops locally owned workload processes.  It never deletes containers/images
+  or daemons.
+- ``rollback`` runs strictly in order: preserve evidence, verify exact
+  ownership/stop confirmation, clean owned container/image while daemon is
+  alive, stop test-owned daemon stages in listed order (harnessportd, dockerd,
+  containerd), then terminate the daemon/distro last.  If stop/ownership is
+  uncertain, destructive cleanup is skipped (fail closed), later non-destructive
+  stop/terminate steps still run, residuals are reported and exit is nonzero.
+- Local process ownership requires PID + /proc starttime + run marker in
+  cmdline (and optional unit/scope cgroup substring).  Baseline processes
+  without the run marker are never signalled.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import fcntl
+import json
+import os
+import re
+import stat
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import f_only_watchdog as fw  # noqa: E402
+
+MAX_JSON_BYTES = 256 * 1024
+STAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_KIND_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+class HookError(Exception):
+    pass
+
+
+def utc_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def resolve_under_f(root: Path, raw: str, label: str, *, must_exist: bool = False, want_dir: bool = False) -> Path:
+    if not raw or not isinstance(raw, str):
+        raise HookError(f"{label} is empty/non-string")
+    p = Path(raw)
+    if not p.is_absolute():
+        raise HookError(f"{label} must be absolute: {raw}")
+    try:
+        resolved = p.resolve(strict=False) if not must_exist else p.resolve(strict=True)
+    except OSError as exc:
+        raise HookError(f"{label} cannot be resolved: {raw}: {exc}") from exc
+    try:
+        common = os.path.commonpath([str(root), str(resolved)])
+    except ValueError as exc:
+        raise HookError(f"{label} is outside F root: {raw}") from exc
+    if common != str(root):
+        raise HookError(f"{label} escapes F root: {raw} -> {resolved}")
+    if must_exist and not resolved.exists():
+        raise HookError(f"{label} does not exist: {resolved}")
+    if want_dir and must_exist and not resolved.is_dir():
+        raise HookError(f"{label} must be a directory: {resolved}")
+    return resolved
+
+
+def read_json_file(path: Path, label: str) -> Any:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise HookError(f"{label} must be a regular non-symlink file: {path}")
+    if int(st.st_size) > MAX_JSON_BYTES:
+        raise HookError(f"{label} exceeds {MAX_JSON_BYTES} bytes: {path}")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HookError(f"{label} parse failed: {type(exc).__name__}: {exc}") from exc
+
+
+def load_config(config_path: Path, f_root: Path) -> dict[str, Any]:
+    cfg_path = resolve_under_f(f_root, str(config_path), "config", must_exist=True)
+    cfg = read_json_file(cfg_path, "config")
+    if not isinstance(cfg, dict) or cfg.get("schema") != "r8a-t3-hooks/v1":
+        raise HookError("config schema must be r8a-t3-hooks/v1")
+    if not isinstance(cfg.get("run_id"), str) or not cfg["run_id"]:
+        raise HookError("config.run_id must be non-empty string")
+    if not isinstance(cfg.get("run_marker"), str) or not cfg["run_marker"]:
+        raise HookError("config.run_marker must be non-empty string")
+    run_dir = resolve_under_f(f_root, str(cfg.get("run_dir", "")), "run_dir", must_exist=True, want_dir=True)
+    cfg["_run_dir"] = run_dir
+    return cfg
+
+
+def validate_cmd_list(value: Any, label: str) -> list[list[str]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HookError(f"{label} must be a list of argv arrays")
+    out: list[list[str]] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, list) or not item or not all(isinstance(x, str) and x != "" for x in item):
+            raise HookError(f"{label}[{idx}] must be a non-empty argv array of non-empty strings")
+        out.append(item)
+    return out
+
+
+def sanitize_kind(name: str) -> str:
+    cleaned = SAFE_KIND_RE.sub("-", name)[:80]
+    return cleaned or "action"
+
+
+def run_action(name: str, argv: list[str], timeout_ms: int, log_dir: Path, cwd: Path) -> dict[str, Any]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    kind = sanitize_kind(name)
+    result = fw.run_hook(kind, argv, timeout_ms, log_dir, cwd)
+    result["name"] = name
+    return result
+
+
+def read_proc_cmdline(pid: int) -> Optional[list[str]]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    parts = raw.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts = parts[:-1]
+    try:
+        return [p.decode("utf-8", errors="replace") for p in parts]
+    except Exception:
+        return None
+
+
+def read_proc_cgroup(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HookError(f"cannot read /proc/{pid}/cgroup: {exc}") from exc
+
+
+def validate_owned_processes(records: Any, run_marker: str, label: str) -> tuple[list[tuple[int, int]], list[str]]:
+    errors: list[str] = []
+    owned: list[tuple[int, int]] = []
+    if records is None:
+        return owned, errors
+    if not isinstance(records, list):
+        return owned, [f"{label}: must be a list"]
+    for idx, rec in enumerate(records):
+        where = f"{label}[{idx}]"
+        if not isinstance(rec, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        try:
+            pid = int(rec["pid"])
+            starttime = int(rec["starttime"])
+        except Exception:
+            errors.append(f"{where}: pid/starttime must be integers")
+            continue
+        if pid <= 1 or pid == os.getpid():
+            errors.append(f"{where}: invalid pid {pid}")
+            continue
+        contains = rec.get("cmdline_contains")
+        if not isinstance(contains, list) or not contains or not all(isinstance(x, str) and x for x in contains):
+            errors.append(f"{where}: cmdline_contains must be non-empty strings")
+            continue
+        if run_marker not in contains:
+            errors.append(f"{where}: run_marker missing from cmdline_contains")
+            continue
+        info = fw._proc_stat(pid)
+        if info is None:
+            errors.append(f"{where}: pid {pid} not alive/no stat")
+            continue
+        state, _ppid, _pgrp, actual_start = info
+        if state == "Z":
+            errors.append(f"{where}: pid {pid} is zombie")
+            continue
+        if actual_start != starttime:
+            errors.append(f"{where}: starttime mismatch pid={pid} expected={starttime} actual={actual_start}")
+            continue
+        cmdline = read_proc_cmdline(pid)
+        if cmdline is None:
+            errors.append(f"{where}: cannot read cmdline pid={pid}")
+            continue
+        joined = "\0".join(cmdline)
+        missing = [token for token in contains if token not in joined]
+        if missing:
+            errors.append(f"{where}: cmdline missing tokens {missing!r} pid={pid}")
+            continue
+        cgroup_need = rec.get("scope") or rec.get("unit")
+        if cgroup_need is not None:
+            if not isinstance(cgroup_need, str) or not cgroup_need:
+                errors.append(f"{where}: scope/unit must be non-empty string")
+                continue
+            cg = read_proc_cgroup(pid)
+            if cgroup_need not in cg:
+                errors.append(f"{where}: cgroup does not contain {cgroup_need!r} pid={pid}")
+                continue
+        owned.append((pid, starttime))
+    return owned, errors
+
+
+def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Path, phase: str, log_dir: Path) -> dict[str, Any]:
+    """Validate exact run-owned container/image/labels via manifest and a
+    read-only verification command whose JSON output must match exactly."""
+    result: dict[str, Any] = {"verified": False, "reason": None, "expected": None, "observed": None, "verify_result": None}
+    ownership = cfg.get("ownership")
+    if not isinstance(ownership, dict):
+        result["reason"] = "ownership_section_missing"
+        return result
+    try:
+        manifest_path = resolve_under_f(f_root, str(ownership.get("manifest_path", "")), "ownership.manifest_path", must_exist=True)
+        manifest = read_json_file(manifest_path, "ownership manifest")
+    except HookError as exc:
+        result["reason"] = f"manifest_error: {exc}"
+        return result
+    try:
+        if manifest.get("schema") != "r8a-t3-ownership/v1":
+            raise HookError("ownership manifest schema mismatch")
+        if manifest.get("run_id") != cfg["run_id"]:
+            raise HookError("ownership manifest run_id mismatch")
+        cont = manifest.get("container")
+        if not isinstance(cont, dict):
+            raise HookError("ownership manifest container missing")
+        cid = cont.get("id")
+        iid = cont.get("image_id")
+        labels = cont.get("labels")
+        if not isinstance(cid, str) or not cid or not isinstance(iid, str) or not iid:
+            raise HookError("ownership manifest container id/image_id invalid")
+        if not isinstance(labels, dict) or not labels or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in labels.items()):
+            raise HookError("ownership manifest container labels invalid")
+        expected = {"container_id": cid, "image_id": iid, "labels": labels}
+        result["expected"] = expected
+    except HookError as exc:
+        result["reason"] = f"manifest_invalid: {exc}"
+        return result
+    verify_cmd = ownership.get("verify_command")
+    if not isinstance(verify_cmd, list) or not verify_cmd or not all(isinstance(x, str) and x for x in verify_cmd):
+        result["reason"] = "ownership_verify_command_missing"
+        return result
+    timeout_ms = int(ownership.get("verify_timeout_ms", 5000))
+    vr = run_action(f"{phase}-ownership-verify", verify_cmd, timeout_ms, log_dir, run_dir)
+    result["verify_result"] = vr
+    if not vr.get("success"):
+        result["reason"] = f"ownership_verify_failed: exit={vr.get('exit_code')} timed_out={vr.get('timed_out')}"
+        return result
+    out_path = Path(str(vr.get("stdout_path")))
+    try:
+        st = os.lstat(out_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or int(st.st_size) > MAX_JSON_BYTES:
+            raise HookError("verify stdout invalid")
+        observed_raw = json.loads(out_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        result["reason"] = f"ownership_verify_parse_error: {type(exc).__name__}: {exc}"
+        return result
+    if not isinstance(observed_raw, dict):
+        result["reason"] = "ownership_verify_not_object"
+        return result
+    observed = {
+        "container_id": observed_raw.get("container_id"),
+        "image_id": observed_raw.get("image_id"),
+        "labels": observed_raw.get("labels"),
+        "run_id": observed_raw.get("run_id"),
+    }
+    result["observed"] = observed
+    if observed.get("run_id") != cfg["run_id"] or observed.get("container_id") != expected["container_id"] or observed.get("image_id") != expected["image_id"] or observed.get("labels") != expected["labels"]:
+        result["reason"] = "ownership_mismatch"
+        return result
+    required_labels = {"harnessport.owner": "core", "harnessport.sandbox": cfg["run_id"]}
+    for k, v in required_labels.items():
+        if expected["labels"].get(k) != v:
+            result["reason"] = f"ownership_required_label_mismatch:{k}"
+            return result
+    result["verified"] = True
+    return result
+
+
+def acquire_hook_lock(run_dir: Path) -> Optional[Any]:
+    lock_path = run_dir / "hook.lock"
+    try:
+        fd = open(lock_path, "a+", encoding="utf-8")
+    except OSError as exc:
+        raise HookError(f"cannot open hook lock {lock_path}: {exc}") from exc
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        return None
+    return fd
+
+
+def write_status(run_dir: Path, name: str, obj: dict[str, Any]) -> None:
+    fw.safe_write_json(run_dir / name, obj)
+
+
+def hook_stop(cfg: dict[str, Any], f_root: Path) -> int:
+    run_dir: Path = cfg["_run_dir"]
+    log_dir = run_dir / "hook-logs"
+    lock = acquire_hook_lock(run_dir)
+    status: dict[str, Any] = {
+        "schema": "r8a-t3-stop-status/v1",
+        "hook": "stop",
+        "run_id": cfg["run_id"],
+        "started_utc": utc_now(),
+        "finished_utc": None,
+        "success": False,
+        "stop_confirmed": False,
+        "ownership": None,
+        "actions": [],
+        "owned_processes": [],
+        "errors": [],
+    }
+    if lock is None:
+        status["errors"].append("hook_lock_busy")
+        write_status(run_dir, "stop-status.json", status)
+        return 1
+    try:
+        stop = cfg.get("stop")
+        if not isinstance(stop, dict):
+            raise HookError("config.stop missing/not object")
+        timeout_ms = int(stop.get("timeout_ms", 10_000))
+        api_cmds = validate_cmd_list(stop.get("api_stop_commands"), "stop.api_stop_commands")
+        if api_cmds:
+            own = validate_container_ownership(cfg, f_root, run_dir, "stop", log_dir)
+            status["ownership"] = own
+            if not own["verified"]:
+                status["errors"].append(f"ownership_uncertain:{own['reason']}")
+                status["stop_confirmed"] = False
+            else:
+                for idx, argv in enumerate(api_cmds):
+                    res = run_action(f"stop-api-{idx:02d}", argv, timeout_ms, log_dir, run_dir)
+                    status["actions"].append(res)
+                    if not res.get("success"):
+                        status["errors"].append(f"api_stop_failed:{idx}:exit={res.get('exit_code')}")
+                        break
+        owned, proc_errors = validate_owned_processes(stop.get("owned_processes"), cfg["run_marker"], "stop.owned_processes")
+        if proc_errors:
+            status["errors"].extend(proc_errors)
+        elif owned:
+            stopped = fw.stop_owned_pids(owned, max(100, min(timeout_ms, 2000)))
+            status["owned_processes"] = stopped
+            if not stopped["stopped"]:
+                status["errors"].append("owned_processes_remaining")
+        status["success"] = not status["errors"]
+        status["stop_confirmed"] = bool(status["success"])
+        status["finished_utc"] = utc_now()
+        write_status(run_dir, "stop-status.json", status)
+        return 0 if status["success"] else 1
+    except Exception as exc:
+        status["errors"].append(f"{type(exc).__name__}: {exc}")
+        status["finished_utc"] = utc_now()
+        write_status(run_dir, "stop-status.json", status)
+        return 1
+    finally:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        except Exception:
+            pass
+
+
+def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
+    run_dir: Path = cfg["_run_dir"]
+    log_dir = run_dir / "hook-logs"
+    lock = acquire_hook_lock(run_dir)
+    status: dict[str, Any] = {
+        "schema": "r8a-t3-rollback-status/v1",
+        "hook": "rollback",
+        "run_id": cfg["run_id"],
+        "started_utc": utc_now(),
+        "finished_utc": None,
+        "success": False,
+        "phases": [],
+        "cleanup_skipped_reason": None,
+        "residuals": [],
+        "errors": [],
+    }
+    if lock is None:
+        status["errors"].append("hook_lock_busy")
+        status["finished_utc"] = utc_now()
+        write_status(run_dir, "rollback-status.json", status)
+        return 1
+    try:
+        rb = cfg.get("rollback")
+        if not isinstance(rb, dict):
+            raise HookError("config.rollback missing/not object")
+        guest_stop_marker = None
+        if rb.get("guest_stop_marker") is not None:
+            guest_stop_marker = resolve_under_f(f_root, str(rb.get("guest_stop_marker")), "rollback.guest_stop_marker", must_exist=False)
+        preserve_cmds = validate_cmd_list(rb.get("preserve_evidence_commands"), "rollback.preserve_evidence_commands")
+        cleanup_cmds = validate_cmd_list(rb.get("cleanup_commands"), "rollback.cleanup_commands")
+        terminate_cmds = validate_cmd_list(rb.get("terminate_commands"), "rollback.terminate_commands")
+        stop_timeout_ms = int(rb.get("stage_timeout_ms", 10_000))
+        cleanup_timeout_ms = int(rb.get("cleanup_timeout_ms", 15_000))
+        terminate_timeout_ms = int(rb.get("terminate_timeout_ms", 15_000))
+
+        # Phase 1: preserve evidence before any deletion/termination.
+        preserve_results = []
+        for idx, argv in enumerate(preserve_cmds):
+            res = run_action(f"rollback-preserve-{idx:02d}", argv, stop_timeout_ms, log_dir, run_dir)
+            preserve_results.append(res)
+            if not res.get("success"):
+                status["errors"].append(f"preserve_evidence_failed:{idx}:exit={res.get('exit_code')}")
+        status["phases"].append({"name": "preserve_evidence", "actions": preserve_results, "success": all(r.get("success") for r in preserve_results)})
+
+        # Phase 2: ownership + stop confirmation before destructive cleanup.
+        ownership_required = bool(cleanup_cmds) or bool(cfg.get("ownership"))
+        own = {"verified": True, "reason": None, "skipped": True}
+        if ownership_required:
+            own = validate_container_ownership(cfg, f_root, run_dir, "rollback", log_dir)
+            own["skipped"] = False
+        stop_status = None
+        stop_file = run_dir / "stop-status.json"
+        if stop_file.exists():
+            try:
+                stop_status = read_json_file(stop_file, "stop status")
+            except HookError as exc:
+                status["errors"].append(f"stop_status_error: {exc}")
+        require_stop = bool(rb.get("require_stop_confirmation", bool(cleanup_cmds)))
+        stop_confirmed = bool(isinstance(stop_status, dict) and stop_status.get("success") is True and stop_status.get("stop_confirmed") is True)
+        if require_stop and not stop_confirmed:
+            status["cleanup_skipped_reason"] = "stop_not_confirmed"
+        elif cleanup_cmds and not own.get("verified"):
+            status["cleanup_skipped_reason"] = f"ownership_uncertain:{own.get('reason')}"
+        ownership_phase = {
+            "name": "ownership_and_stop_confirmation",
+            "ownership": own,
+            "stop_status_present": stop_status is not None,
+            "stop_confirmed": stop_confirmed,
+            "require_stop_confirmation": require_stop,
+            "success": bool((not require_stop or stop_confirmed) and (not cleanup_cmds or own.get("verified"))),
+        }
+        status["phases"].append(ownership_phase)
+        if not ownership_phase["success"]:
+            status["errors"].append("cleanup_preconditions_unsatisfied")
+
+        # Phase 3: exact owned container/image cleanup while daemon is alive.
+        cleanup_results = []
+        if cleanup_cmds and status["cleanup_skipped_reason"] is None:
+            for idx, argv in enumerate(cleanup_cmds):
+                res = run_action(f"rollback-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
+                cleanup_results.append(res)
+                if not res.get("success"):
+                    status["errors"].append(f"cleanup_failed:{idx}:exit={res.get('exit_code')}")
+                    status["residuals"].append("owned_container_or_image_cleanup_failed")
+                    break
+            status["phases"].append({"name": "owned_container_image_cleanup", "actions": cleanup_results, "success": all(r.get("success") for r in cleanup_results)})
+        elif cleanup_cmds:
+            status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "skipped_reason": status["cleanup_skipped_reason"], "success": False})
+            status["residuals"].append("owned_container_or_image_cleanup_skipped")
+        else:
+            status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "success": True})
+
+        # Phase 4: ordered test-owned daemon stages (harnessportd -> dockerd -> containerd).
+        stages = rb.get("stop_stages", [])
+        if not isinstance(stages, list):
+            raise HookError("rollback.stop_stages must be a list")
+        for sidx, stage in enumerate(stages):
+            if not isinstance(stage, dict):
+                status["errors"].append(f"stage_{sidx}_invalid")
+                status["residuals"].append(f"stage_{sidx}_invalid")
+                continue
+            name = stage.get("name")
+            if not isinstance(name, str) or not STAGE_NAME_RE.match(name):
+                status["errors"].append(f"stage_{sidx}_invalid_name")
+                status["residuals"].append(f"stage_{sidx}_invalid_name")
+                continue
+            stage_timeout = int(stage.get("timeout_ms", stop_timeout_ms))
+            stage_rec: dict[str, Any] = {"name": name, "success": False, "errors": [], "owned_processes": []}
+            stage_cmds = validate_cmd_list(stage.get("commands"), f"stage[{name}].commands")
+            verify_cmd = stage.get("verify_ownership_command")
+            owned, proc_errors = validate_owned_processes(stage.get("owned_processes"), cfg["run_marker"], f"stage[{name}].owned_processes")
+            if proc_errors:
+                stage_rec["errors"].extend(proc_errors)
+            verified = False
+            if verify_cmd is not None:
+                if not isinstance(verify_cmd, list) or not verify_cmd or not all(isinstance(x, str) and x for x in verify_cmd):
+                    stage_rec["errors"].append("verify_ownership_command_invalid")
+                else:
+                    vr = run_action(f"stage-{name}-verify", verify_cmd, stage_timeout, log_dir, run_dir)
+                    stage_rec["verify_ownership"] = vr
+                    if not vr.get("success"):
+                        stage_rec["errors"].append(f"stage_ownership_verify_failed:{vr.get('exit_code')}")
+                    else:
+                        verified = True
+            if owned:
+                verified = True
+                stopped = fw.stop_owned_pids(owned, max(100, min(stage_timeout, 2000)))
+                stage_rec["owned_processes"] = stopped
+                if not stopped["stopped"]:
+                    stage_rec["errors"].append("owned_processes_remaining")
+                    stage_rec["residuals"] = stopped["survivors"]
+            if stage_cmds and not (owned or verify_cmd is not None or stage.get("commands_need_no_process_ownership") is True):
+                stage_rec["errors"].append("stage_ownership_not_validated")
+            if stage_rec["errors"]:
+                status["errors"].extend(f"{name}:{e}" for e in stage_rec["errors"])
+                status["residuals"].append(f"stage_{name}_unsafe_or_failed")
+                # fail closed: do not run this stage's commands when ownership failed.
+            else:
+                results = []
+                for cidx, argv in enumerate(stage_cmds):
+                    res = run_action(f"stage-{name}-{cidx:02d}", argv, stage_timeout, log_dir, run_dir)
+                    results.append(res)
+                    if not res.get("success"):
+                        stage_rec["errors"].append(f"command_failed:{cidx}:exit={res.get('exit_code')}")
+                        status["errors"].append(f"{name}:command_failed:{cidx}")
+                        status["residuals"].append(f"stage_{name}_command_failed")
+                        break
+                stage_rec["actions"] = results
+                stage_rec["success"] = not stage_rec["errors"]
+            status["phases"].append({"name": f"stop_stage:{name}", **stage_rec})
+
+        # Phase 5: terminate daemon/distro last (even after earlier uncertainty,
+        # but never deleting ambiguous resources).  The optional marker tells
+        # the watchdog that guest metrics may legitimately become unavailable
+        # only for this final distro-termination step.
+        if guest_stop_marker is not None:
+            try:
+                fw.safe_write_json(guest_stop_marker, {"run_id": cfg["run_id"], "phase": "final_distro_termination", "at": utc_now()})
+            except Exception:
+                pass
+        term_results = []
+        for idx, argv in enumerate(terminate_cmds):
+            res = run_action(f"rollback-terminate-{idx:02d}", argv, terminate_timeout_ms, log_dir, run_dir)
+            term_results.append(res)
+            if not res.get("success"):
+                status["errors"].append(f"terminate_failed:{idx}:exit={res.get('exit_code')}")
+                status["residuals"].append(f"terminate_failed_{idx}")
+        verify_term = rb.get("verify_terminated_commands")
+        term_verify_results = []
+        if verify_term is not None:
+            for idx, argv in enumerate(validate_cmd_list(verify_term, "rollback.verify_terminated_commands")):
+                res = run_action(f"rollback-terminate-verify-{idx:02d}", argv, terminate_timeout_ms, log_dir, run_dir)
+                term_verify_results.append(res)
+                if not res.get("success"):
+                    status["errors"].append(f"terminate_verify_failed:{idx}:exit={res.get('exit_code')}")
+                    status["residuals"].append(f"terminate_verify_failed_{idx}")
+        status["phases"].append({
+            "name": "terminate_daemon_and_distro_last",
+            "actions": term_results,
+            "verify_actions": term_verify_results,
+            "success": all(r.get("success") for r in term_results) and all(r.get("success") for r in term_verify_results),
+        })
+        status["success"] = not status["errors"] and not status["residuals"]
+        status["finished_utc"] = utc_now()
+        write_status(run_dir, "rollback-status.json", status)
+        return 0 if status["success"] else 1
+    except Exception as exc:
+        status["errors"].append(f"{type(exc).__name__}: {exc}")
+        status["finished_utc"] = utc_now()
+        write_status(run_dir, "rollback-status.json", status)
+        return 1
+    finally:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        except Exception:
+            pass
+
+
+def build_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="R8a T3 F:-only stop/rollback hooks (mock/dry-run capable)")
+    p.add_argument("hook", choices=["stop", "rollback"])
+    p.add_argument("--f-root", default="/mnt/f")
+    p.add_argument("--config", required=True)
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    try:
+        args = build_args(argv)
+        root = Path(args.f_root).resolve(strict=True)
+        if not root.is_dir():
+            raise HookError("f_root is not a directory")
+        cfg = load_config(Path(args.config), root)
+        if args.hook == "stop":
+            return hook_stop(cfg, root)
+        return hook_rollback(cfg, root)
+    except Exception as exc:
+        print(json.dumps({"hook": "error", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

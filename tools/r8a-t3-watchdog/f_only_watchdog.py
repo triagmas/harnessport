@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
-"""F:-only external watchdog for bounded R8a T3 host/distro actions.
+"""F:-only external watchdog/guard for bounded R8a T3 host/distro actions.
 
-The watchdog is intentionally independent of Docker/Podman/WSL APIs.  It runs
-one bounded command in a new process group, samples F:-local metrics at a
-configurable cadence <= 1000 ms, and fails closed on budget/reserve breaches,
-monitoring loss, or cancellation.  On abort/failure it stops the child process
-tree, invokes a configured stop hook for processes that live outside this
-process tree (for example test-owned processes inside a distro), and invokes a
-configured rollback hook.  Every timeseries sample, peak, exit code and
-stop/rollback output is retained under the F:-local log directory.
+Closure #1 changes (PR #21 review 8139982957):
+- evidence and heartbeat I/O are asynchronous/bounded; cleanup never depends on
+  evidence success and never holds the shared controller lock while writing;
+- the controller samples through child stop, stop hook and rollback hook, keeps
+  a single immutable baseline, and monitors both logical and allocated VHDX
+  growth plus an approved in-distro metrics snapshot (guest free/run bytes);
+- cancellation before Popen prevents child start; escaped/reparented stage work
+  is detected (Linux child subreaper), stopped and never reported as success;
+- hook exceptions/timeouts are contained; hook processes are bounded and
+  stopped, with stop->rollback always attempted independently of evidence.
+
+This tool never invokes WSL/Docker/Podman/registry and only writes under
+--f-root.  Sampling is a bounded guard, not a kernel storage quota.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
 import datetime as _dt
 import hashlib
 import json
 import os
+import queue
 import signal
 import stat
 import subprocess
@@ -28,8 +35,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-SCHEMA = "r8a-t3-watchdog/v1"
+SCHEMA = "r8a-t3-watchdog/v2"
 MAX_SAMPLE_INTERVAL_MS = 1000
+MAX_GUEST_METRICS_BYTES = 64 * 1024
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -39,6 +47,7 @@ EXIT_CANCELLED = 12
 EXIT_CHILD = 13
 EXIT_STOP_FAILED = 14
 EXIT_ROLLBACK_FAILED = 15
+EXIT_SUPERVISOR = 16
 
 STATUS_BY_CODE = {
     EXIT_OK: "success",
@@ -48,6 +57,7 @@ STATUS_BY_CODE = {
     EXIT_CHILD: "child_failed",
     EXIT_STOP_FAILED: "stop_failed",
     EXIT_ROLLBACK_FAILED: "rollback_failed",
+    EXIT_SUPERVISOR: "supervisor_failure",
 }
 
 
@@ -75,6 +85,32 @@ def write_json_atomic(path: Path, obj: Any) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def safe_write_json(path: Path, obj: Any, timeout: float = 1.0) -> bool:
+    """Bounded best-effort atomic JSON write.
+
+    A blocked F: writer runs on a daemon thread and cannot hold controller or
+    cleanup paths beyond timeout; failure is reported as False, never raised.
+    """
+    done = threading.Event()
+    outcome = {"ok": False}
+
+    def _writer() -> None:
+        try:
+            write_json_atomic(path, obj)
+            outcome["ok"] = True
+        except Exception:
+            outcome["ok"] = False
+        finally:
+            done.set()
+
+    th = threading.Thread(target=_writer, name="f-safe-json", daemon=True)
+    th.start()
+    done.wait(timeout=max(0.0, timeout))
+    if not done.is_set():
+        return False
+    return bool(outcome["ok"])
 
 
 def sha256_file(path: Path) -> str:
@@ -112,6 +148,12 @@ class Limits:
     vhdx_growth_hard_max_bytes: int = 512 * 1024 ** 2
     vhdx_reserve_bytes: int = 64 * 1024 ** 2
     vhdx_absolute_hard_max_bytes: Optional[int] = None
+    guest_free_hard_floor_bytes: int = 1024 ** 3
+    guest_free_reserve_bytes: int = 256 * 1024 ** 2
+    guest_growth_hard_max_bytes: int = 512 * 1024 ** 2
+    guest_growth_reserve_bytes: int = 64 * 1024 ** 2
+    guest_metrics_max_age_ms: int = 3000
+    guest_ready_grace_ms: int = 120_000
     stop_timeout_ms: int = 10_000
     rollback_timeout_ms: int = 30_000
     child_grace_ms: int = 2_000
@@ -128,6 +170,12 @@ def validate_limits(args: argparse.Namespace) -> Limits:
         vhdx_growth_hard_max_bytes=args.vhdx_growth_hard_max_bytes,
         vhdx_reserve_bytes=args.vhdx_reserve_bytes,
         vhdx_absolute_hard_max_bytes=args.vhdx_absolute_hard_max_bytes,
+        guest_free_hard_floor_bytes=args.guest_free_hard_floor_bytes,
+        guest_free_reserve_bytes=args.guest_free_reserve_bytes,
+        guest_growth_hard_max_bytes=args.guest_growth_hard_max_bytes,
+        guest_growth_reserve_bytes=args.guest_growth_reserve_bytes,
+        guest_metrics_max_age_ms=args.guest_metrics_max_age_ms,
+        guest_ready_grace_ms=args.guest_ready_grace_ms,
         stop_timeout_ms=args.stop_timeout_ms,
         rollback_timeout_ms=args.rollback_timeout_ms,
         child_grace_ms=args.child_grace_ms,
@@ -151,6 +199,14 @@ def validate_limits(args: argparse.Namespace) -> Limits:
             raise ConfigError("--vhdx-absolute-hard-max-bytes must be positive")
         if limits.vhdx_reserve_bytes >= limits.vhdx_absolute_hard_max_bytes:
             raise ConfigError("vhdx reserve must be smaller than absolute hard max")
+    if limits.guest_free_hard_floor_bytes < 0 or limits.guest_free_reserve_bytes < 0:
+        raise ConfigError("guest free floor/reserve must be non-negative")
+    if limits.guest_growth_hard_max_bytes <= 0 or limits.guest_growth_reserve_bytes < 0:
+        raise ConfigError("guest growth max/reserve must be positive/non-negative")
+    if limits.guest_growth_reserve_bytes >= limits.guest_growth_hard_max_bytes:
+        raise ConfigError("guest growth reserve must be smaller than guest growth hard max")
+    if limits.guest_metrics_max_age_ms <= 0 or limits.guest_ready_grace_ms < 0:
+        raise ConfigError("guest metrics max age must be positive and ready grace non-negative")
     if limits.stop_timeout_ms <= 0 or limits.rollback_timeout_ms <= 0 or limits.child_grace_ms < 0:
         raise ConfigError("timeouts must be positive and child grace non-negative")
     return limits
@@ -260,7 +316,8 @@ def measure_path_tree(path: Path, policy: PathPolicy, seen: set[tuple[int, int]]
     return total
 
 
-def measure_vhdx(path: Path, policy: PathPolicy) -> int:
+def measure_vhdx_info(path: Path, policy: PathPolicy) -> tuple[int, int]:
+    """Return (logical_size_bytes, allocated_storage_bytes) for a VHDX file."""
     policy.still_under_root(path, "VHDX")
     try:
         lst = os.lstat(path)
@@ -270,7 +327,61 @@ def measure_vhdx(path: Path, policy: PathPolicy) -> int:
         raise MonitorError(f"VHDX is a symlink: {path}")
     if not stat.S_ISREG(lst.st_mode):
         raise MonitorError(f"VHDX is not a regular file: {path}")
-    return int(lst.st_size)
+    allocated = int(getattr(lst, "st_blocks", 0)) * 512
+    return int(lst.st_size), max(0, allocated)
+
+
+def measure_vhdx(path: Path, policy: PathPolicy) -> int:
+    return measure_vhdx_info(path, policy)[0]
+
+
+def read_guest_metrics(path: Path, policy: PathPolicy, limits: Limits) -> dict[str, Any]:
+    policy.still_under_root(path, "guest metrics")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise MonitorError(f"guest metrics stat failed {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MonitorError(f"guest metrics is a symlink: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MonitorError(f"guest metrics is not a regular file: {path}")
+    if int(st.st_size) > MAX_GUEST_METRICS_BYTES:
+        raise MonitorError(f"guest metrics exceeds {MAX_GUEST_METRICS_BYTES} bytes: {path}")
+    age_ms = max(0.0, (time.time() - float(st.st_mtime)) * 1000.0)
+    if age_ms > float(limits.guest_metrics_max_age_ms):
+        raise MonitorError(f"guest metrics stale: age_ms={age_ms:.3f} max={limits.guest_metrics_max_age_ms}")
+    try:
+        raw = path.read_bytes()
+        if len(raw) > MAX_GUEST_METRICS_BYTES:
+            raise ValueError("guest metrics too large")
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise MonitorError(f"guest metrics read/parse failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise MonitorError("guest metrics must be a JSON object")
+    ready = data.get("ready")
+    if not isinstance(ready, bool):
+        raise MonitorError("guest metrics ready must be boolean")
+    out: dict[str, Any] = {
+        "ready": ready,
+        "age_ms": round(age_ms, 3),
+        "mtime_ns": int(st.st_mtime_ns),
+        "error": data.get("error") if isinstance(data.get("error"), str) else None,
+        "observed_at": data.get("observed_at") if isinstance(data.get("observed_at"), str) else None,
+        "probe_seq": data.get("probe_seq") if isinstance(data.get("probe_seq"), int) else None,
+    }
+    if ready:
+        free = data.get("guest_free_bytes")
+        run_bytes = data.get("guest_run_bytes")
+        if not isinstance(free, int) or isinstance(free, bool) or free < 0:
+            raise MonitorError("guest metrics guest_free_bytes must be a non-negative integer")
+        if not isinstance(run_bytes, int) or isinstance(run_bytes, bool) or run_bytes < 0:
+            raise MonitorError("guest metrics guest_run_bytes must be a non-negative integer")
+        out["guest_free_bytes"] = free
+        out["guest_run_bytes"] = run_bytes
+        if isinstance(data.get("guest_used_bytes"), int):
+            out["guest_used_bytes"] = int(data["guest_used_bytes"])
+    return out
 
 
 def take_sample(
@@ -282,6 +393,9 @@ def take_sample(
     baseline: Optional[dict[str, Any]],
     seq: int,
     prev_start_mono: Optional[float],
+    guest_metrics_file: Optional[Path] = None,
+    require_guest_metrics: bool = False,
+    allow_guest_pending: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     start_mono = time.monotonic()
     t_utc = utc_now()
@@ -293,30 +407,97 @@ def take_sample(
         size = measure_path_tree(path, policy, seen)
         artifact_total += size
         artifact_roots.append({"path": str(path), "bytes": size})
+    vhdx_info_now = {str(p): measure_vhdx_info(p, policy) for p in vhdx}
     if baseline is None:
         artifact_baseline = artifact_total
         free_baseline = free_bytes
-        vhdx_map_baseline = {str(p): measure_vhdx(p, policy) for p in vhdx}
+        vhdx_base = {key: info[0] for key, info in vhdx_info_now.items()}
+        vhdx_alloc_base = {key: info[1] for key, info in vhdx_info_now.items()}
+        guest_baseline = None
     else:
         artifact_baseline = int(baseline["artifact_total_bytes"])
         free_baseline = int(baseline["free_bytes"])
-        vhdx_map_baseline = dict(baseline["vhdx"])
+        vhdx_base = {k: int(v) for k, v in dict(baseline["vhdx"]).items()}
+        vhdx_alloc_base = {k: int(v) for k, v in dict(baseline.get("vhdx_allocated", {})).items()}
+        guest_baseline = baseline.get("guest")
     vhdx_entries: list[dict[str, Any]] = []
     vhdx_total = 0
     vhdx_growth_total = 0
+    vhdx_alloc_total = 0
+    vhdx_alloc_growth_total = 0
     for path in vhdx:
         key = str(path)
-        size = measure_vhdx(path, policy)
-        base = int(vhdx_map_baseline[key])
+        size, allocated = vhdx_info_now[key]
+        base = int(vhdx_base[key])
+        alloc_base = int(vhdx_alloc_base.get(key, allocated))
         growth = max(0, size - base)
+        alloc_growth = max(0, allocated - alloc_base)
         vhdx_total += size
         vhdx_growth_total += growth
-        vhdx_entries.append({"path": key, "size_bytes": size, "baseline_bytes": base, "growth_bytes": growth})
+        vhdx_alloc_total += allocated
+        vhdx_alloc_growth_total += alloc_growth
+        vhdx_entries.append({
+            "path": key,
+            "size_bytes": size,
+            "baseline_bytes": base,
+            "growth_bytes": growth,
+            "allocated_bytes": allocated,
+            "allocated_baseline_bytes": alloc_base,
+            "allocated_growth_bytes": alloc_growth,
+        })
     if baseline is None:
-        vhdx_map_baseline = {entry["path"]: entry["size_bytes"] for entry in vhdx_entries}
+        vhdx_base = {entry["path"]: entry["size_bytes"] for entry in vhdx_entries}
+        vhdx_alloc_base = {entry["path"]: entry["allocated_bytes"] for entry in vhdx_entries}
+
+    guest: dict[str, Any] = {
+        "present": False,
+        "required": bool(require_guest_metrics),
+        "ready": False,
+        "guest_free_bytes": None,
+        "guest_run_bytes": None,
+        "guest_growth_bytes": None,
+        "guest_baseline_run_bytes": None,
+        "guest_baseline_free_bytes": None,
+        "age_ms": None,
+        "error": None,
+    }
+    if guest_metrics_file is not None:
+        try:
+            metrics = read_guest_metrics(guest_metrics_file, policy, limits)
+            guest["present"] = True
+            guest["ready"] = bool(metrics["ready"])
+            guest["age_ms"] = metrics["age_ms"]
+            guest["error"] = metrics.get("error")
+            if metrics["ready"]:
+                free_b = int(metrics["guest_free_bytes"])
+                run_b = int(metrics["guest_run_bytes"])
+                if baseline is None:
+                    if allow_guest_pending:
+                        guest_baseline = {"free_bytes": free_b, "run_bytes": run_b}
+                    else:
+                        raise MonitorError("guest metrics baseline unavailable at preflight")
+                elif guest_baseline is None:
+                    if allow_guest_pending:
+                        guest_baseline = {"free_bytes": free_b, "run_bytes": run_b}
+                    else:
+                        guest_baseline = {"free_bytes": free_b, "run_bytes": run_b}
+                    if baseline is not None:
+                        baseline["guest"] = guest_baseline
+                guest["guest_free_bytes"] = free_b
+                guest["guest_run_bytes"] = run_b
+                guest["guest_baseline_run_bytes"] = int(guest_baseline["run_bytes"])
+                guest["guest_baseline_free_bytes"] = int(guest_baseline["free_bytes"])
+                guest["guest_growth_bytes"] = max(0, run_b - int(guest_baseline["run_bytes"]))
+        except MonitorError as exc:
+            if not (allow_guest_pending and not guest_metrics_file.exists()):
+                raise
+            guest["error"] = f"pending_at_preflight: {exc}"
+    elif require_guest_metrics:
+        raise ConfigError("--require-guest-metrics requires --guest-metrics-file")
+
     scan_done = time.monotonic()
     interval_ms = None if prev_start_mono is None else round((start_mono - prev_start_mono) * 1000.0, 3)
-    sample = {
+    sample: dict[str, Any] = {
         "seq": seq,
         "t_utc": t_utc,
         "mono_start": round(start_mono, 6),
@@ -332,12 +513,22 @@ def take_sample(
         "artifact_roots": artifact_roots,
         "vhdx_total_bytes": vhdx_total,
         "vhdx_total_growth_bytes": vhdx_growth_total,
+        "vhdx_total_allocated_bytes": vhdx_alloc_total,
+        "vhdx_total_allocated_growth_bytes": vhdx_alloc_growth_total,
         "vhdx": vhdx_entries,
+        "guest": guest,
+        "guest_ready": guest["ready"],
+        "guest_free_bytes": guest["guest_free_bytes"],
+        "guest_run_bytes": guest["guest_run_bytes"],
+        "guest_growth_bytes": guest["guest_growth_bytes"],
+        "guest_baseline_run_bytes": guest["guest_baseline_run_bytes"],
     }
     baseline_dict = {
         "free_bytes": free_baseline,
         "artifact_total_bytes": artifact_baseline,
-        "vhdx": {entry["path"]: int(baseline["vhdx"][entry["path"]]) if baseline is not None else entry["size_bytes"] for entry in vhdx_entries},
+        "vhdx": {e["path"]: int(vhdx_base[e["path"]]) for e in vhdx_entries},
+        "vhdx_allocated": {e["path"]: int(vhdx_alloc_base[e["path"]]) for e in vhdx_entries},
+        "guest": guest_baseline,
     }
     return sample, baseline_dict
 
@@ -365,12 +556,18 @@ def evaluate_metrics(sample: dict[str, Any], limits: Limits) -> list[dict[str, A
 
     vhdx_hard = int(limits.vhdx_growth_hard_max_bytes)
     vhdx_trigger = vhdx_hard - int(limits.vhdx_reserve_bytes)
-    for entry in sample["vhdx"]:
+    for entry in sample.get("vhdx", []):
         growth = int(entry["growth_bytes"])
         if growth > vhdx_hard:
             breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "hard_max", "value": growth, "limit": vhdx_hard, "threshold": vhdx_hard})
         elif growth > vhdx_trigger:
             breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "reserve", "value": growth, "limit": vhdx_hard, "threshold": vhdx_trigger})
+        if "allocated_growth_bytes" in entry:
+            alloc_growth = int(entry["allocated_growth_bytes"])
+            if alloc_growth > vhdx_hard:
+                breaches.append({"metric": f"vhdx_allocated_growth:{entry['path']}", "kind": "hard_max", "value": alloc_growth, "limit": vhdx_hard, "threshold": vhdx_hard})
+            elif alloc_growth > vhdx_trigger:
+                breaches.append({"metric": f"vhdx_allocated_growth:{entry['path']}", "kind": "reserve", "value": alloc_growth, "limit": vhdx_hard, "threshold": vhdx_trigger})
         if limits.vhdx_absolute_hard_max_bytes is not None:
             abs_hard = int(limits.vhdx_absolute_hard_max_bytes)
             abs_trigger = abs_hard - int(limits.vhdx_reserve_bytes)
@@ -379,6 +576,23 @@ def evaluate_metrics(sample: dict[str, Any], limits: Limits) -> list[dict[str, A
                 breaches.append({"metric": f"vhdx_size:{entry['path']}", "kind": "hard_max", "value": size, "limit": abs_hard, "threshold": abs_hard})
             elif size > abs_trigger:
                 breaches.append({"metric": f"vhdx_size:{entry['path']}", "kind": "reserve", "value": size, "limit": abs_hard, "threshold": abs_trigger})
+
+    guest = sample.get("guest") or {}
+    if guest.get("ready"):
+        gfree = int(guest["guest_free_bytes"])
+        gfloor = int(limits.guest_free_hard_floor_bytes)
+        gtrigger = gfloor + int(limits.guest_free_reserve_bytes)
+        if gfree < gfloor:
+            breaches.append({"metric": "guest_free_bytes", "kind": "hard_floor", "value": gfree, "limit": gfloor, "threshold": gfloor})
+        elif gfree < gtrigger:
+            breaches.append({"metric": "guest_free_bytes", "kind": "reserve", "value": gfree, "limit": gfloor, "threshold": gtrigger})
+        ggrowth = int(guest.get("guest_growth_bytes") or 0)
+        ghard = int(limits.guest_growth_hard_max_bytes)
+        gtrigger2 = ghard - int(limits.guest_growth_reserve_bytes)
+        if ggrowth > ghard:
+            breaches.append({"metric": "guest_growth_bytes", "kind": "hard_max", "value": ggrowth, "limit": ghard, "threshold": ghard})
+        elif ggrowth > gtrigger2:
+            breaches.append({"metric": "guest_growth_bytes", "kind": "reserve", "value": ggrowth, "limit": ghard, "threshold": gtrigger2})
     return breaches
 
 
@@ -387,47 +601,181 @@ def is_monitor_stale(now_mono: float, last_success_mono: float, limits: Limits) 
 
 
 class Evidence:
-    def __init__(self, log_dir: Path):
+    """Bounded asynchronous evidence sink.
+
+    File opens/writes/fsyncs happen on a daemon writer thread.  Controller and
+    monitor only enqueue non-blocking records; queue overflow or a writer error
+    sets an evidence failure that the controller treats as monitor loss.  A
+    blocked F: writer can delay evidence but cannot hold a controller lock or
+    block child-stop/rollback cleanup.
+    """
+
+    def __init__(self, log_dir: Path, max_queue: int = 4096):
         self.log_dir = log_dir
-        self.lock = threading.Lock()
         self.ts_path = log_dir / "timeseries.jsonl"
         self.ev_path = log_dir / "events.jsonl"
-        self.ts_fh = open(self.ts_path, "a", encoding="utf-8")
-        self.ev_fh = open(self.ev_path, "a", encoding="utf-8")
+        self._queue: "queue.Queue[Optional[tuple[str, str]]]" = queue.Queue(maxsize=max_queue)
+        self._error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._writer, name="f-watchdog-evidence", daemon=True)
+        self._thread.start()
 
-    def close(self) -> None:
-        for fh in (self.ts_fh, self.ev_fh):
-            try:
+    @property
+    def error(self) -> Optional[str]:
+        with self._lock:
+            return self._error
+
+    def failure_reason(self) -> Optional[str]:
+        return self.error
+
+    def _set_error(self, message: str) -> None:
+        with self._lock:
+            if self._error is None:
+                self._error = message
+
+    def _enqueue(self, kind: str, line: str) -> bool:
+        if self._closed:
+            return False
+        if self.error is not None:
+            return False
+        try:
+            self._queue.put_nowait((kind, line))
+            return True
+        except queue.Full:
+            self._set_error("evidence_queue_full")
+            return False
+
+    def _writer(self) -> None:
+        ts_fh = ev_fh = None
+        try:
+            ts_fh = open(self.ts_path, "a", encoding="utf-8")
+            ev_fh = open(self.ev_path, "a", encoding="utf-8")
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                kind, line = item
+                fh = ev_fh if kind == "event" else ts_fh
+                fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
-            try:
-                fh.close()
-            except OSError:
-                pass
+        except Exception as exc:
+            self._set_error(f"evidence_writer_error: {type(exc).__name__}: {exc}")
+        finally:
+            for fh in (ts_fh, ev_fh):
+                if fh is not None:
+                    try:
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    except Exception:
+                        pass
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
 
-    def event(self, kind: str, **fields: Any) -> None:
+    def close(self, timeout: float = 1.0) -> bool:
+        self._closed = True
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            self._set_error("evidence_queue_full_on_close")
+        self._thread.join(timeout=max(0.0, timeout))
+        if self._thread.is_alive():
+            self._set_error("evidence_writer_close_timeout")
+            return False
+        return self.error is None
+
+    def event(self, kind: str, **fields: Any) -> bool:
         record = {"t_utc": utc_now(), "mono": round(time.monotonic(), 6), "event": kind}
         record.update(fields)
-        line = json_line(record) + "\n"
-        with self.lock:
-            self.ev_fh.write(line)
-            self.ev_fh.flush()
-            os.fsync(self.ev_fh.fileno())
+        return self._enqueue("event", json_line(record) + "\n")
 
-    def sample(self, sample: dict[str, Any], breaches: list[dict[str, Any]]) -> None:
+    def sample(self, sample: dict[str, Any], breaches: list[dict[str, Any]]) -> bool:
         record = dict(sample)
         record["breaches"] = breaches
-        line = json_line(record) + "\n"
-        with self.lock:
-            self.ts_fh.write(line)
-            self.ts_fh.flush()
-            os.fsync(self.ts_fh.fileno())
+        return self._enqueue("sample", json_line(record) + "\n")
+
+
+def safe_evidence_event(evidence: Optional[Evidence], fallback_error: Optional[list[Any]], kind: str, **fields: Any) -> bool:
+    if evidence is None:
+        return False
+    try:
+        ok = evidence.event(kind, **fields)
+        if not ok and fallback_error is not None:
+            fallback_error.append(evidence.error or "evidence write failed")
+        return bool(ok)
+    except Exception as exc:
+        if fallback_error is not None:
+            fallback_error.append(f"event_error:{type(exc).__name__}:{exc}")
+        try:
+            evidence._set_error(f"event_exception:{type(exc).__name__}:{exc}")
+        except Exception:
+            pass
+        return False
+
+
+def safe_evidence_sample(evidence: Optional[Evidence], fallback_error: Optional[list[Any]], sample: dict[str, Any], breaches: list[dict[str, Any]]) -> bool:
+    if evidence is None:
+        return False
+    try:
+        ok = evidence.sample(sample, breaches)
+        if not ok and fallback_error is not None:
+            fallback_error.append(evidence.error or "evidence write failed")
+        return bool(ok)
+    except Exception as exc:
+        if fallback_error is not None:
+            fallback_error.append(f"sample_error:{type(exc).__name__}:{exc}")
+        try:
+            evidence._set_error(f"sample_exception:{type(exc).__name__}:{exc}")
+        except Exception:
+            pass
+        return False
+
+
+class Heartbeat:
+    """Independent liveness thread; stale/blocked heartbeat is detected by the
+    outer supervisor, not by the controller."""
+
+    def __init__(self, path: Path, state: dict[str, Any], state_lock: threading.Lock, interval_s: float = 0.2):
+        self.path = path
+        self._state = state
+        self._lock = state_lock
+        self._interval = max(0.05, min(0.25, interval_s))
+        self._stop = threading.Event()
+        self._error: Optional[str] = None
+        self._thread = threading.Thread(target=self._run, name="f-watchdog-heartbeat", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                with self._lock:
+                    snap = dict(self._state)
+                payload = {
+                    "schema": SCHEMA,
+                    "pid": os.getpid(),
+                    "mono": round(time.monotonic(), 6),
+                    "t_utc": utc_now(),
+                    "phase": snap.get("phase"),
+                    "child": snap.get("child"),
+                }
+                tmp = self.path.with_name(self.path.name + f".tmp.{os.getpid()}")
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(json_line(payload) + "\n")
+                    fh.flush()
+                os.replace(tmp, self.path)
+            except Exception as exc:
+                self._error = f"{type(exc).__name__}: {exc}"
+            self._stop.wait(self._interval)
+
+    def stop(self, timeout: float = 0.5) -> None:
+        self._stop.set()
+        self._thread.join(timeout=timeout)
 
 
 def _proc_stat(pid: int) -> Optional[tuple[str, int, int, int]]:
-    """Return (state, ppid, pgrp, starttime) from /proc/pid/stat."""
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
             text = fh.read()
@@ -491,7 +839,27 @@ def collect_descendants(root_pid: int) -> list[tuple[int, int]]:
     return out
 
 
-def terminate_child_process_tree(child: subprocess.Popen[bytes], grace_ms: int) -> dict[str, Any]:
+def enable_child_subreaper() -> None:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    except Exception:
+        pass
+
+
+def collect_stage_descendants(baseline_desc: dict[int, int]) -> list[tuple[int, int]]:
+    out = []
+    for pid, st in collect_descendants(os.getpid()):
+        if pid not in baseline_desc:
+            out.append((pid, st))
+    return out
+
+
+def terminate_child_process_tree(
+    child: subprocess.Popen[bytes],
+    grace_ms: int,
+    extra_tracked: Optional[list[tuple[int, int]]] = None,
+) -> dict[str, Any]:
     started = utc_now()
     t0 = time.monotonic()
     pid = int(child.pid)
@@ -502,6 +870,9 @@ def terminate_child_process_tree(child: subprocess.Popen[bytes], grace_ms: int) 
         tracked[pid] = info[3]
     for dpid, dstart in collect_descendants(pid):
         tracked[dpid] = dstart
+    for epid, estart in extra_tracked or []:
+        if epid != os.getpid():
+            tracked.setdefault(epid, estart)
     term_sent: list[int] = []
     kill_sent: list[int] = []
     try:
@@ -522,14 +893,17 @@ def terminate_child_process_tree(child: subprocess.Popen[bytes], grace_ms: int) 
     grace_s = max(0.0, grace_ms / 1000.0)
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
+        # Catch descendants that moved to the watchdog via subreaper.
+        for dpid, dstart in collect_descendants(os.getpid()):
+            if dpid != os.getpid() and dpid not in tracked:
+                tracked[dpid] = dstart
         if child.poll() is not None:
             alive = [p for p, st in tracked.items() if p != pid and proc_is_alive(p, st)]
             if not alive:
                 break
         time.sleep(0.02)
-    # capture any newly spawned descendants while the child is still alive
-    if child.poll() is None:
-        for dpid, dstart in collect_descendants(pid):
+    for dpid, dstart in collect_descendants(os.getpid()):
+        if dpid != os.getpid():
             tracked.setdefault(dpid, dstart)
     alive = [p for p, st in tracked.items() if (p == pid and child.poll() is None) or (p != pid and proc_is_alive(p, st))]
     if alive:
@@ -588,7 +962,46 @@ def terminate_child_process_tree(child: subprocess.Popen[bytes], grace_ms: int) 
     }
 
 
+def stop_owned_pids(pids: list[tuple[int, int]], grace_ms: int = 2000) -> dict[str, Any]:
+    term_sent: list[int] = []
+    kill_sent: list[int] = []
+    tracked = {pid: st for pid, st in pids if pid != os.getpid()}
+    for pid, st in list(tracked.items()):
+        if proc_is_alive(pid, st):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                term_sent.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+    deadline = time.monotonic() + max(0.0, grace_ms / 1000.0)
+    while time.monotonic() < deadline:
+        if not any(proc_is_alive(p, st) for p, st in tracked.items()):
+            break
+        time.sleep(0.02)
+    for pid, st in list(tracked.items()):
+        if proc_is_alive(pid, st):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                kill_sent.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        if not any(proc_is_alive(p, st) for p, st in tracked.items()):
+            break
+        time.sleep(0.02)
+    survivors = [{"pid": p, "starttime": st} for p, st in tracked.items() if proc_is_alive(p, st)]
+    return {
+        "term_signals": term_sent,
+        "kill_signals": kill_sent,
+        "survivors": survivors,
+        "stopped": not survivors,
+    }
+
+
 def run_hook(kind: str, cmd: Optional[list[str]], timeout_ms: int, log_dir: Path, cwd: Path) -> dict[str, Any]:
+    """Bounded shell-free hook runner.  Never raises; a post-Popen exception or
+    timeout still kills the hook process group and records failure."""
     result: dict[str, Any] = {
         "kind": kind,
         "configured": cmd is not None,
@@ -610,58 +1023,86 @@ def run_hook(kind: str, cmd: Optional[list[str]], timeout_ms: int, log_dir: Path
     if cmd is None:
         result["executed"] = False
         result["skipped_reason"] = "not_configured"
-        write_json_atomic(log_dir / f"{kind}.json", result)
+        safe_write_json(log_dir / f"{kind}.json", result)
         return result
-    started = utc_now()
-    t0 = time.monotonic()
+    proc: Optional[subprocess.Popen[bytes]] = None
     out_path = log_dir / f"{kind}-command.stdout"
     err_path = log_dir / f"{kind}-command.stderr"
+    started = utc_now()
+    t0 = time.monotonic()
     timed_out = False
-    rc: Optional[int] = None
-    with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
-        try:
-            proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=out_fh, stderr=err_fh, stdin=subprocess.DEVNULL, start_new_session=True)
-        except OSError as exc:
-            err_fh.write(f"spawn failed: {exc}\n".encode())
-            err_fh.flush()
-            rc = 127
-        else:
+    try:
+        with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             try:
-                rc = proc.wait(timeout=max(0.001, timeout_ms / 1000.0))
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                proc = subprocess.Popen(
+                    cmd, cwd=str(cwd), stdout=out_fh, stderr=err_fh,
+                    stdin=subprocess.DEVNULL, start_new_session=True,
+                )
+            except OSError as exc:
+                err_fh.write(f"spawn failed: {exc}\n".encode())
+                err_fh.flush()
+                rc = 127
+            else:
+                result["executed"] = True
                 try:
-                    os.killpg(int(proc.pid), signal.SIGTERM)
-                except OSError:
-                    pass
-                try:
-                    rc = proc.wait(timeout=1.0)
+                    rc = proc.wait(timeout=max(0.001, timeout_ms / 1000.0))
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     try:
-                        os.killpg(int(proc.pid), signal.SIGKILL)
+                        os.killpg(int(proc.pid), signal.SIGTERM)
                     except OSError:
                         pass
                     try:
                         rc = proc.wait(timeout=1.0)
                     except subprocess.TimeoutExpired:
-                        rc = None
-    finished = utc_now()
-    out_bytes = out_path.stat().st_size if out_path.exists() else 0
-    err_bytes = err_path.stat().st_size if err_path.exists() else 0
-    result.update({
-        "executed": True,
-        "started_utc": started,
-        "finished_utc": finished,
-        "duration_ms": round((time.monotonic() - t0) * 1000.0, 3),
-        "exit_code": rc,
-        "timed_out": timed_out,
-        "success": (not timed_out) and rc == 0,
-        "stdout_bytes": out_bytes,
-        "stderr_bytes": err_bytes,
-        "stdout_sha256": sha256_file(out_path) if out_path.exists() else None,
-        "stderr_sha256": sha256_file(err_path) if err_path.exists() else None,
-    })
-    write_json_atomic(log_dir / f"{kind}.json", result)
+                        try:
+                            os.killpg(int(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            rc = proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            rc = None
+            result.update({
+                "executed": True,
+                "started_utc": started,
+                "finished_utc": utc_now(),
+                "duration_ms": round((time.monotonic() - t0) * 1000.0, 3),
+                "exit_code": rc,
+                "timed_out": timed_out,
+                "success": (not timed_out) and rc == 0,
+            })
+            result["stdout_bytes"] = out_path.stat().st_size if out_path.exists() else 0
+            result["stderr_bytes"] = err_path.stat().st_size if err_path.exists() else 0
+            result["stdout_sha256"] = sha256_file(out_path) if out_path.exists() else None
+            result["stderr_sha256"] = sha256_file(err_path) if err_path.exists() else None
+    except Exception as exc:
+        result["success"] = False
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["executed"] = True
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(int(proc.pid), signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            result["exit_code"] = proc.poll()
+            if proc.poll() is None:
+                result["success"] = False
+                result["error"] = (result.get("error") or "") + " hook_process_still_alive"
+            elif timed_out or proc.poll() != 0:
+                result["success"] = False
+        result.setdefault("finished_utc", utc_now())
+        if result.get("duration_ms") is None:
+            result["duration_ms"] = round((time.monotonic() - t0) * 1000.0, 3)
+        if result.get("executed") and result.get("exit_code") is None and "error" in result:
+            result["success"] = False
+        safe_write_json(log_dir / f"{kind}.json", result)
     return result
 
 
@@ -671,6 +1112,7 @@ class Peaks:
 
     def update(self, sample: dict[str, Any]) -> None:
         if not self.data:
+            guest = sample.get("guest") or {}
             self.data = {
                 "free_initial_bytes": int(sample["free_bytes"]),
                 "free_min_bytes": int(sample["free_bytes"]),
@@ -680,7 +1122,11 @@ class Peaks:
                 "artifact_new_peak_bytes": int(sample["artifact_new_bytes"]),
                 "vhdx_total_size_peak_bytes": int(sample["vhdx_total_bytes"]),
                 "vhdx_total_growth_peak_bytes": int(sample["vhdx_total_growth_bytes"]),
+                "vhdx_total_allocated_peak_bytes": int(sample.get("vhdx_total_allocated_bytes", 0)),
+                "vhdx_total_allocated_growth_peak_bytes": int(sample.get("vhdx_total_allocated_growth_bytes", 0)),
                 "vhdx": {},
+                "guest_free_min_bytes": guest.get("guest_free_bytes") if guest.get("ready") else None,
+                "guest_growth_peak_bytes": int(guest.get("guest_growth_bytes") or 0) if guest.get("ready") else None,
                 "sample_count": 0,
                 "max_sample_interval_ms": None,
                 "max_scan_duration_ms": 0.0,
@@ -693,7 +1139,9 @@ class Peaks:
         d["artifact_new_peak_bytes"] = max(int(d["artifact_new_peak_bytes"]), int(sample["artifact_new_bytes"]))
         d["vhdx_total_size_peak_bytes"] = max(int(d["vhdx_total_size_peak_bytes"]), int(sample["vhdx_total_bytes"]))
         d["vhdx_total_growth_peak_bytes"] = max(int(d["vhdx_total_growth_peak_bytes"]), int(sample["vhdx_total_growth_bytes"]))
-        for entry in sample["vhdx"]:
+        d["vhdx_total_allocated_peak_bytes"] = max(int(d["vhdx_total_allocated_peak_bytes"]), int(sample.get("vhdx_total_allocated_bytes", 0)))
+        d["vhdx_total_allocated_growth_peak_bytes"] = max(int(d["vhdx_total_allocated_growth_peak_bytes"]), int(sample.get("vhdx_total_allocated_growth_bytes", 0)))
+        for entry in sample.get("vhdx", []):
             key = entry["path"]
             v = d["vhdx"].setdefault(key, {
                 "baseline_bytes": int(entry["baseline_bytes"]),
@@ -702,15 +1150,33 @@ class Peaks:
                 "growth_peak_bytes": int(entry["growth_bytes"]),
                 "size_last_bytes": int(entry["size_bytes"]),
                 "growth_last_bytes": int(entry["growth_bytes"]),
+                "allocated_baseline_bytes": int(entry.get("allocated_baseline_bytes", 0)),
+                "allocated_growth_peak_bytes": int(entry.get("allocated_growth_bytes", 0)),
+                "allocated_last_bytes": int(entry.get("allocated_bytes", 0)),
             })
             v["size_min_bytes"] = min(int(v["size_min_bytes"]), int(entry["size_bytes"]))
             v["size_max_bytes"] = max(int(v["size_max_bytes"]), int(entry["size_bytes"]))
             v["growth_peak_bytes"] = max(int(v["growth_peak_bytes"]), int(entry["growth_bytes"]))
             v["size_last_bytes"] = int(entry["size_bytes"])
             v["growth_last_bytes"] = int(entry["growth_bytes"])
+            v["allocated_growth_peak_bytes"] = max(int(v["allocated_growth_peak_bytes"]), int(entry.get("allocated_growth_bytes", 0)))
+            v["allocated_last_bytes"] = int(entry.get("allocated_bytes", 0))
+        guest = sample.get("guest") or {}
+        if guest.get("ready"):
+            gfree = int(guest["guest_free_bytes"])
+            gfound = int(guest.get("guest_growth_bytes") or 0)
+            if d["guest_free_min_bytes"] is None:
+                d["guest_free_min_bytes"] = gfree
+            else:
+                d["guest_free_min_bytes"] = min(int(d["guest_free_min_bytes"]), gfree)
+            if d["guest_growth_peak_bytes"] is None:
+                d["guest_growth_peak_bytes"] = gfound
+            else:
+                d["guest_growth_peak_bytes"] = max(int(d["guest_growth_peak_bytes"]), gfound)
         interval = sample.get("sample_interval_ms")
         if interval is not None:
-            d["max_sample_interval_ms"] = float(interval) if d["max_sample_interval_ms"] is None else max(float(d["max_sample_interval_ms"]), float(interval))
+            prev = d["max_sample_interval_ms"]
+            d["max_sample_interval_ms"] = float(interval) if prev is None else max(float(prev), float(interval))
         d["max_scan_duration_ms"] = max(float(d["max_scan_duration_ms"]), float(sample.get("scan_duration_ms") or 0.0))
         d["sample_count"] = int(d["sample_count"]) + 1
 
@@ -722,11 +1188,13 @@ def build_args() -> argparse.Namespace:
     p.add_argument("--state-file", default=None)
     p.add_argument("--cancel-file", default=None)
     p.add_argument("--command-json", required=True, help="JSON argv array for bounded command")
-    p.add_argument("--stop-command-json", default=None, help="JSON argv array; stops test-owned processes outside child tree (e.g. in distro)")
-    p.add_argument("--rollback-command-json", default=None, help="JSON argv array; rollback evidence hook")
+    p.add_argument("--stop-command-json", default=None, help="JSON argv array; freezes/stops test-owned API/process work outside child tree")
+    p.add_argument("--rollback-command-json", default=None, help="JSON argv array; ordered owned cleanup/rollback hook")
     p.add_argument("--require-hooks", action="store_true", help="fail config unless stop and rollback hooks are supplied")
     p.add_argument("--vhdx", action="append", default=[], help="VHDX file to monitor (repeatable, required at least once)")
     p.add_argument("--artifact", action="append", default=[], help="artifact file/dir to monitor (repeatable, required at least once)")
+    p.add_argument("--guest-metrics-file", default=None, help="F:-local JSON snapshot with guest free/run bytes")
+    p.add_argument("--require-guest-metrics", action="store_true", help="require fresh ready guest metrics during the run")
     p.add_argument("--interval-ms", type=int, default=500)
     p.add_argument("--max-sample-gap-ms", type=int, default=1500)
     p.add_argument("--host-free-hard-floor-bytes", type=int, default=4 * 1024 ** 3)
@@ -736,16 +1204,17 @@ def build_args() -> argparse.Namespace:
     p.add_argument("--vhdx-growth-hard-max-bytes", type=int, default=512 * 1024 ** 2)
     p.add_argument("--vhdx-reserve-bytes", type=int, default=64 * 1024 ** 2)
     p.add_argument("--vhdx-absolute-hard-max-bytes", type=int, default=None)
+    p.add_argument("--guest-free-hard-floor-bytes", type=int, default=1024 ** 3)
+    p.add_argument("--guest-free-reserve-bytes", type=int, default=256 * 1024 ** 2)
+    p.add_argument("--guest-growth-hard-max-bytes", type=int, default=512 * 1024 ** 2)
+    p.add_argument("--guest-growth-reserve-bytes", type=int, default=64 * 1024 ** 2)
+    p.add_argument("--guest-metrics-max-age-ms", type=int, default=3000)
+    p.add_argument("--guest-ready-grace-ms", type=int, default=120_000)
+    p.add_argument("--guest-stop-marker", default=None, help="optional F:-local marker written before final distro termination; permits guest ready=false during that final step only")
     p.add_argument("--stop-timeout-ms", type=int, default=10_000)
     p.add_argument("--rollback-timeout-ms", type=int, default=30_000)
     p.add_argument("--child-grace-ms", type=int, default=2_000)
     return p.parse_args()
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-    args = build_args() if argv is None else build_args()
-    # parse_args reads sys.argv; helper below allows explicit argv in tests.
-    raise RuntimeError("unreachable")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -760,6 +1229,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def run_watchdog(args: argparse.Namespace) -> int:
     started_utc = utc_now()
     started_mono = time.monotonic()
+    limits: Optional[Limits] = None
+    policy: Optional[PathPolicy] = None
+    log_dir: Optional[Path] = None
+    state_file: Optional[Path] = None
+    cancel_file: Optional[Path] = None
+    command: Optional[list[str]] = None
+    stop_cmd: Optional[list[str]] = None
+    rollback_cmd: Optional[list[str]] = None
+    vhdx_paths: list[Path] = []
+    artifact_paths: list[Path] = []
+    guest_metrics_file: Optional[Path] = None
+    guest_stop_marker: Optional[Path] = None
+    require_guest = False
     try:
         limits = validate_limits(args)
         policy = PathPolicy(args.f_root)
@@ -776,7 +1258,7 @@ def run_watchdog(args: argparse.Namespace) -> int:
             raise ConfigError(f"--state-file must not pre-exist: {state_file}")
         cancel_file = policy.resolve(args.cancel_file, "--cancel-file") if args.cancel_file else None
         if cancel_file is not None and cancel_file.exists():
-            raise ConfigError(f"--cancel-file must not pre-exist: {cancel_file}")
+            raise ConfigError("--cancel-file must not pre-exist: " + str(cancel_file))
         if not args.vhdx:
             raise ConfigError("at least one --vhdx is required")
         if not args.artifact:
@@ -789,6 +1271,12 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 continue
             seen_v.add(str(path))
             vhdx_paths.append(path)
+        require_guest = bool(args.require_guest_metrics)
+        guest_metrics_file = policy.resolve(args.guest_metrics_file, "--guest-metrics-file") if args.guest_metrics_file else None
+        if require_guest and guest_metrics_file is None:
+            raise ConfigError("--require-guest-metrics requires --guest-metrics-file")
+        if args.guest_stop_marker:
+            guest_stop_marker = policy.resolve(args.guest_stop_marker, "--guest-stop-marker")
         log_dir.mkdir(parents=False, exist_ok=False)
         artifact_paths = []
         seen_a: set[str] = set()
@@ -802,11 +1290,18 @@ def run_watchdog(args: argparse.Namespace) -> int:
         print(f"CONFIG_ERROR: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 
+    assert limits is not None and policy is not None and log_dir is not None and command is not None
+    assert state_file is not None
+
     evidence = Evidence(log_dir)
+    hb_state: dict[str, Any] = {"phase": "init", "child": None}
+    hb_lock = threading.Lock()
+    heartbeat = Heartbeat(log_dir / "heartbeat.json", hb_state, hb_lock, interval_s=limits.interval_ms / 1000.0)
     events: list[dict[str, Any]] = []
     peaks = Peaks()
     cancel_event = threading.Event()
     cancel_name = {"signal": None}
+    evidence_errors: list[Any] = []
 
     def _signal_handler(signum: int, _frame: Any) -> None:
         cancel_name["signal"] = signal.Signals(signum).name
@@ -814,6 +1309,24 @@ def run_watchdog(args: argparse.Namespace) -> int:
 
     old_int = signal.signal(signal.SIGINT, _signal_handler)
     old_term = signal.signal(signal.SIGTERM, _signal_handler)
+    enable_child_subreaper()
+
+    child: Optional[subprocess.Popen[bytes]] = None
+    child_started = False
+    baseline_desc: dict[int, int] = {}
+    baseline: Optional[dict[str, Any]] = None
+    child_out = child_err = None
+    shared: Optional[dict[str, Any]] = None
+    monitor_thread: Optional[threading.Thread] = None
+    hooks_done = False
+    stop_result: Optional[dict[str, Any]] = None
+    rollback_result: Optional[dict[str, Any]] = None
+
+    def set_hb(phase: str, child_info: Optional[dict[str, Any]] = None) -> None:
+        with hb_lock:
+            hb_state["phase"] = phase
+            if child_info is not None:
+                hb_state["child"] = child_info
 
     def finish(
         *,
@@ -860,6 +1373,10 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 "rollback_command": rollback_cmd,
                 "vhdx": [str(p) for p in vhdx_paths],
                 "artifacts": [str(p) for p in artifact_paths],
+                "guest_metrics_file": str(guest_metrics_file) if guest_metrics_file else None,
+                "guest_stop_marker": str(guest_stop_marker) if guest_stop_marker else None,
+                "require_guest_metrics": require_guest,
+                "heartbeat_path": str(log_dir / "heartbeat.json"),
                 "limits": dataclasses.asdict(limits),
             },
             "child": child_info,
@@ -873,15 +1390,20 @@ def run_watchdog(args: argparse.Namespace) -> int:
             "events_path": str(evidence.ev_path),
             "stop_failed": stop_failed,
             "rollback_failed": rollback_failed,
+            "evidence_error": evidence.error,
         }
         if extra:
             summary.update(extra)
-        write_json_atomic(log_dir / "summary.json", summary)
-        write_json_atomic(state_file, {"finished": True, "summary": summary})
-        with open(log_dir / "exit-code.txt", "w", encoding="utf-8") as fh:
-            fh.write(f"{final_code}\n")
-        evidence.event("finished", final_exit_code=final_code, status=summary["status"], primary_reason=primary_reason)
-        evidence.close()
+        safe_evidence_event(evidence, evidence_errors, "finished", final_exit_code=final_code, status=summary["status"], primary_reason=primary_reason)
+        evidence.close(timeout=1.0)
+        heartbeat.stop(timeout=0.5)
+        safe_write_json(log_dir / "summary.json", summary)
+        safe_write_json(state_file, {"finished": True, "summary": summary})
+        try:
+            with open(log_dir / "exit-code.txt", "w", encoding="utf-8") as fh:
+                fh.write(f"{final_code}\n")
+        except Exception:
+            pass
         try:
             signal.signal(signal.SIGINT, old_int)
             signal.signal(signal.SIGTERM, old_term)
@@ -890,49 +1412,70 @@ def run_watchdog(args: argparse.Namespace) -> int:
         print(json.dumps({"schema": SCHEMA, "status": summary["status"], "primary_reason": primary_reason, "exit_code": final_code, "log_dir": str(log_dir)}, ensure_ascii=False))
         return final_code
 
+    def run_cleanup_hooks() -> tuple[dict[str, Any], dict[str, Any]]:
+        nonlocal hooks_done
+        st = run_hook("stop", stop_cmd, limits.stop_timeout_ms, log_dir, policy.root)
+        safe_evidence_event(evidence, evidence_errors, "stop_hook", result=st)
+        rb = run_hook("rollback", rollback_cmd, limits.rollback_timeout_ms, log_dir, policy.root)
+        safe_evidence_event(evidence, evidence_errors, "rollback_hook", result=rb)
+        hooks_done = True
+        return st, rb
+
+    def final_sync_sample(seq: int, allow_pending: bool = False) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+        try:
+            smp, _ = take_sample(
+                policy=policy, limits=limits, artifacts=artifact_paths, vhdx=vhdx_paths,
+                baseline=baseline, seq=seq, prev_start_mono=None,
+                guest_metrics_file=guest_metrics_file, require_guest_metrics=require_guest,
+                allow_guest_pending=allow_pending,
+            )
+            br = evaluate_metrics(smp, limits)
+            peaks.update(smp)
+            safe_evidence_sample(evidence, evidence_errors, smp, br)
+            return smp, br
+        except Exception as exc:
+            evidence._set_error(f"final_sample_error: {type(exc).__name__}: {exc}")
+            return None, []
+
     try:
-        # Preflight sample: establish baselines before child starts and enforce floors/reserves.
+        set_hb("preflight")
         pre_sample, baseline = take_sample(
             policy=policy, limits=limits, artifacts=artifact_paths, vhdx=vhdx_paths,
             baseline=None, seq=1, prev_start_mono=None,
+            guest_metrics_file=guest_metrics_file, require_guest_metrics=require_guest,
+            allow_guest_pending=True,
         )
         pre_breaches = evaluate_metrics(pre_sample, limits)
         peaks.update(pre_sample)
-        evidence.sample(pre_sample, pre_breaches)
-        evidence.event("preflight", baseline={k: baseline[k] for k in ("free_bytes", "artifact_total_bytes")}, vhdx=baseline["vhdx"], breaches=pre_breaches)
-        write_json_atomic(state_file, {"finished": False, "phase": "preflight", "baseline": baseline, "peaks": peaks.data, "last_sample": pre_sample})
+        safe_evidence_sample(evidence, evidence_errors, pre_sample, pre_breaches)
+        safe_evidence_event(evidence, evidence_errors, "preflight", baseline={k: baseline[k] for k in ("free_bytes", "artifact_total_bytes")}, vhdx=baseline["vhdx"], guest=baseline.get("guest"), breaches=pre_breaches)
+        safe_write_json(state_file, {"finished": False, "phase": "preflight", "baseline": baseline, "peaks": peaks.data, "last_sample": pre_sample})
         if pre_breaches:
             reason = f"threshold_preflight:{pre_breaches[0]['metric']}:{pre_breaches[0]['kind']}"
             child_info = {"pid": None, "started": False, "exit_code": None, "survivors": []}
-            no_stop = run_hook("stop", None, limits.stop_timeout_ms, log_dir, policy.root)
-            no_stop["executed"] = False
-            no_stop["skipped_reason"] = "preflight_threshold_no_child"
-            write_json_atomic(log_dir / "stop.json", no_stop)
-            no_rb = run_hook("rollback", None, limits.rollback_timeout_ms, log_dir, policy.root)
-            no_rb["executed"] = False
-            no_rb["skipped_reason"] = "preflight_threshold_no_child"
-            write_json_atomic(log_dir / "rollback.json", no_rb)
+            no_stop = {"kind": "stop", "configured": stop_cmd is not None, "executed": False, "skipped_reason": "preflight_threshold_no_child", "success": True}
+            no_rb = {"kind": "rollback", "configured": rollback_cmd is not None, "executed": False, "skipped_reason": "preflight_threshold_no_child", "success": True}
+            safe_write_json(log_dir / "stop.json", no_stop)
+            safe_write_json(log_dir / "rollback.json", no_rb)
             return finish(primary_reason=reason, primary_code=EXIT_THRESHOLD, child_info=child_info, stop_result=no_stop, rollback_result=no_rb, final_sample=pre_sample, final_breaches=pre_breaches)
 
-        child_out_path = log_dir / "child.stdout"
-        child_err_path = log_dir / "child.stderr"
-        child_out = open(child_out_path, "wb")
-        child_err = open(child_err_path, "wb")
-        child: Optional[subprocess.Popen[bytes]] = None
-        try:
-            child = subprocess.Popen(
-                command, cwd=str(policy.root), stdin=subprocess.DEVNULL,
-                stdout=child_out, stderr=child_err, start_new_session=True,
-            )
-        except OSError as exc:
-            evidence.event("child_start_failed", error=str(exc))
-            start_failure = {"pid": None, "started": False, "spawn_error": str(exc), "exit_code": None, "survivors": []}
-            stop_result = run_hook("stop", stop_cmd, limits.stop_timeout_ms, log_dir, policy.root)
-            rollback_result = run_hook("rollback", rollback_cmd, limits.rollback_timeout_ms, log_dir, policy.root)
-            child_out.close(); child_err.close()
-            return finish(primary_reason="child_start_failed", primary_code=EXIT_CHILD, child_info=start_failure, stop_result=stop_result, rollback_result=rollback_result, final_sample=pre_sample)
+        # Cancellation/evidence failure before Popen must prevent child start.
+        pre_cancel_reason: Optional[str] = None
+        pre_cancel_code: Optional[int] = None
+        if cancel_event.is_set():
+            pre_cancel_reason = f"cancelled_prestart:{cancel_name['signal'] or 'signal'}"
+            pre_cancel_code = EXIT_CANCELLED
+        elif cancel_file is not None and cancel_file.exists():
+            pre_cancel_reason = "cancelled_by_file_prestart"
+            pre_cancel_code = EXIT_CANCELLED
+        elif evidence.error is not None:
+            pre_cancel_reason = f"evidence_write_error_prestart:{evidence.error}"
+            pre_cancel_code = EXIT_MONITOR
+        if pre_cancel_reason is not None and pre_cancel_code is not None:
+            child_info = {"pid": None, "started": False, "exit_code": None, "survivors": []}
+            st, rb = run_cleanup_hooks()
+            return finish(primary_reason=pre_cancel_reason, primary_code=pre_cancel_code, child_info=child_info, stop_result=st, rollback_result=rb, final_sample=pre_sample)
 
-        evidence.event("child_started", pid=child.pid, command=command)
         shared = {
             "lock": threading.Lock(),
             "stop_event": threading.Event(),
@@ -943,16 +1486,21 @@ def run_watchdog(args: argparse.Namespace) -> int:
             "last_sample": pre_sample,
             "seq": 1,
             "monitor_error": None,
+            "cleanup_monitor_error": None,
+            "cleanup_started": False,
+            "cleanup_breaches": [],
             "sample_count": 1,
-            "final_monitor_error": None,
+            "guest_ever_ready": bool(pre_sample.get("guest_ready")),
+            "child_start_mono": None,
         }
 
-        def set_abort_locked(reason: str, code: int) -> bool:
-            if shared["abort_reason"] is None:
-                shared["abort_reason"] = reason
-                shared["abort_code"] = code
-                shared["abort_mono"] = time.monotonic()
-                return True
+        def set_abort(reason: str, code: int) -> bool:
+            with shared["lock"]:
+                if shared["abort_reason"] is None:
+                    shared["abort_reason"] = reason
+                    shared["abort_code"] = code
+                    shared["abort_mono"] = time.monotonic()
+                    return True
             return False
 
         def monitor_loop() -> None:
@@ -965,12 +1513,32 @@ def run_watchdog(args: argparse.Namespace) -> int:
                     sample, _ = take_sample(
                         policy=policy, limits=limits, artifacts=artifact_paths, vhdx=vhdx_paths,
                         baseline=baseline, seq=seq, prev_start_mono=prev_start,
+                        guest_metrics_file=guest_metrics_file, require_guest_metrics=require_guest,
                     )
-                except Exception as exc:  # monitoring failure: fail closed
+                except Exception as exc:
+                    msg = f"{type(exc).__name__}: {exc}"
                     with shared["lock"]:
-                        shared["monitor_error"] = f"{type(exc).__name__}: {exc}"
-                        set_abort_locked("monitor_error", EXIT_MONITOR)
-                    evidence.event("monitor_error", error=f"{type(exc).__name__}: {exc}")
+                        if shared["cleanup_started"]:
+                            shared["cleanup_monitor_error"] = msg
+                        else:
+                            shared["monitor_error"] = msg
+                            if shared["abort_reason"] is None:
+                                shared["abort_reason"] = "monitor_error"
+                                shared["abort_code"] = EXIT_MONITOR
+                                shared["abort_mono"] = time.monotonic()
+                    safe_evidence_event(evidence, evidence_errors, "monitor_error", error=msg)
+                    return
+                if evidence.error is not None:
+                    msg = f"evidence_write_error: {evidence.error}"
+                    with shared["lock"]:
+                        if shared["cleanup_started"]:
+                            shared["cleanup_monitor_error"] = msg
+                        else:
+                            shared["monitor_error"] = msg
+                            if shared["abort_reason"] is None:
+                                shared["abort_reason"] = msg
+                                shared["abort_code"] = EXIT_MONITOR
+                                shared["abort_mono"] = time.monotonic()
                     return
                 breaches = evaluate_metrics(sample, limits)
                 with shared["lock"]:
@@ -979,29 +1547,101 @@ def run_watchdog(args: argparse.Namespace) -> int:
                     shared["last_success_mono"] = time.monotonic()
                     shared["seq"] = seq
                     shared["sample_count"] += 1
-                    try:
-                        evidence.sample(sample, breaches)
-                        write_json_atomic(state_file, {"finished": False, "phase": "running", "baseline": baseline, "peaks": peaks.data, "last_sample": sample})
-                    except Exception as exc:
-                        shared["monitor_error"] = f"evidence_write_error: {type(exc).__name__}: {exc}"
-                        set_abort_locked("monitor_error", EXIT_MONITOR)
-                        return
-                    if breaches:
-                        reason = f"threshold:{breaches[0]['metric']}:{breaches[0]['kind']}"
-                        set_abort_locked(reason, EXIT_THRESHOLD)
-                        evidence.event("threshold_breach", breaches=breaches, sample_seq=seq)
-                        return
-                    interval_recorded = sample.get("sample_interval_ms")
-                    if interval_recorded is not None and float(interval_recorded) > float(MAX_SAMPLE_INTERVAL_MS):
-                        set_abort_locked("monitor_interval_exceeded", EXIT_MONITOR)
-                        evidence.event("monitor_interval_exceeded", sample_interval_ms=interval_recorded, max_ms=MAX_SAMPLE_INTERVAL_MS)
-                        return
+                    if sample.get("guest_ready"):
+                        shared["guest_ever_ready"] = True
+                    guest_ready = bool(sample.get("guest_ready"))
+                    guest_started = shared["child_start_mono"]
+                    cleanup_started = bool(shared["cleanup_started"])
+                    guest_stopping = bool(cleanup_started and guest_stop_marker is not None and guest_stop_marker.exists())
+                    if require_guest and not guest_ready and not guest_stopping:
+                        if (not shared["guest_ever_ready"]) and guest_started is not None and (time.monotonic() - guest_started) * 1000.0 > limits.guest_ready_grace_ms:
+                            msg = "guest_metrics_not_ready"
+                            if cleanup_started:
+                                shared["cleanup_monitor_error"] = msg
+                            else:
+                                shared["monitor_error"] = msg
+                                if shared["abort_reason"] is None:
+                                    shared["abort_reason"] = msg
+                                    shared["abort_code"] = EXIT_MONITOR
+                                    shared["abort_mono"] = time.monotonic()
+                        elif shared["guest_ever_ready"]:
+                            msg = "guest_metrics_lost_after_ready"
+                            if cleanup_started:
+                                shared["cleanup_monitor_error"] = msg
+                            else:
+                                shared["monitor_error"] = msg
+                                if shared["abort_reason"] is None:
+                                    shared["abort_reason"] = msg
+                                    shared["abort_code"] = EXIT_MONITOR
+                                    shared["abort_mono"] = time.monotonic()
+                    if cleanup_started and breaches:
+                        shared["cleanup_breaches"].extend(breaches)
+                    if shared["cleanup_monitor_error"] is not None:
+                        pass
+                    elif (not cleanup_started) and breaches:
+                        if shared["abort_reason"] is None:
+                            shared["abort_reason"] = f"threshold:{breaches[0]['metric']}:{breaches[0]['kind']}"
+                            shared["abort_code"] = EXIT_THRESHOLD
+                            shared["abort_mono"] = time.monotonic()
+                safe_evidence_sample(evidence, evidence_errors, sample, breaches)
+                if breaches and not cleanup_started:
+                    safe_evidence_event(evidence, evidence_errors, "threshold_breach", breaches=breaches, sample_seq=seq)
+                    return
+                if not cleanup_started:
+                    with shared["lock"]:
+                        abort_now = shared["abort_reason"] is not None
+                        if abort_now and shared["abort_reason"] in ("monitor_error", "guest_metrics_not_ready", "guest_metrics_lost_after_ready"):
+                            return
+                if require_guest and not guest_ready and shared["cleanup_started"]:
+                    pass
+                interval_recorded = sample.get("sample_interval_ms")
+                if interval_recorded is not None and float(interval_recorded) > float(MAX_SAMPLE_INTERVAL_MS):
+                    with shared["lock"]:
+                        if shared["cleanup_started"]:
+                            shared["cleanup_monitor_error"] = "monitor_interval_exceeded"
+                        else:
+                            shared["monitor_error"] = "monitor_interval_exceeded"
+                            if shared["abort_reason"] is None:
+                                shared["abort_reason"] = "monitor_interval_exceeded"
+                                shared["abort_code"] = EXIT_MONITOR
+                                shared["abort_mono"] = time.monotonic()
+                    safe_evidence_event(evidence, evidence_errors, "monitor_interval_exceeded", sample_interval_ms=interval_recorded, max_ms=MAX_SAMPLE_INTERVAL_MS)
+                    return
                 prev_start = s_start
                 seq += 1
                 stop_wait = max(0.0, interval_s - (time.monotonic() - s_start))
                 shared["stop_event"].wait(stop_wait)
-            return
 
+        # Popen immediately after final cancellation/evidence checks.
+        if cancel_event.is_set() or (cancel_file is not None and cancel_file.exists()) or evidence.error is not None:
+            child_info = {"pid": None, "started": False, "exit_code": None, "survivors": []}
+            st, rb = run_cleanup_hooks()
+            reason = f"cancelled_prestart:{cancel_name['signal'] or 'signal'}" if (cancel_event.is_set() or (cancel_file is not None and cancel_file.exists())) else f"evidence_write_error_prestart:{evidence.error}"
+            code = EXIT_CANCELLED if "cancelled" in reason else EXIT_MONITOR
+            return finish(primary_reason=reason, primary_code=code, child_info=child_info, stop_result=st, rollback_result=rb, final_sample=pre_sample)
+
+        child_out = open(log_dir / "child.stdout", "wb")
+        child_err = open(log_dir / "child.stderr", "wb")
+        baseline_desc = {pid: st for pid, st in collect_descendants(os.getpid())}
+        try:
+            child = subprocess.Popen(
+                command, cwd=str(policy.root), stdin=subprocess.DEVNULL,
+                stdout=child_out, stderr=child_err, start_new_session=True,
+            )
+        except OSError as exc:
+            safe_evidence_event(evidence, evidence_errors, "child_start_failed", error=str(exc))
+            start_failure = {"pid": None, "started": False, "spawn_error": str(exc), "exit_code": None, "survivors": []}
+            st, rb = run_cleanup_hooks()
+            child_out.close(); child_err.close()
+            return finish(primary_reason="child_start_failed", primary_code=EXIT_CHILD, child_info=start_failure, stop_result=st, rollback_result=rb, final_sample=pre_sample)
+        child_started = True
+        info = _proc_stat(child.pid)
+        starttime = info[3] if info else None
+        with shared["lock"]:
+            shared["child_start_mono"] = time.monotonic()
+        hb_child = {"pid": child.pid, "starttime": starttime}
+        set_hb("running", hb_child)
+        safe_evidence_event(evidence, evidence_errors, "child_started", pid=child.pid, command=command)
         monitor_thread = threading.Thread(target=monitor_loop, name="f-watchdog-monitor", daemon=True)
         monitor_thread.start()
 
@@ -1010,16 +1650,17 @@ def run_watchdog(args: argparse.Namespace) -> int:
         while True:
             if cancel_event.is_set():
                 sig = cancel_name["signal"] or "signal"
-                with shared["lock"]:
-                    set_abort_locked(f"cancelled:{sig}", EXIT_CANCELLED)
-                    if shared["abort_reason"] == f"cancelled:{sig}":
-                        evidence.event("cancelled", signal=sig)
+                set_abort(f"cancelled:{sig}", EXIT_CANCELLED)
+                safe_evidence_event(evidence, evidence_errors, "cancelled", signal=sig)
                 loop_break = "abort"
                 break
             if cancel_file is not None and cancel_file.exists():
-                with shared["lock"]:
-                    set_abort_locked("cancelled_by_file", EXIT_CANCELLED)
-                    evidence.event("cancelled", cancel_file=str(cancel_file))
+                set_abort("cancelled_by_file", EXIT_CANCELLED)
+                safe_evidence_event(evidence, evidence_errors, "cancelled", cancel_file=str(cancel_file))
+                loop_break = "abort"
+                break
+            if evidence.error is not None:
+                set_abort(f"evidence_write_error:{evidence.error}", EXIT_MONITOR)
                 loop_break = "abort"
                 break
             with shared["lock"]:
@@ -1030,9 +1671,8 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 loop_break = "abort"
                 break
             if is_monitor_stale(time.monotonic(), last_success, limits):
-                with shared["lock"]:
-                    set_abort_locked("monitor_stale", EXIT_MONITOR)
-                    evidence.event("monitor_stale", last_success_age_ms=round((time.monotonic() - last_success) * 1000.0, 3))
+                set_abort("monitor_stale", EXIT_MONITOR)
+                safe_evidence_event(evidence, evidence_errors, "monitor_stale", last_success_age_ms=round((time.monotonic() - last_success) * 1000.0, 3))
                 loop_break = "abort"
                 break
             rc = child.poll()
@@ -1042,120 +1682,214 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 break
             time.sleep(0.02)
 
-        child_out.close(); child_err.close()
-        evidence.event("loop_exit", reason=loop_break, child_poll=child.poll())
-        # Stop monitor thread before taking the final sample.
-        shared["stop_event"].set()
-        monitor_thread.join(timeout=max(0.5, min(2.0, limits.max_sample_gap_ms / 1000.0)))
-        monitor_alive = monitor_thread.is_alive()
-
-        with shared["lock"]:
-            abort_reason = shared["abort_reason"]
-            abort_code = shared["abort_code"]
-            monitor_error = shared["monitor_error"]
-            last_sample = shared["last_sample"]
-
-        final_sample = last_sample
-        final_breaches: list[dict[str, Any]] = []
+        safe_evidence_event(evidence, evidence_errors, "loop_exit", reason=loop_break, child_poll=child.poll())
         primary_reason: Optional[str] = None
         primary_code: Optional[int] = None
+        cleanup_needed = False
+        escaped_work = False
+        success_final_sample: Optional[dict[str, Any]] = None
 
-        if monitor_alive:
-            primary_reason = "monitor_thread_stalled"
-            primary_code = EXIT_MONITOR
-            monitor_error = monitor_error or "monitor thread did not stop within bound"
-            evidence.event("monitor_stalled", detail=monitor_error)
-        elif abort_reason is not None:
-            primary_reason = abort_reason
-            primary_code = int(abort_code)
+        if loop_break == "abort":
+            with shared["lock"]:
+                primary_reason = shared["abort_reason"] or "aborted"
+                primary_code = int(shared["abort_code"] or EXIT_MONITOR)
+            cleanup_needed = True
         else:
-            # Monitor stopped cleanly and no abort was raised. Take one final
-            # synchronous sample after the child has exited.
-            try:
-                final_sample, _ = take_sample(
-                    policy=policy, limits=limits, artifacts=artifact_paths, vhdx=vhdx_paths,
-                    baseline=baseline, seq=int(shared["seq"]) + 1, prev_start_mono=None,
-                )
-                final_breaches = evaluate_metrics(final_sample, limits)
-                peaks.update(final_sample)
-                evidence.sample(final_sample, final_breaches)
-                write_json_atomic(state_file, {"finished": False, "phase": "final_sample", "baseline": baseline, "peaks": peaks.data, "last_sample": final_sample})
-                if final_breaches:
-                    primary_reason = f"threshold_final:{final_breaches[0]['metric']}:{final_breaches[0]['kind']}"
-                    primary_code = EXIT_THRESHOLD
-                    evidence.event("threshold_breach", breaches=final_breaches, sample_seq=final_sample["seq"], phase="final")
-                elif child_rc is None:
-                    primary_reason = "child_exit_unknown"
-                    primary_code = EXIT_CHILD
-                elif child_rc != 0:
-                    primary_reason = f"child_exit_{child_rc}"
-                    primary_code = EXIT_CHILD
+            if child_rc != 0:
+                primary_reason = f"child_exit_{child_rc}"
+                primary_code = EXIT_CHILD
+                cleanup_needed = True
+            else:
+                # Detect escaped/reparented stage work before claiming success.
+                escaped = collect_stage_descendants(baseline_desc)
+                if escaped:
+                    escaped_work = True
+                    stop_esc = stop_owned_pids(escaped, limits.child_grace_ms)
+                    primary_reason = "escaped_stage_work"
+                    primary_code = EXIT_CHILD if stop_esc["stopped"] else EXIT_STOP_FAILED
+                    cleanup_needed = True
                 else:
-                    primary_reason = "completed"
-                    primary_code = EXIT_OK
-            except Exception as exc:
-                monitor_error = f"final_sample_error: {type(exc).__name__}: {exc}"
-                primary_reason = "monitor_error_final"
-                primary_code = EXIT_MONITOR
-                evidence.event("monitor_error", error=monitor_error, phase="final")
+                    # Keep monitor active during final synchronous sample; only clean
+                    # success stops it without hooks.
+                    final_seq = int(shared["seq"]) + 1
+                    fsmp, fbr = final_sync_sample(final_seq)
+                    success_final_sample = fsmp
+                    if fsmp is None:
+                        with shared["lock"]:
+                            primary_reason = shared.get("monitor_error") or f"final_sample_error:{evidence.error}"
+                        primary_code = EXIT_MONITOR
+                        cleanup_needed = True
+                    elif fbr:
+                        primary_reason = f"threshold_final:{fbr[0]['metric']}:{fbr[0]['kind']}"
+                        primary_code = EXIT_THRESHOLD
+                        cleanup_needed = True
+                    else:
+                        with shared["lock"]:
+                            abort_late = shared["abort_reason"]
+                            mon_err = shared["monitor_error"]
+                        if abort_late is not None:
+                            primary_reason = abort_late
+                            primary_code = int(shared["abort_code"] or EXIT_MONITOR)
+                            cleanup_needed = True
+                        elif mon_err is not None:
+                            primary_reason = "monitor_error"
+                            primary_code = EXIT_MONITOR
+                            cleanup_needed = True
+                        elif evidence.error is not None:
+                            primary_reason = f"evidence_write_error:{evidence.error}"
+                            primary_code = EXIT_MONITOR
+                            cleanup_needed = True
 
-        assert primary_reason is not None and primary_code is not None
-
-        # Normal success: child exited 0, monitoring healthy, no breach; no hooks.
-        if primary_code == EXIT_OK:
-            child_info = {
-                "pid": child.pid, "started": True, "exit_code": child.poll(),
-                "stop": None, "survivors": [],
+        if cleanup_needed:
+            with shared["lock"]:
+                shared["cleanup_started"] = True
+            safe_evidence_event(evidence, evidence_errors, "abort", reason=primary_reason, primary_exit_code=primary_code)
+            child_info: dict[str, Any] = {"pid": child.pid if child else None, "started": True, "initial_exit_code": child.poll()}
+            if child is not None:
+                extra = collect_stage_descendants(baseline_desc) if child_started else []
+                stop_tree = terminate_child_process_tree(child, limits.child_grace_ms, extra_tracked=extra)
+                child_info["stop"] = stop_tree
+                child_info["exit_code"] = stop_tree.get("exit_code")
+                child_info["survivors"] = stop_tree.get("survivors", [])
+            else:
+                child_info["survivors"] = []
+            safe_evidence_event(evidence, evidence_errors, "child_stopped", stop=child_info.get("stop"))
+            st, rb = run_cleanup_hooks()
+            stop_result, rollback_result = st, rb
+            # Stop monitor only after hooks finish; it covered stop/rollback.
+            shared["stop_event"].set()
+            if monitor_thread is not None:
+                monitor_thread.join(timeout=max(0.5, min(2.0, limits.max_sample_gap_ms / 1000.0)))
+            cleanup_monitor_error = None
+            cleanup_breaches: list[dict[str, Any]] = []
+            monitor_error_val: Optional[str] = None
+            abort_reason_val: Optional[str] = None
+            abort_code_val: Optional[int] = None
+            with shared["lock"]:
+                monitor_error_val = shared["monitor_error"]
+                cleanup_monitor_error = shared["cleanup_monitor_error"]
+                cleanup_breaches = list(shared["cleanup_breaches"])
+                abort_reason_val = shared["abort_reason"]
+                abort_code_val = shared["abort_code"]
+            if monitor_thread is not None and monitor_thread.is_alive():
+                cleanup_monitor_error = cleanup_monitor_error or "monitor_thread_stalled"
+                safe_evidence_event(evidence, evidence_errors, "monitor_stalled", detail=cleanup_monitor_error)
+            # Synchronous final sample after hooks (best effort).
+            final_smp, final_br = final_sync_sample(int(shared["seq"]) + 1)
+            if final_br:
+                cleanup_breaches.extend(final_br)
+            # Determine final outcome from primary + cleanup observations.
+            final_primary_reason = primary_reason or "unknown"
+            final_primary_code = int(primary_code if primary_code is not None else EXIT_MONITOR)
+            extra_summary: dict[str, Any] = {
+                "cleanup_breaches": cleanup_breaches,
+                "cleanup_monitor_error": cleanup_monitor_error,
+                "escaped_stage_work": escaped_work,
             }
-            evidence.event("child_exit", exit_code=child_rc, outcome="success")
-            stop_result = {"kind": "stop", "configured": stop_cmd is not None, "executed": False, "skipped_reason": "success", "success": True}
-            rollback_result = {"kind": "rollback", "configured": rollback_cmd is not None, "executed": False, "skipped_reason": "success", "success": True}
-            write_json_atomic(log_dir / "stop.json", stop_result)
-            write_json_atomic(log_dir / "rollback.json", rollback_result)
-            return finish(primary_reason=primary_reason, primary_code=primary_code, child_info=child_info, stop_result=stop_result, rollback_result=rollback_result, final_sample=final_sample, final_breaches=final_breaches, monitor_error=monitor_error)
+            if cleanup_monitor_error is not None or (monitor_error_val is not None and final_primary_code not in (EXIT_STOP_FAILED, EXIT_ROLLBACK_FAILED)):
+                final_primary_reason = f"{final_primary_reason}:cleanup_monitor_error:{cleanup_monitor_error or monitor_error_val}"
+                final_primary_code = EXIT_MONITOR
+            elif cleanup_breaches and final_primary_code not in (EXIT_STOP_FAILED, EXIT_ROLLBACK_FAILED):
+                final_primary_code = EXIT_THRESHOLD
+                final_primary_reason = f"{final_primary_reason}:cleanup_threshold:{cleanup_breaches[0]['metric']}:{cleanup_breaches[0]['kind']}"
+            if monitor_error_val is not None and final_primary_code == EXIT_MONITOR and monitor_error_val not in final_primary_reason:
+                final_primary_reason = final_primary_reason + f":{monitor_error_val}"
+            child_out.close(); child_err.close()
+            return finish(
+                primary_reason=final_primary_reason, primary_code=final_primary_code, child_info=child_info,
+                stop_result=stop_result, rollback_result=rollback_result,
+                final_sample=final_smp or (shared["last_sample"] if shared else None),
+                final_breaches=cleanup_breaches, monitor_error=cleanup_monitor_error or monitor_error_val,
+                extra=extra_summary,
+            )
 
-        # Abort/failure cleanup: stop child tree, then stop hook (in-distro work), then rollback hook.
-        evidence.event("abort", reason=primary_reason, primary_exit_code=primary_code)
-        child_info = {"pid": child.pid, "started": True, "initial_exit_code": child.poll()}
-        stop_tree = terminate_child_process_tree(child, limits.child_grace_ms)
-        child_info["stop"] = stop_tree
-        child_info["exit_code"] = stop_tree.get("exit_code")
-        child_info["survivors"] = stop_tree.get("survivors", [])
-        evidence.event("child_stopped", stop=stop_tree)
-        stop_result = run_hook("stop", stop_cmd, limits.stop_timeout_ms, log_dir, policy.root)
-        evidence.event("stop_hook", result=stop_result)
-        rollback_result = run_hook("rollback", rollback_cmd, limits.rollback_timeout_ms, log_dir, policy.root)
-        evidence.event("rollback_hook", result=rollback_result)
-        if monitor_error and primary_code == EXIT_MONITOR:
-            primary_reason = primary_reason + f":{monitor_error}"
-        return finish(
-            primary_reason=primary_reason, primary_code=primary_code, child_info=child_info,
-            stop_result=stop_result, rollback_result=rollback_result,
-            final_sample=final_sample, final_breaches=final_breaches, monitor_error=monitor_error,
-        )
+        # Clean success path: stop monitor and verify no late abort/breach.
+        shared["stop_event"].set()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=max(0.5, min(2.0, limits.max_sample_gap_ms / 1000.0)))
+        with shared["lock"]:
+            late_abort = shared["abort_reason"]
+            late_mon_err = shared["monitor_error"]
+            final_sample = shared["last_sample"]
+        monitor_alive = monitor_thread is not None and monitor_thread.is_alive()
+        if monitor_alive or late_abort is not None or late_mon_err is not None or evidence.error is not None:
+            # Late failure after child exit: run hooks with failed monitor (best effort) and never claim success.
+            with shared["lock"]:
+                shared["cleanup_started"] = True
+            reason = "monitor_thread_stalled" if monitor_alive else (late_abort or late_mon_err or f"evidence_write_error:{evidence.error}")
+            code = EXIT_MONITOR
+            safe_evidence_event(evidence, evidence_errors, "abort", reason=reason, primary_exit_code=code)
+            child_info = {"pid": child.pid, "started": True, "exit_code": child.poll(), "survivors": []}
+            st, rb = run_cleanup_hooks()
+            stop_result, rollback_result = st, rb
+            final_smp, final_br = final_sync_sample(int(shared["seq"]) + 1)
+            child_out.close(); child_err.close()
+            return finish(primary_reason=reason, primary_code=code, child_info=child_info, stop_result=stop_result, rollback_result=rollback_result, final_sample=final_smp or final_sample, final_breaches=final_br, monitor_error=reason)
+
+        child_info = {
+            "pid": child.pid, "started": True, "exit_code": child.poll(),
+            "stop": None, "survivors": [],
+        }
+        safe_evidence_event(evidence, evidence_errors, "child_exit", exit_code=child_rc, outcome="success")
+        stop_result = {"kind": "stop", "configured": stop_cmd is not None, "executed": False, "skipped_reason": "success", "success": True}
+        rollback_result = {"kind": "rollback", "configured": rollback_cmd is not None, "executed": False, "skipped_reason": "success", "success": True}
+        safe_write_json(log_dir / "stop.json", stop_result)
+        safe_write_json(log_dir / "rollback.json", rollback_result)
+        child_out.close(); child_err.close()
+        final_sample = success_final_sample if success_final_sample is not None else shared["last_sample"]
+        return finish(primary_reason="completed", primary_code=EXIT_OK, child_info=child_info, stop_result=stop_result, rollback_result=rollback_result, final_sample=final_sample)
+
     except Exception as exc:
-        # Last-resort fail-closed evidence; never mask with success.
+        # Fatal internal error: guarantee bounded child stop and ordered hooks
+        # independent of evidence/summary writes.
+        safe_evidence_event(evidence, evidence_errors, "fatal", error=f"{type(exc).__name__}: {exc}")
+        child_info = {"pid": child.pid if child else None, "started": bool(child_started), "exit_code": child.poll() if child else None, "survivors": []}
+        st = stop_result
+        rb = rollback_result
         try:
-            evidence.event("fatal", error=f"{type(exc).__name__}: {exc}")
+            if child is not None:
+                stop_tree = terminate_child_process_tree(child, limits.child_grace_ms, extra_tracked=collect_stage_descendants(baseline_desc))
+                child_info["stop"] = stop_tree
+                child_info["exit_code"] = stop_tree.get("exit_code")
+                child_info["survivors"] = stop_tree.get("survivors", [])
+            if not hooks_done:
+                st, rb = run_cleanup_hooks()
         except Exception:
             pass
         try:
-            summary = {
-                "schema": SCHEMA, "run_id": log_dir.name, "started_utc": started_utc,
-                "finished_utc": utc_now(), "status": "fatal", "primary_reason": f"fatal:{type(exc).__name__}:{exc}",
-                "primary_exit_code": EXIT_CONFIG, "final_exit_code": EXIT_CONFIG, "exit_code": EXIT_CONFIG,
-                "peaks": peaks.data,
-            }
-            write_json_atomic(log_dir / "summary.json", summary)
-            write_json_atomic(log_dir / "exit-code.txt", EXIT_CONFIG)
+            if child_out is not None:
+                child_out.close()
+            if child_err is not None:
+                child_err.close()
         except Exception:
             pass
         try:
-            evidence.close()
+            if shared is not None and monitor_thread is not None:
+                shared["stop_event"].set()
+                monitor_thread.join(timeout=0.5)
         except Exception:
             pass
-        print(f"FATAL: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
+        try:
+            return finish(
+                primary_reason=f"fatal:{type(exc).__name__}:{exc}",
+                primary_code=EXIT_CONFIG,
+                child_info=child_info,
+                stop_result=st,
+                rollback_result=rb,
+                final_sample=None,
+                extra={"fatal_cleanup_executed": True},
+            )
+        except Exception:
+            try:
+                evidence.close(timeout=0.5)
+            except Exception:
+                pass
+            try:
+                heartbeat.stop(timeout=0.2)
+            except Exception:
+                pass
+            print(f"FATAL: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
 
 
 if __name__ == "__main__":
