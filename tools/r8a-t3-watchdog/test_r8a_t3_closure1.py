@@ -1677,6 +1677,68 @@ class HooksClosure1Tests(ClosureBase):
             phase = next(p for p in status["phases"] if p["name"] == "test_path_cleanup")
             self.assertFalse(phase["success"])
 
+    def test_rollback_rejects_invalid_stage_commands_before_cleanup(self):
+        order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
+        sentinel = cleanup_root / "var/lib/harnessport/t3/owned-file.txt"
+        cfg, _ = self.make_hook_config(
+            stop_api=[["/bin/true"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-MUST-NOT-RUN"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[]], "timeout_ms": 3000}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("preserve", lines)
+        self.assertIn("terminate", lines)
+        self.assertTrue(sentinel.exists(), "test path deleted despite invalid stage commands")
+        self.assertTrue(cleanup_outside.exists())
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertFalse(status["success"])
+        self.assertEqual(status["cleanup_skipped_reason"], "daemon_stages_unconfirmed")
+        self.assertIn("daemon_stage_harnessportd_commands_invalid", status["errors"])
+        self.assertTrue(any("commands_invalid" in e for e in status["daemon_preflight"][0]["errors"]), status["daemon_preflight"])
+        phase = next(p for p in status["phases"] if p["name"] == "test_path_cleanup")
+        self.assertFalse(phase["success"])
+
+    def test_rollback_rejects_failed_stage_ownership_verify_before_cleanup(self):
+        order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
+        sentinel = cleanup_root / "var/lib/harnessport/t3/owned-file.txt"
+        cfg, _ = self.make_hook_config(
+            stop_api=[["/bin/true"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-MUST-NOT-RUN"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/false"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "harnessportd-MUST-NOT-RUN"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("harnessportd-MUST-NOT-RUN", lines)
+        self.assertIn("preserve", lines)
+        self.assertIn("terminate", lines)
+        self.assertTrue(sentinel.exists(), "test path deleted despite failed stage ownership verify")
+        self.assertTrue(cleanup_outside.exists())
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertFalse(status["success"])
+        self.assertEqual(status["cleanup_skipped_reason"], "daemon_stages_unconfirmed")
+        self.assertIn("daemon_stage_harnessportd_ownership_unconfirmed", status["errors"])
+        preflight = status["daemon_preflight"][0]
+        self.assertFalse(preflight["success"])
+        self.assertFalse(preflight["verify"]["success"])
+        self.assertNotEqual(preflight["verify"]["exit_code"], 0)
+        phase = next(p for p in status["phases"] if p["name"] == "test_path_cleanup")
+        self.assertFalse(phase["success"])
+
     def test_rollback_rejects_invalid_fixed_path_cleanup_config(self):
         cleanup_root, cleanup_outside = self.make_cleanup_root()
         sentinel = cleanup_root / "var/lib/harnessport/t3/owned-file.txt"

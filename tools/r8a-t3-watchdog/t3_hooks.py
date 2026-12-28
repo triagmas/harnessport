@@ -21,9 +21,10 @@ Contract:
   is skipped (fail closed), later non-destructive stop/terminate steps still
   run, residuals are reported and exit is nonzero.  Destructive rollback
   requires non-empty preserve commands, never accepts
-  ``require_stop_confirmation:false`` as a bypass, and requires non-empty
-  daemon stages with real stop operations and ownership evidence before any
-  cleanup argv runs.
+  ``require_stop_confirmation:false`` as a bypass, and before any cleanup argv
+  validates each daemon stage's argv and confirms its ownership (validated
+  owned processes or a successful ``verify_ownership_command`` result); empty,
+  invalid (``commands:[[]]``) or unverified stages block all cleanup.
 - Local process ownership requires PID + /proc starttime + run marker in
   cmdline (and optional unit/scope cgroup substring).  Baseline processes
   without the run marker are never signalled.
@@ -884,14 +885,17 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         cleanup_not_needed = bool(cleanup_state in ("removed", "never_created"))
 
         # Mandatory daemon preconditions: deletion is never allowed on an empty
-        # or no-op stop-stages list, nor on a stage without ownership evidence.
-        # This is checked before any cleanup argv so a missing confirmation
-        # yields zero cleanup calls and untouched test paths.
+        # or no-op stop-stages list, nor on a stage without validated commands
+        # and confirmed ownership.  Stage argv is validated and the ownership
+        # verify command is actually executed before any cleanup argv, so an
+        # invalid command (commands:[[]]) or failed ownership check cannot run
+        # cleanup first and only fail later in Phase 4.
         stages = rb.get("stop_stages", [])
         if not isinstance(stages, list):
             raise HookError("rollback.stop_stages must be a list")
         daemon_deletion_required = bool(path_cleanup_cfg is not None or (cleanup_cmds and not cleanup_not_needed))
         daemon_stages_ready = True
+        daemon_preflight: list[dict[str, Any]] = []
         if daemon_deletion_required:
             if not stages:
                 daemon_stages_ready = False
@@ -899,35 +903,89 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                 status["residuals"].append("daemon_stages_not_configured")
                 if status["cleanup_skipped_reason"] is None:
                     status["cleanup_skipped_reason"] = "daemon_stages_not_configured"
-            else:
+            elif status["cleanup_skipped_reason"] is None:
                 for sidx, stage in enumerate(stages):
                     if not isinstance(stage, dict):
                         daemon_stages_ready = False
                         status["errors"].append(f"daemon_stage_{sidx}_invalid")
                         status["residuals"].append(f"daemon_stage_{sidx}_invalid")
+                        daemon_preflight.append({"index": sidx, "success": False, "errors": ["not_object"]})
                         continue
                     name = stage.get("name")
+                    rec: dict[str, Any] = {"index": sidx, "name": name, "success": False, "errors": []}
+                    daemon_preflight.append(rec)
                     if not isinstance(name, str) or not STAGE_NAME_RE.match(name):
                         daemon_stages_ready = False
+                        rec["errors"].append("invalid_name")
                         status["errors"].append(f"daemon_stage_{sidx}_invalid_name")
                         status["residuals"].append(f"daemon_stage_{sidx}_invalid_name")
                         continue
-                    cmds_raw = stage.get("commands")
-                    owned_raw = stage.get("owned_processes")
-                    has_cmds = isinstance(cmds_raw, list) and len(cmds_raw) > 0
-                    has_owned = isinstance(owned_raw, list) and len(owned_raw) > 0
-                    verify_raw = stage.get("verify_ownership_command")
-                    has_verify = isinstance(verify_raw, list) and len(verify_raw) > 0
-                    if not (has_cmds or has_owned):
+                    try:
+                        stage_timeout = int(stage.get("timeout_ms", stop_timeout_ms))
+                        if stage_timeout <= 0:
+                            raise ValueError("timeout_ms must be positive")
+                    except (TypeError, ValueError) as exc:
                         daemon_stages_ready = False
+                        rec["errors"].append(f"invalid_timeout:{exc}")
+                        status["errors"].append(f"daemon_stage_{name}_invalid_timeout")
+                        status["residuals"].append(f"daemon_stage_{name}_invalid_timeout")
+                        continue
+                    try:
+                        stage_cmds = validate_cmd_list(stage.get("commands"), f"rollback.stop_stages[{name}].commands")
+                    except HookError as exc:
+                        daemon_stages_ready = False
+                        rec["errors"].append(f"commands_invalid:{exc}")
+                        status["errors"].append(f"daemon_stage_{name}_commands_invalid")
+                        status["residuals"].append(f"daemon_stage_{name}_commands_invalid")
+                        continue
+                    owned_list, proc_errors = validate_owned_processes(
+                        stage.get("owned_processes"), cfg["run_marker"], f"rollback.stop_stages[{name}].owned_processes"
+                    )
+                    if proc_errors:
+                        daemon_stages_ready = False
+                        rec["errors"].extend(f"owned_invalid:{e}" for e in proc_errors)
+                        status["errors"].append(f"daemon_stage_{name}_owned_processes_invalid")
+                        status["residuals"].append(f"daemon_stage_{name}_owned_processes_invalid")
+                        continue
+                    verify_raw = stage.get("verify_ownership_command")
+                    verify_ok = False
+                    if verify_raw is not None:
+                        if (
+                            not isinstance(verify_raw, list)
+                            or not verify_raw
+                            or not all(isinstance(x, str) and x != "" for x in verify_raw)
+                        ):
+                            daemon_stages_ready = False
+                            rec["errors"].append("verify_command_invalid")
+                            status["errors"].append(f"daemon_stage_{name}_verify_invalid")
+                            status["residuals"].append(f"daemon_stage_{name}_verify_invalid")
+                            continue
+                        vr = run_action(f"stage-{name}-ownership-preflight", verify_raw, stage_timeout, log_dir, run_dir)
+                        rec["verify"] = vr
+                        if not vr.get("success"):
+                            daemon_stages_ready = False
+                            rec["errors"].append(f"ownership_verify_failed:{vr.get('exit_code')}")
+                            status["errors"].append(f"daemon_stage_{name}_ownership_unconfirmed")
+                            status["residuals"].append(f"daemon_stage_{name}_ownership_unconfirmed")
+                            continue
+                        verify_ok = True
+                    if not (stage_cmds or owned_list):
+                        daemon_stages_ready = False
+                        rec["errors"].append("no_operation")
                         status["errors"].append(f"daemon_stage_no_operation:{name}")
                         status["residuals"].append(f"daemon_stage_no_operation:{name}")
-                    elif not (has_owned or has_verify or stage.get("commands_need_no_process_ownership") is True):
+                        continue
+                    if not (owned_list or verify_ok):
                         daemon_stages_ready = False
-                        status["errors"].append(f"daemon_stage_missing_ownership_confirmation:{name}")
-                        status["residuals"].append(f"daemon_stage_missing_ownership_confirmation:{name}")
+                        rec["errors"].append("ownership_unconfirmed")
+                        status["errors"].append(f"daemon_stage_ownership_unconfirmed:{name}")
+                        status["residuals"].append(f"daemon_stage_ownership_unconfirmed:{name}")
+                        continue
+                    rec["ownership_verified"] = True
+                    rec["success"] = True
                 if not daemon_stages_ready and status["cleanup_skipped_reason"] is None:
                     status["cleanup_skipped_reason"] = "daemon_stages_unconfirmed"
+        status["daemon_preflight"] = daemon_preflight
         destructive_allowed = bool(status["cleanup_skipped_reason"] is None)
 
         # Phase 3: exact owned container/image cleanup while daemon is alive.
@@ -968,9 +1026,27 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                 status["residuals"].append(f"stage_{sidx}_invalid_name")
                 stop_stages_ok = False
                 continue
-            stage_timeout = int(stage.get("timeout_ms", stop_timeout_ms))
             stage_rec: dict[str, Any] = {"name": name, "success": False, "errors": [], "owned_processes": []}
-            stage_cmds = validate_cmd_list(stage.get("commands"), f"stage[{name}].commands")
+            try:
+                stage_timeout = int(stage.get("timeout_ms", stop_timeout_ms))
+                if stage_timeout <= 0:
+                    raise ValueError("timeout_ms must be positive")
+            except (TypeError, ValueError) as exc:
+                stage_rec["errors"].append(f"invalid_timeout:{exc}")
+                status["errors"].append(f"{name}:invalid_timeout")
+                status["residuals"].append(f"stage_{name}_unsafe_or_failed")
+                stop_stages_ok = False
+                status["phases"].append({"name": f"stop_stage:{name}", **stage_rec})
+                continue
+            try:
+                stage_cmds = validate_cmd_list(stage.get("commands"), f"stage[{name}].commands")
+            except HookError as exc:
+                stage_rec["errors"].append(f"commands_invalid:{exc}")
+                status["errors"].append(f"{name}:commands_invalid")
+                status["residuals"].append(f"stage_{name}_unsafe_or_failed")
+                stop_stages_ok = False
+                status["phases"].append({"name": f"stop_stage:{name}", **stage_rec})
+                continue
             verify_cmd = stage.get("verify_ownership_command")
             owned, proc_errors = validate_owned_processes(stage.get("owned_processes"), cfg["run_marker"], f"stage[{name}].owned_processes")
             if proc_errors:
