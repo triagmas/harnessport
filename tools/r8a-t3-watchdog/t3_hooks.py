@@ -43,6 +43,9 @@ import f_only_watchdog as fw  # noqa: E402
 MAX_JSON_BYTES = 256 * 1024
 STAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_KIND_RE = re.compile(r"[^A-Za-z0-9._-]")
+FULL_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+FULL_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+DAEMON_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{8,128}$")
 
 
 class HookError(Exception):
@@ -213,8 +216,13 @@ def validate_owned_processes(records: Any, run_marker: str, label: str) -> tuple
 
 
 def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Path, phase: str, log_dir: Path) -> dict[str, Any]:
-    """Validate exact run-owned container/image/labels via manifest and a
-    read-only verification command whose JSON output must match exactly."""
+    """Validate pinned daemon ID/endpoint, full container/image IDs and exact
+    labels via manifest and read-only verification JSON.
+
+    Observed output must explicitly state container_state one of
+    present/removed/never_created.  removed/never_created is a verified state
+    (not ambiguity) and allows rollback to proceed without repeating delete.
+    """
     result: dict[str, Any] = {"verified": False, "reason": None, "expected": None, "observed": None, "verify_result": None}
     ownership = cfg.get("ownership")
     if not isinstance(ownership, dict):
@@ -227,21 +235,46 @@ def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Pat
         result["reason"] = f"manifest_error: {exc}"
         return result
     try:
-        if manifest.get("schema") != "r8a-t3-ownership/v1":
-            raise HookError("ownership manifest schema mismatch")
+        if not isinstance(manifest, dict) or manifest.get("schema") != "r8a-t3-ownership/v2":
+            raise HookError("ownership manifest schema must be r8a-t3-ownership/v2")
         if manifest.get("run_id") != cfg["run_id"]:
             raise HookError("ownership manifest run_id mismatch")
+        daemon = manifest.get("daemon")
+        if not isinstance(daemon, dict):
+            raise HookError("ownership manifest daemon missing")
+        did = daemon.get("id")
+        endpoint = daemon.get("endpoint")
+        if not isinstance(did, str) or not DAEMON_ID_RE.match(did):
+            raise HookError("ownership manifest daemon.id must be full pinned non-empty id (8..128 chars)")
+        if not isinstance(endpoint, str) or not endpoint.startswith("unix:///") or len(endpoint) > 200 or any(ch.isspace() for ch in endpoint):
+            raise HookError("ownership manifest daemon.endpoint must be pinned unix:/// absolute endpoint")
+        endpoint_path = endpoint[len("unix://"):]
+        if endpoint_path == "/var/run/docker.sock" or not endpoint_path.startswith("/"):
+            raise HookError("ownership manifest daemon.endpoint must be a run-owned socket, not baseline docker.sock")
         cont = manifest.get("container")
         if not isinstance(cont, dict):
             raise HookError("ownership manifest container missing")
         cid = cont.get("id")
         iid = cont.get("image_id")
         labels = cont.get("labels")
-        if not isinstance(cid, str) or not cid or not isinstance(iid, str) or not iid:
-            raise HookError("ownership manifest container id/image_id invalid")
+        if not isinstance(cid, str) or not FULL_CONTAINER_ID_RE.match(cid):
+            raise HookError("ownership manifest container.id must be full 64-hex container ID")
+        if not isinstance(iid, str) or not FULL_IMAGE_ID_RE.match(iid):
+            raise HookError("ownership manifest container.image_id must be full sha256:<64-hex> image ID")
         if not isinstance(labels, dict) or not labels or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in labels.items()):
             raise HookError("ownership manifest container labels invalid")
-        expected = {"container_id": cid, "image_id": iid, "labels": labels}
+        required_labels = {"harnessport.owner": "core", "harnessport.sandbox": cfg["run_id"]}
+        for k, v in required_labels.items():
+            if labels.get(k) != v:
+                raise HookError(f"ownership_required_label_mismatch:{k}")
+        expected = {
+            "daemon_id": did,
+            "daemon_endpoint": endpoint,
+            "container_id": cid,
+            "image_id": iid,
+            "labels": labels,
+            "run_id": cfg["run_id"],
+        }
         result["expected"] = expected
     except HookError as exc:
         result["reason"] = f"manifest_invalid: {exc}"
@@ -268,23 +301,61 @@ def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Pat
     if not isinstance(observed_raw, dict):
         result["reason"] = "ownership_verify_not_object"
         return result
+    obs_daemon = observed_raw.get("daemon")
+    container_state = observed_raw.get("container_state")
     observed = {
+        "run_id": observed_raw.get("run_id"),
+        "daemon": obs_daemon if isinstance(obs_daemon, dict) else None,
+        "container_state": container_state,
         "container_id": observed_raw.get("container_id"),
         "image_id": observed_raw.get("image_id"),
         "labels": observed_raw.get("labels"),
-        "run_id": observed_raw.get("run_id"),
     }
     result["observed"] = observed
-    if observed.get("run_id") != cfg["run_id"] or observed.get("container_id") != expected["container_id"] or observed.get("image_id") != expected["image_id"] or observed.get("labels") != expected["labels"]:
-        result["reason"] = "ownership_mismatch"
+    if observed.get("run_id") != cfg["run_id"]:
+        result["reason"] = "ownership_run_id_mismatch"
         return result
-    required_labels = {"harnessport.owner": "core", "harnessport.sandbox": cfg["run_id"]}
-    for k, v in required_labels.items():
-        if expected["labels"].get(k) != v:
-            result["reason"] = f"ownership_required_label_mismatch:{k}"
+    if not isinstance(obs_daemon, dict) or obs_daemon.get("id") != expected["daemon_id"] or obs_daemon.get("endpoint") != expected["daemon_endpoint"]:
+        result["reason"] = "ownership_daemon_mismatch"
+        return result
+    if container_state not in ("present", "removed", "never_created"):
+        result["reason"] = "ownership_container_state_invalid"
+        return result
+    if container_state == "present":
+        if observed.get("container_id") != expected["container_id"] or observed.get("image_id") != expected["image_id"] or observed.get("labels") != expected["labels"]:
+            result["reason"] = "ownership_mismatch"
             return result
+    else:
+        obs_cid = observed.get("container_id")
+        if obs_cid is not None and obs_cid != expected["container_id"]:
+            result["reason"] = "ownership_container_id_mismatch"
+            return result
+    result["container_state"] = container_state
     result["verified"] = True
     return result
+
+
+def validate_stop_status(run_dir: Path, run_id: str) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
+    stop_file = run_dir / "stop-status.json"
+    if not stop_file.exists():
+        return False, "missing", None
+    try:
+        data = read_json_file(stop_file, "stop status")
+    except HookError as exc:
+        return False, f"read_error:{exc}", None
+    if not isinstance(data, dict):
+        return False, "not_object", None
+    if data.get("schema") != "r8a-t3-stop-status/v1":
+        return False, "schema_mismatch", data
+    if data.get("hook") != "stop":
+        return False, "hook_mismatch", data
+    if data.get("run_id") != run_id:
+        return False, "run_id_mismatch", data
+    if data.get("success") is not True or data.get("stop_confirmed") is not True:
+        return False, "not_confirmed", data
+    if not isinstance(data.get("finished_utc"), str) or not data.get("finished_utc"):
+        return False, "not_finished", data
+    return True, None, data
 
 
 def acquire_hook_lock(run_dir: Path) -> Optional[Any]:
@@ -337,6 +408,9 @@ def hook_stop(cfg: dict[str, Any], f_root: Path) -> int:
             status["ownership"] = own
             if not own["verified"]:
                 status["errors"].append(f"ownership_uncertain:{own['reason']}")
+                status["stop_confirmed"] = False
+            elif own.get("container_state") != "present":
+                status["errors"].append(f"ownership_container_state_not_present:{own.get('container_state')}")
                 status["stop_confirmed"] = False
             else:
                 for idx, argv in enumerate(api_cmds):
@@ -399,8 +473,14 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         guest_stop_marker = None
         if rb.get("guest_stop_marker") is not None:
             guest_stop_marker = resolve_under_f(f_root, str(rb.get("guest_stop_marker")), "rollback.guest_stop_marker", must_exist=False)
+            if guest_stop_marker.exists():
+                status["errors"].append("guest_stop_marker_already_exists")
+                status["finished_utc"] = utc_now()
+                write_status(run_dir, "rollback-status.json", status)
+                return 1
         preserve_cmds = validate_cmd_list(rb.get("preserve_evidence_commands"), "rollback.preserve_evidence_commands")
         cleanup_cmds = validate_cmd_list(rb.get("cleanup_commands"), "rollback.cleanup_commands")
+        path_cleanup_cmds = validate_cmd_list(rb.get("test_path_cleanup_commands"), "rollback.test_path_cleanup_commands")
         terminate_cmds = validate_cmd_list(rb.get("terminate_commands"), "rollback.terminate_commands")
         stop_timeout_ms = int(rb.get("stage_timeout_ms", 10_000))
         cleanup_timeout_ms = int(rb.get("cleanup_timeout_ms", 15_000))
@@ -413,42 +493,53 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             preserve_results.append(res)
             if not res.get("success"):
                 status["errors"].append(f"preserve_evidence_failed:{idx}:exit={res.get('exit_code')}")
-        status["phases"].append({"name": "preserve_evidence", "actions": preserve_results, "success": all(r.get("success") for r in preserve_results)})
+        preserve_ok = all(r.get("success") for r in preserve_results)
+        status["phases"].append({"name": "preserve_evidence", "actions": preserve_results, "success": preserve_ok})
 
-        # Phase 2: ownership + stop confirmation before destructive cleanup.
-        ownership_required = bool(cleanup_cmds) or bool(cfg.get("ownership"))
-        own = {"verified": True, "reason": None, "skipped": True}
+        # Phase 2: ownership + run-bound stop confirmation before destructive cleanup.
+        destructive_needed = bool(cleanup_cmds or path_cleanup_cmds)
+        ownership_required = destructive_needed or bool(cfg.get("ownership"))
+        own: dict[str, Any] = {"verified": True, "reason": None, "skipped": True, "container_state": None}
         if ownership_required:
             own = validate_container_ownership(cfg, f_root, run_dir, "rollback", log_dir)
             own["skipped"] = False
+        stop_confirmed = False
+        stop_reason: Optional[str] = None
         stop_status = None
-        stop_file = run_dir / "stop-status.json"
-        if stop_file.exists():
-            try:
-                stop_status = read_json_file(stop_file, "stop status")
-            except HookError as exc:
-                status["errors"].append(f"stop_status_error: {exc}")
-        require_stop = bool(rb.get("require_stop_confirmation", bool(cleanup_cmds)))
-        stop_confirmed = bool(isinstance(stop_status, dict) and stop_status.get("success") is True and stop_status.get("stop_confirmed") is True)
-        if require_stop and not stop_confirmed:
-            status["cleanup_skipped_reason"] = "stop_not_confirmed"
-        elif cleanup_cmds and not own.get("verified"):
-            status["cleanup_skipped_reason"] = f"ownership_uncertain:{own.get('reason')}"
+        if not preserve_ok:
+            status["cleanup_skipped_reason"] = "evidence_preservation_failed"
+        stop_ok, stop_reason, stop_status = validate_stop_status(run_dir, cfg["run_id"])
+        if stop_reason is not None and stop_reason not in ("missing", "not_confirmed"):
+            status["errors"].append(f"stop_status_invalid:{stop_reason}")
+        stop_confirmed = bool(stop_ok)
+        require_stop = bool(rb.get("require_stop_confirmation", destructive_needed))
+        if status["cleanup_skipped_reason"] is None:
+            if require_stop and not stop_confirmed:
+                status["cleanup_skipped_reason"] = "stop_not_confirmed"
+            elif destructive_needed and not own.get("verified"):
+                status["cleanup_skipped_reason"] = f"ownership_uncertain:{own.get('reason')}"
         ownership_phase = {
             "name": "ownership_and_stop_confirmation",
             "ownership": own,
             "stop_status_present": stop_status is not None,
             "stop_confirmed": stop_confirmed,
+            "stop_reason": stop_reason,
             "require_stop_confirmation": require_stop,
-            "success": bool((not require_stop or stop_confirmed) and (not cleanup_cmds or own.get("verified"))),
+            "success": bool((not require_stop or stop_confirmed) and (not ownership_required or own.get("verified")) and preserve_ok),
         }
         status["phases"].append(ownership_phase)
         if not ownership_phase["success"]:
-            status["errors"].append("cleanup_preconditions_unsatisfied")
+            if status["cleanup_skipped_reason"] is None:
+                status["cleanup_skipped_reason"] = "cleanup_preconditions_unsatisfied"
+            if preserve_ok:
+                status["errors"].append("cleanup_preconditions_unsatisfied")
+        destructive_allowed = bool(status["cleanup_skipped_reason"] is None)
+        cleanup_state = own.get("container_state") if own.get("verified") else None
+        cleanup_not_needed = bool(cleanup_state in ("removed", "never_created"))
 
         # Phase 3: exact owned container/image cleanup while daemon is alive.
         cleanup_results = []
-        if cleanup_cmds and status["cleanup_skipped_reason"] is None:
+        if cleanup_cmds and destructive_allowed and not cleanup_not_needed:
             for idx, argv in enumerate(cleanup_cmds):
                 res = run_action(f"rollback-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
                 cleanup_results.append(res)
@@ -456,12 +547,47 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                     status["errors"].append(f"cleanup_failed:{idx}:exit={res.get('exit_code')}")
                     status["residuals"].append("owned_container_or_image_cleanup_failed")
                     break
-            status["phases"].append({"name": "owned_container_image_cleanup", "actions": cleanup_results, "success": all(r.get("success") for r in cleanup_results)})
+            cleanup_phase_success = all(r.get("success") for r in cleanup_results)
+            status["phases"].append({"name": "owned_container_image_cleanup", "actions": cleanup_results, "success": cleanup_phase_success})
+        elif cleanup_cmds and destructive_allowed and cleanup_not_needed:
+            status["cleanup_not_needed"] = cleanup_state
+            status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "skipped_reason": f"verified_{cleanup_state}", "success": True})
+            cleanup_phase_success = True
         elif cleanup_cmds:
             status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "skipped_reason": status["cleanup_skipped_reason"], "success": False})
             status["residuals"].append("owned_container_or_image_cleanup_skipped")
+            cleanup_phase_success = False
         else:
             status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "success": True})
+            cleanup_phase_success = True
+
+        # Phase 3b: deletion of test-owned paths is separate from safe terminate
+        # and only runs after stop confirmation + ownership + preserve + cleanup.
+        path_cleanup_results = []
+        path_cleanup_skipped_reason = None
+        if path_cleanup_cmds:
+            if not destructive_allowed:
+                path_cleanup_skipped_reason = status["cleanup_skipped_reason"]
+            elif not cleanup_phase_success:
+                path_cleanup_skipped_reason = "owned_container_image_cleanup_not_successful"
+            else:
+                for idx, argv in enumerate(path_cleanup_cmds):
+                    res = run_action(f"rollback-path-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
+                    path_cleanup_results.append(res)
+                    if not res.get("success"):
+                        status["errors"].append(f"path_cleanup_failed:{idx}:exit={res.get('exit_code')}")
+                        status["residuals"].append("test_path_cleanup_failed")
+                        break
+            path_success = all(r.get("success") for r in path_cleanup_results) and path_cleanup_skipped_reason is None
+            status["phases"].append({
+                "name": "test_path_cleanup", "actions": path_cleanup_results,
+                "skipped_reason": path_cleanup_skipped_reason,
+                "success": bool(path_success),
+            })
+            if path_cleanup_skipped_reason is not None and destructive_needed:
+                status["residuals"].append(f"test_path_cleanup_skipped:{path_cleanup_skipped_reason}")
+        else:
+            status["phases"].append({"name": "test_path_cleanup", "actions": [], "success": True})
 
         # Phase 4: ordered test-owned daemon stages (harnessportd -> dockerd -> containerd).
         stages = rb.get("stop_stages", [])
@@ -528,9 +654,16 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         # only for this final distro-termination step.
         if guest_stop_marker is not None:
             try:
-                fw.safe_write_json(guest_stop_marker, {"run_id": cfg["run_id"], "phase": "final_distro_termination", "at": utc_now()})
-            except Exception:
-                pass
+                fw.safe_write_json(guest_stop_marker, {
+                    "schema": "r8a-t3-guest-terminal/v1",
+                    "run_id": cfg["run_id"],
+                    "request_id": f"{cfg['run_id']}:final-distro-termination",
+                    "phase": "final_distro_termination",
+                    "declared_utc": utc_now(),
+                })
+            except Exception as exc:
+                status["errors"].append(f"guest_stop_marker_write_failed:{type(exc).__name__}:{exc}")
+                status["residuals"].append("guest_terminal_marker_missing")
         term_results = []
         for idx, argv in enumerate(terminate_cmds):
             res = run_action(f"rollback-terminate-{idx:02d}", argv, terminate_timeout_ms, log_dir, run_dir)

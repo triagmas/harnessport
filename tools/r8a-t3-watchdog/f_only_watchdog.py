@@ -156,6 +156,7 @@ class Limits:
     guest_ready_grace_ms: int = 120_000
     guest_restart_timeout_ms: int = 60_000
     guest_restart_max_count: int = 1
+    guest_stop_timeout_ms: int = 60_000
     stop_timeout_ms: int = 10_000
     rollback_timeout_ms: int = 30_000
     child_grace_ms: int = 2_000
@@ -180,6 +181,7 @@ def validate_limits(args: argparse.Namespace) -> Limits:
         guest_ready_grace_ms=args.guest_ready_grace_ms,
         guest_restart_timeout_ms=args.guest_restart_timeout_ms,
         guest_restart_max_count=args.guest_restart_max_count,
+        guest_stop_timeout_ms=args.guest_stop_timeout_ms,
         stop_timeout_ms=args.stop_timeout_ms,
         rollback_timeout_ms=args.rollback_timeout_ms,
         child_grace_ms=args.child_grace_ms,
@@ -215,6 +217,8 @@ def validate_limits(args: argparse.Namespace) -> Limits:
         raise ConfigError("--guest-restart-timeout-ms must be positive")
     if not (1 <= limits.guest_restart_max_count <= 8):
         raise ConfigError("--guest-restart-max-count must be in 1..8")
+    if limits.guest_stop_timeout_ms <= 0:
+        raise ConfigError("--guest-stop-timeout-ms must be positive")
     if limits.stop_timeout_ms <= 0 or limits.rollback_timeout_ms <= 0 or limits.child_grace_ms < 0:
         raise ConfigError("timeouts must be positive and child grace non-negative")
     return limits
@@ -395,6 +399,11 @@ def read_guest_metrics(path: Path, policy: PathPolicy, limits: Limits) -> dict[s
     ready = data.get("ready")
     if not isinstance(ready, bool):
         raise MonitorError("guest metrics ready must be boolean")
+    distro_state = data.get("distro_state")
+    if distro_state is not None and distro_state not in ("running", "stopped", "starting", "unknown"):
+        raise MonitorError("guest metrics distro_state must be running/stopped/starting/unknown")
+    if ready and distro_state == "stopped":
+        raise MonitorError("guest metrics ready=true conflicts with distro_state=stopped")
     out: dict[str, Any] = {
         "ready": ready,
         "age_ms": round(age_ms, 3),
@@ -402,6 +411,7 @@ def read_guest_metrics(path: Path, policy: PathPolicy, limits: Limits) -> dict[s
         "error": data.get("error") if isinstance(data.get("error"), str) else None,
         "observed_at": data.get("observed_at") if isinstance(data.get("observed_at"), str) else None,
         "probe_seq": data.get("probe_seq") if isinstance(data.get("probe_seq"), int) else None,
+        "distro_state": distro_state,
     }
     if ready:
         free = data.get("guest_free_bytes")
@@ -459,6 +469,54 @@ def read_guest_restart_marker(path: Path, policy: PathPolicy) -> Optional[dict[s
     }
 
 
+def read_guest_terminal_marker(path: Path, policy: PathPolicy, run_id: str) -> Optional[dict[str, Any]]:
+    """Read the one-shot R5 terminal-distro-transition marker.
+
+    Missing is None; malformed/symlink/oversize/wrong-run marker is a monitor
+    failure.  This marker is separate from the R2 restart marker and only
+    authorizes terminal ready=false when fresh guest metrics explicitly report
+    distro_state=stopped within the bounded deadline.
+    """
+    policy.still_under_root(path, "guest terminal marker")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MonitorError(f"guest terminal marker stat failed: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MonitorError(f"guest terminal marker is a symlink: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MonitorError(f"guest terminal marker is not a regular file: {path}")
+    if int(st.st_size) > MAX_GUEST_METRICS_BYTES:
+        raise MonitorError(f"guest terminal marker exceeds {MAX_GUEST_METRICS_BYTES} bytes")
+    try:
+        raw = path.read_bytes()
+        if len(raw) > MAX_GUEST_METRICS_BYTES:
+            raise ValueError("marker too large")
+        data = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        raise MonitorError(f"guest terminal marker read/parse failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != "r8a-t3-guest-terminal/v1":
+        raise MonitorError("guest terminal marker schema must be r8a-t3-guest-terminal/v1")
+    if data.get("run_id") != run_id:
+        raise MonitorError("guest terminal marker run_id mismatch")
+    if data.get("phase") != "final_distro_termination":
+        raise MonitorError("guest terminal marker phase must be final_distro_termination")
+    request_id = data.get("request_id")
+    if not isinstance(request_id, str) or not request_id or len(request_id) > 200:
+        raise MonitorError("guest terminal marker request_id must be non-empty string <=200 chars")
+    return {
+        "schema": "r8a-t3-guest-terminal/v1",
+        "run_id": run_id,
+        "phase": "final_distro_termination",
+        "request_id": request_id,
+        "mtime_ns": int(st.st_mtime_ns),
+    }
+
+
 def take_sample(
     *,
     policy: PathPolicy,
@@ -474,20 +532,49 @@ def take_sample(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     start_mono = time.monotonic()
     t_utc = utc_now()
-    free_bytes = measure_free_bytes(policy)
+    degraded_channels: list[dict[str, Any]] = []
+    free_error: Optional[str] = None
+    try:
+        free_bytes: Optional[int] = measure_free_bytes(policy)
+    except MonitorError as exc:
+        if baseline is None:
+            raise
+        free_bytes = None
+        free_error = f"{type(exc).__name__}: {exc}"
+        degraded_channels.append({"channel": "host_free", "state": "unknown", "error": free_error})
     seen: set[tuple[int, int]] = set()
     artifact_roots: list[dict[str, Any]] = []
-    artifact_total = 0
+    artifact_total: Optional[int] = 0
     for path in artifacts:
-        size = measure_path_tree(path, policy, seen)
-        artifact_total += size
+        try:
+            size: Optional[int] = measure_path_tree(path, policy, seen)
+        except MonitorError as exc:
+            if baseline is None:
+                raise
+            artifact_total = None
+            err = f"{type(exc).__name__}: {exc}"
+            artifact_roots.append({"path": str(path), "bytes": None, "error": err})
+            degraded_channels.append({"channel": "artifact", "path": str(path), "state": "unknown", "error": err})
+            continue
+        if artifact_total is not None:
+            artifact_total += size
         artifact_roots.append({"path": str(path), "bytes": size})
-    vhdx_info_now = {str(p): measure_vhdx_info(p, policy) for p in vhdx}
+    vhdx_info_now: dict[str, Optional[tuple[int, int]]] = {}
+    for p in vhdx:
+        key = str(p)
+        try:
+            vhdx_info_now[key] = measure_vhdx_info(p, policy)
+        except MonitorError as exc:
+            if baseline is None:
+                raise
+            vhdx_info_now[key] = None
+            err = f"{type(exc).__name__}: {exc}"
+            degraded_channels.append({"channel": "vhdx", "path": key, "state": "unknown", "error": err})
     if baseline is None:
-        artifact_baseline = artifact_total
-        free_baseline = free_bytes
-        vhdx_base = {key: info[0] for key, info in vhdx_info_now.items()}
-        vhdx_alloc_base = {key: info[1] for key, info in vhdx_info_now.items()}
+        artifact_baseline: Optional[int] = artifact_total
+        free_baseline: Optional[int] = free_bytes
+        vhdx_base = {key: info[0] for key, info in vhdx_info_now.items() if info is not None}
+        vhdx_alloc_base = {key: info[1] for key, info in vhdx_info_now.items() if info is not None}
         guest_baseline = None
     else:
         artifact_baseline = int(baseline["artifact_total_bytes"])
@@ -496,21 +583,40 @@ def take_sample(
         vhdx_alloc_base = {k: int(v) for k, v in dict(baseline.get("vhdx_allocated", {})).items()}
         guest_baseline = baseline.get("guest")
     vhdx_entries: list[dict[str, Any]] = []
-    vhdx_total = 0
-    vhdx_growth_total = 0
-    vhdx_alloc_total = 0
-    vhdx_alloc_growth_total = 0
+    vhdx_total: Optional[int] = 0
+    vhdx_growth_total: Optional[int] = 0
+    vhdx_alloc_total: Optional[int] = 0
+    vhdx_alloc_growth_total: Optional[int] = 0
+    vhdx_unknown = False
     for path in vhdx:
         key = str(path)
-        size, allocated = vhdx_info_now[key]
-        base = int(vhdx_base[key])
-        alloc_base = int(vhdx_alloc_base.get(key, allocated))
+        info = vhdx_info_now.get(key)
+        base = int(vhdx_base.get(key, 0))
+        alloc_base = int(vhdx_alloc_base.get(key, 0))
+        if info is None:
+            vhdx_unknown = True
+            vhdx_entries.append({
+                "path": key,
+                "size_bytes": None,
+                "baseline_bytes": base,
+                "growth_bytes": None,
+                "allocated_bytes": None,
+                "allocated_baseline_bytes": alloc_base,
+                "allocated_growth_bytes": None,
+                "error": "vhdx_unreadable",
+            })
+            continue
+        size, allocated = info
         growth = max(0, size - base)
         alloc_growth = max(0, allocated - alloc_base)
-        vhdx_total += size
-        vhdx_growth_total += growth
-        vhdx_alloc_total += allocated
-        vhdx_alloc_growth_total += alloc_growth
+        if vhdx_total is not None:
+            vhdx_total += size
+        if vhdx_growth_total is not None:
+            vhdx_growth_total += growth
+        if vhdx_alloc_total is not None:
+            vhdx_alloc_total += allocated
+        if vhdx_alloc_growth_total is not None:
+            vhdx_alloc_growth_total += alloc_growth
         vhdx_entries.append({
             "path": key,
             "size_bytes": size,
@@ -520,14 +626,20 @@ def take_sample(
             "allocated_baseline_bytes": alloc_base,
             "allocated_growth_bytes": alloc_growth,
         })
+    if vhdx_unknown:
+        vhdx_total = None
+        vhdx_growth_total = None
+        vhdx_alloc_total = None
+        vhdx_alloc_growth_total = None
     if baseline is None:
         vhdx_base = {entry["path"]: entry["size_bytes"] for entry in vhdx_entries}
         vhdx_alloc_base = {entry["path"]: entry["allocated_bytes"] for entry in vhdx_entries}
-
     guest: dict[str, Any] = {
         "present": False,
         "required": bool(require_guest_metrics),
         "ready": False,
+        "degraded": False,
+        "channel_error": None,
         "guest_free_bytes": None,
         "guest_run_bytes": None,
         "guest_growth_bytes": None,
@@ -535,6 +647,7 @@ def take_sample(
         "guest_baseline_free_bytes": None,
         "age_ms": None,
         "error": None,
+        "distro_state": None,
     }
     if guest_metrics_file is not None:
         try:
@@ -543,6 +656,7 @@ def take_sample(
             guest["ready"] = bool(metrics["ready"])
             guest["age_ms"] = metrics["age_ms"]
             guest["error"] = metrics.get("error")
+            guest["distro_state"] = metrics.get("distro_state")
             if metrics["ready"]:
                 free_b = int(metrics["guest_free_bytes"])
                 run_b = int(metrics["guest_run_bytes"])
@@ -564,9 +678,14 @@ def take_sample(
                 guest["guest_baseline_free_bytes"] = int(guest_baseline["free_bytes"])
                 guest["guest_growth_bytes"] = max(0, run_b - int(guest_baseline["run_bytes"]))
         except MonitorError as exc:
-            if not (allow_guest_pending and not guest_metrics_file.exists()):
+            if baseline is None and not (allow_guest_pending and not guest_metrics_file.exists()):
                 raise
-            guest["error"] = f"pending_at_preflight: {exc}"
+            # Recoverable channel degradation: keep sampling host/VHDX/artifact
+            # and record the guest channel as unknown/degraded explicitly.
+            guest["degraded"] = True
+            guest["channel_error"] = f"{type(exc).__name__}: {exc}"
+            guest["error"] = guest["channel_error"]
+            degraded_channels.append({"channel": "guest_metrics", "state": "unknown", "error": guest["channel_error"]})
     elif require_guest_metrics:
         raise ConfigError("--require-guest-metrics requires --guest-metrics-file")
 
@@ -581,10 +700,11 @@ def take_sample(
         "scan_duration_ms": round((scan_done - start_mono) * 1000.0, 3),
         "free_bytes": free_bytes,
         "free_baseline_bytes": free_baseline,
-        "free_consumed_bytes": max(0, free_baseline - free_bytes),
+        "free_consumed_bytes": max(0, free_baseline - free_bytes) if free_bytes is not None and free_baseline is not None else None,
+        "free_error": free_error,
         "artifact_total_bytes": artifact_total,
         "artifact_baseline_bytes": artifact_baseline,
-        "artifact_new_bytes": max(0, artifact_total - artifact_baseline),
+        "artifact_new_bytes": max(0, artifact_total - artifact_baseline) if artifact_total is not None and artifact_baseline is not None else None,
         "artifact_roots": artifact_roots,
         "vhdx_total_bytes": vhdx_total,
         "vhdx_total_growth_bytes": vhdx_growth_total,
@@ -593,10 +713,12 @@ def take_sample(
         "vhdx": vhdx_entries,
         "guest": guest,
         "guest_ready": guest["ready"],
+        "guest_distro_state": guest.get("distro_state"),
         "guest_free_bytes": guest["guest_free_bytes"],
         "guest_run_bytes": guest["guest_run_bytes"],
         "guest_growth_bytes": guest["guest_growth_bytes"],
         "guest_baseline_run_bytes": guest["guest_baseline_run_bytes"],
+        "degraded_channels": degraded_channels,
     }
     baseline_dict = {
         "free_bytes": free_baseline,
@@ -611,19 +733,24 @@ def take_sample(
 def evaluate_metrics(sample: dict[str, Any], limits: Limits) -> list[dict[str, Any]]:
     """Return hard/reserve breaches; reserve thresholds fire before hard limits."""
     breaches: list[dict[str, Any]] = []
-    free = int(sample["free_bytes"])
-    free_floor = int(limits.host_free_hard_floor_bytes)
-    free_reserve_trigger = free_floor + int(limits.host_free_reserve_bytes)
-    if free < free_floor:
-        breaches.append({"metric": "host_free_bytes", "kind": "hard_floor", "value": free, "limit": free_floor, "threshold": free_floor})
-    elif free < free_reserve_trigger:
-        breaches.append({"metric": "host_free_bytes", "kind": "reserve", "value": free, "limit": free_floor, "threshold": free_reserve_trigger})
+    free_raw = sample.get("free_bytes")
+    if free_raw is not None:
+        free = int(free_raw)
+        free_floor = int(limits.host_free_hard_floor_bytes)
+        free_reserve_trigger = free_floor + int(limits.host_free_reserve_bytes)
+        if free < free_floor:
+            breaches.append({"metric": "host_free_bytes", "kind": "hard_floor", "value": free, "limit": free_floor, "threshold": free_floor})
+        elif free < free_reserve_trigger:
+            breaches.append({"metric": "host_free_bytes", "kind": "reserve", "value": free, "limit": free_floor, "threshold": free_reserve_trigger})
 
-    art_total = int(sample["artifact_total_bytes"])
-    art_new = int(sample["artifact_new_bytes"])
+    art_total_raw = sample.get("artifact_total_bytes")
+    art_new_raw = sample.get("artifact_new_bytes")
     art_hard = int(limits.artifact_hard_max_bytes)
     art_trigger = art_hard - int(limits.artifact_reserve_bytes)
-    for metric, value in (("artifact_total_bytes", art_total), ("artifact_new_bytes", art_new)):
+    for metric, raw in (("artifact_total_bytes", art_total_raw), ("artifact_new_bytes", art_new_raw)):
+        if raw is None:
+            continue
+        value = int(raw)
         if value > art_hard:
             breaches.append({"metric": metric, "kind": "hard_max", "value": value, "limit": art_hard, "threshold": art_hard})
         elif value > art_trigger:
@@ -632,21 +759,25 @@ def evaluate_metrics(sample: dict[str, Any], limits: Limits) -> list[dict[str, A
     vhdx_hard = int(limits.vhdx_growth_hard_max_bytes)
     vhdx_trigger = vhdx_hard - int(limits.vhdx_reserve_bytes)
     for entry in sample.get("vhdx", []):
-        growth = int(entry["growth_bytes"])
-        if growth > vhdx_hard:
-            breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "hard_max", "value": growth, "limit": vhdx_hard, "threshold": vhdx_hard})
-        elif growth > vhdx_trigger:
-            breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "reserve", "value": growth, "limit": vhdx_hard, "threshold": vhdx_trigger})
-        if "allocated_growth_bytes" in entry:
-            alloc_growth = int(entry["allocated_growth_bytes"])
+        growth_raw = entry.get("growth_bytes")
+        if growth_raw is not None:
+            growth = int(growth_raw)
+            if growth > vhdx_hard:
+                breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "hard_max", "value": growth, "limit": vhdx_hard, "threshold": vhdx_hard})
+            elif growth > vhdx_trigger:
+                breaches.append({"metric": f"vhdx_growth:{entry['path']}", "kind": "reserve", "value": growth, "limit": vhdx_hard, "threshold": vhdx_trigger})
+        alloc_raw = entry.get("allocated_growth_bytes")
+        if alloc_raw is not None:
+            alloc_growth = int(alloc_raw)
             if alloc_growth > vhdx_hard:
                 breaches.append({"metric": f"vhdx_allocated_growth:{entry['path']}", "kind": "hard_max", "value": alloc_growth, "limit": vhdx_hard, "threshold": vhdx_hard})
             elif alloc_growth > vhdx_trigger:
                 breaches.append({"metric": f"vhdx_allocated_growth:{entry['path']}", "kind": "reserve", "value": alloc_growth, "limit": vhdx_hard, "threshold": vhdx_trigger})
-        if limits.vhdx_absolute_hard_max_bytes is not None:
+        size_raw = entry.get("size_bytes")
+        if limits.vhdx_absolute_hard_max_bytes is not None and size_raw is not None:
             abs_hard = int(limits.vhdx_absolute_hard_max_bytes)
             abs_trigger = abs_hard - int(limits.vhdx_reserve_bytes)
-            size = int(entry["size_bytes"])
+            size = int(size_raw)
             if size > abs_hard:
                 breaches.append({"metric": f"vhdx_size:{entry['path']}", "kind": "hard_max", "value": size, "limit": abs_hard, "threshold": abs_hard})
             elif size > abs_trigger:
@@ -669,6 +800,24 @@ def evaluate_metrics(sample: dict[str, Any], limits: Limits) -> list[dict[str, A
         elif ggrowth > gtrigger2:
             breaches.append({"metric": "guest_growth_bytes", "kind": "reserve", "value": ggrowth, "limit": ghard, "threshold": gtrigger2})
     return breaches
+
+
+_HARD_KINDS = {"hard_floor", "hard_max"}
+_KIND_RANK = {"hard_floor": 3, "hard_max": 3, "reserve": 2, "unknown": 1}
+
+
+def breach_rank(breach: dict[str, Any]) -> tuple[int, float, float]:
+    kind = str(breach.get("kind") or "unknown")
+    limit = float(breach.get("limit") or 0.0)
+    value = float(breach.get("value") or 0.0)
+    ratio = (value / limit) if limit > 0 else 0.0
+    return (_KIND_RANK.get(kind, 0), ratio, value)
+
+
+def select_hardest_breach(breaches: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not breaches:
+        return None
+    return max(breaches, key=breach_rank)
 
 
 def is_monitor_stale(now_mono: float, last_success_mono: float, limits: Limits) -> bool:
@@ -1207,35 +1356,58 @@ class Peaks:
                 "max_scan_duration_ms": 0.0,
             }
         d = self.data
-        d["free_min_bytes"] = min(int(d["free_min_bytes"]), int(sample["free_bytes"]))
-        d["free_max_bytes"] = max(int(d["free_max_bytes"]), int(sample["free_bytes"]))
-        d["free_consumed_peak_bytes"] = max(int(d["free_consumed_peak_bytes"]), max(0, int(d["free_initial_bytes"]) - int(sample["free_bytes"])))
-        d["artifact_total_peak_bytes"] = max(int(d["artifact_total_peak_bytes"]), int(sample["artifact_total_bytes"]))
-        d["artifact_new_peak_bytes"] = max(int(d["artifact_new_peak_bytes"]), int(sample["artifact_new_bytes"]))
-        d["vhdx_total_size_peak_bytes"] = max(int(d["vhdx_total_size_peak_bytes"]), int(sample["vhdx_total_bytes"]))
-        d["vhdx_total_growth_peak_bytes"] = max(int(d["vhdx_total_growth_peak_bytes"]), int(sample["vhdx_total_growth_bytes"]))
-        d["vhdx_total_allocated_peak_bytes"] = max(int(d["vhdx_total_allocated_peak_bytes"]), int(sample.get("vhdx_total_allocated_bytes", 0)))
-        d["vhdx_total_allocated_growth_peak_bytes"] = max(int(d["vhdx_total_allocated_growth_peak_bytes"]), int(sample.get("vhdx_total_allocated_growth_bytes", 0)))
+        if sample.get("free_bytes") is not None:
+            free = int(sample["free_bytes"])
+            d["free_min_bytes"] = min(int(d["free_min_bytes"]), free)
+            d["free_max_bytes"] = max(int(d["free_max_bytes"]), free)
+            d["free_consumed_peak_bytes"] = max(int(d["free_consumed_peak_bytes"]), max(0, int(d["free_initial_bytes"]) - free))
+        if sample.get("artifact_total_bytes") is not None:
+            d["artifact_total_peak_bytes"] = max(int(d["artifact_total_peak_bytes"]), int(sample["artifact_total_bytes"]))
+        if sample.get("artifact_new_bytes") is not None:
+            d["artifact_new_peak_bytes"] = max(int(d["artifact_new_peak_bytes"]), int(sample["artifact_new_bytes"]))
+        if sample.get("vhdx_total_bytes") is not None:
+            d["vhdx_total_size_peak_bytes"] = max(int(d["vhdx_total_size_peak_bytes"]), int(sample["vhdx_total_bytes"]))
+        if sample.get("vhdx_total_growth_bytes") is not None:
+            d["vhdx_total_growth_peak_bytes"] = max(int(d["vhdx_total_growth_peak_bytes"]), int(sample["vhdx_total_growth_bytes"]))
+        if sample.get("vhdx_total_allocated_bytes") is not None:
+            d["vhdx_total_allocated_peak_bytes"] = max(int(d["vhdx_total_allocated_peak_bytes"]), int(sample["vhdx_total_allocated_bytes"]))
+        if sample.get("vhdx_total_allocated_growth_bytes") is not None:
+            d["vhdx_total_allocated_growth_peak_bytes"] = max(int(d["vhdx_total_allocated_growth_peak_bytes"]), int(sample["vhdx_total_allocated_growth_bytes"]))
         for entry in sample.get("vhdx", []):
             key = entry["path"]
+            if entry.get("size_bytes") is None or entry.get("growth_bytes") is None:
+                d["vhdx"].setdefault(key, {
+                    "baseline_bytes": int(entry.get("baseline_bytes", 0)),
+                    "size_min_bytes": None, "size_max_bytes": None, "growth_peak_bytes": None,
+                    "size_last_bytes": None, "growth_last_bytes": None,
+                    "allocated_baseline_bytes": int(entry.get("allocated_baseline_bytes", 0)),
+                    "allocated_growth_peak_bytes": None, "allocated_last_bytes": None,
+                })
+                continue
+            size = int(entry["size_bytes"]); growth = int(entry["growth_bytes"])
             v = d["vhdx"].setdefault(key, {
                 "baseline_bytes": int(entry["baseline_bytes"]),
-                "size_min_bytes": int(entry["size_bytes"]),
-                "size_max_bytes": int(entry["size_bytes"]),
-                "growth_peak_bytes": int(entry["growth_bytes"]),
-                "size_last_bytes": int(entry["size_bytes"]),
-                "growth_last_bytes": int(entry["growth_bytes"]),
+                "size_min_bytes": size, "size_max_bytes": size, "growth_peak_bytes": growth,
+                "size_last_bytes": size, "growth_last_bytes": growth,
                 "allocated_baseline_bytes": int(entry.get("allocated_baseline_bytes", 0)),
-                "allocated_growth_peak_bytes": int(entry.get("allocated_growth_bytes", 0)),
-                "allocated_last_bytes": int(entry.get("allocated_bytes", 0)),
+                "allocated_growth_peak_bytes": int(entry.get("allocated_growth_bytes") or 0),
+                "allocated_last_bytes": int(entry.get("allocated_bytes") or 0),
             })
-            v["size_min_bytes"] = min(int(v["size_min_bytes"]), int(entry["size_bytes"]))
-            v["size_max_bytes"] = max(int(v["size_max_bytes"]), int(entry["size_bytes"]))
-            v["growth_peak_bytes"] = max(int(v["growth_peak_bytes"]), int(entry["growth_bytes"]))
-            v["size_last_bytes"] = int(entry["size_bytes"])
-            v["growth_last_bytes"] = int(entry["growth_bytes"])
-            v["allocated_growth_peak_bytes"] = max(int(v["allocated_growth_peak_bytes"]), int(entry.get("allocated_growth_bytes", 0)))
-            v["allocated_last_bytes"] = int(entry.get("allocated_bytes", 0))
+            if v.get("size_min_bytes") is not None:
+                v["size_min_bytes"] = min(int(v["size_min_bytes"]), size)
+                v["size_max_bytes"] = max(int(v["size_max_bytes"]), size)
+                v["growth_peak_bytes"] = max(int(v["growth_peak_bytes"]), growth)
+            else:
+                v["size_min_bytes"] = size; v["size_max_bytes"] = size; v["growth_peak_bytes"] = growth
+            v["size_last_bytes"] = size
+            v["growth_last_bytes"] = growth
+            if entry.get("allocated_growth_bytes") is not None:
+                if v.get("allocated_growth_peak_bytes") is not None:
+                    v["allocated_growth_peak_bytes"] = max(int(v["allocated_growth_peak_bytes"]), int(entry["allocated_growth_bytes"]))
+                else:
+                    v["allocated_growth_peak_bytes"] = int(entry["allocated_growth_bytes"])
+            if entry.get("allocated_bytes") is not None:
+                v["allocated_last_bytes"] = int(entry["allocated_bytes"])
         guest = sample.get("guest") or {}
         if guest.get("ready"):
             gfree = int(guest["guest_free_bytes"])
@@ -1285,10 +1457,12 @@ def build_args() -> argparse.Namespace:
     p.add_argument("--guest-growth-reserve-bytes", type=int, default=64 * 1024 ** 2)
     p.add_argument("--guest-metrics-max-age-ms", type=int, default=3000)
     p.add_argument("--guest-ready-grace-ms", type=int, default=120_000)
-    p.add_argument("--guest-stop-marker", default=None, help="optional F:-local marker written before final distro termination; permits guest ready=false during that final step only")
+    p.add_argument("--run-id", default=None, help="run_id required to validate the R5 terminal marker")
+    p.add_argument("--guest-stop-marker", default=None, help="F:-local one-shot R5 terminal marker written just before final distro termination")
     p.add_argument("--guest-restart-marker", default=None, help="F:-local marker written by the approved runner before a targeted distro restart; permits one bounded ready=false transition")
     p.add_argument("--guest-restart-timeout-ms", type=int, default=60_000)
     p.add_argument("--guest-restart-max-count", type=int, default=1)
+    p.add_argument("--guest-stop-timeout-ms", type=int, default=60_000)
     p.add_argument("--stop-timeout-ms", type=int, default=10_000)
     p.add_argument("--rollback-timeout-ms", type=int, default=30_000)
     p.add_argument("--child-grace-ms", type=int, default=2_000)
@@ -1320,6 +1494,7 @@ def run_watchdog(args: argparse.Namespace) -> int:
     guest_metrics_file: Optional[Path] = None
     guest_stop_marker: Optional[Path] = None
     guest_restart_marker: Optional[Path] = None
+    run_id: Optional[str] = args_run_id if (args_run_id := getattr(args, "run_id", None)) else None
     require_guest = False
     try:
         limits = validate_limits(args)
@@ -1355,6 +1530,8 @@ def run_watchdog(args: argparse.Namespace) -> int:
         if require_guest and guest_metrics_file is None:
             raise ConfigError("--require-guest-metrics requires --guest-metrics-file")
         if args.guest_stop_marker:
+            if not args.run_id:
+                raise ConfigError("--guest-stop-marker requires --run-id")
             guest_stop_marker = policy.resolve(args.guest_stop_marker, "--guest-stop-marker")
             if guest_stop_marker.exists():
                 raise ConfigError(f"--guest-stop-marker must not pre-exist: {guest_stop_marker}")
@@ -1433,6 +1610,13 @@ def run_watchdog(args: argparse.Namespace) -> int:
             if stop_result.get("configured") and not stop_result.get("success", False):
                 stop_failed = True
         rollback_failed = bool(rollback_result is not None and rollback_result.get("configured") and not rollback_result.get("success", False))
+        fatal_cleanup_errors = extra.get("fatal_cleanup_errors") if isinstance(extra, dict) else None
+        cleanup_verified = bool(
+            isinstance(stop_result, dict) and stop_result.get("success") is True
+            and isinstance(rollback_result, dict) and rollback_result.get("success") is True
+            and not stop_failed and not rollback_failed
+            and not fatal_cleanup_errors
+        )
         final_code = primary_code
         if stop_failed:
             final_code = EXIT_STOP_FAILED
@@ -1461,7 +1645,9 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 "vhdx": [str(p) for p in vhdx_paths],
                 "artifacts": [str(p) for p in artifact_paths],
                 "guest_metrics_file": str(guest_metrics_file) if guest_metrics_file else None,
+                "run_id": run_id,
                 "guest_stop_marker": str(guest_stop_marker) if guest_stop_marker else None,
+                "guest_stop_timeout_ms": limits.guest_stop_timeout_ms,
                 "guest_restart_marker": str(guest_restart_marker) if guest_restart_marker else None,
                 "guest_restart_timeout_ms": limits.guest_restart_timeout_ms,
                 "guest_restart_max_count": limits.guest_restart_max_count,
@@ -1480,6 +1666,7 @@ def run_watchdog(args: argparse.Namespace) -> int:
             "events_path": str(evidence.ev_path),
             "stop_failed": stop_failed,
             "rollback_failed": rollback_failed,
+            "cleanup_verified": cleanup_verified,
             "evidence_error": evidence.error,
         }
         if extra:
@@ -1488,8 +1675,12 @@ def run_watchdog(args: argparse.Namespace) -> int:
             try:
                 with shared["lock"]:
                     summary["guest_restart"] = json.loads(json.dumps(shared.get("guest_restart")))
+                    summary["guest_terminal"] = json.loads(json.dumps(shared.get("guest_terminal")))
+                    summary["cleanup_sample_count"] = int(shared.get("cleanup_sample_count", 0))
             except Exception:
                 summary["guest_restart"] = None
+                summary["guest_terminal"] = None
+                summary["cleanup_sample_count"] = 0
         safe_evidence_event(evidence, evidence_errors, "finished", final_exit_code=final_code, status=summary["status"], primary_reason=primary_reason)
         evidence.close(timeout=1.0)
         heartbeat.stop(timeout=0.5)
@@ -1601,6 +1792,18 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 "completed_mono": None,
                 "transition_ready_false_samples": 0,
             },
+            "guest_terminal": {
+                "marker_path": str(guest_stop_marker) if guest_stop_marker else None,
+                "run_id": run_id,
+                "timeout_ms": limits.guest_stop_timeout_ms,
+                "observed_request_id": None,
+                "count": 0,
+                "state": "idle" if guest_stop_marker is not None else "disabled",
+                "started_mono": None,
+                "deadline_mono": None,
+                "verified_mono": None,
+            },
+            "cleanup_sample_count": 0,
         }
 
         def set_abort(reason: str, code: int) -> bool:
@@ -1616,6 +1819,11 @@ def run_watchdog(args: argparse.Namespace) -> int:
             prev_start = float(pre_sample["mono_start"])
             seq = 2
             interval_s = limits.interval_ms / 1000.0
+
+            def wait_next(s_start: float) -> None:
+                stop_wait = max(0.0, interval_s - (time.monotonic() - s_start))
+                shared["stop_event"].wait(stop_wait)
+
             while not shared["stop_event"].is_set():
                 s_start = time.monotonic()
                 try:
@@ -1636,7 +1844,10 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 shared["abort_code"] = EXIT_MONITOR
                                 shared["abort_mono"] = time.monotonic()
                     safe_evidence_event(evidence, evidence_errors, "monitor_error", error=msg)
-                    return
+                    # Do not return: if this is the cleanup phase, keep trying to
+                    # sample healthy channels until the controller stops us.
+                    wait_next(s_start)
+                    continue
                 if evidence.error is not None:
                     msg = f"evidence_write_error: {evidence.error}"
                     with shared["lock"]:
@@ -1648,8 +1859,15 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 shared["abort_reason"] = msg
                                 shared["abort_code"] = EXIT_MONITOR
                                 shared["abort_mono"] = time.monotonic()
-                    return
+                    wait_next(s_start)
+                    continue
+
                 breaches = evaluate_metrics(sample, limits)
+                guest = sample.get("guest") or {}
+                guest_degraded = bool(guest.get("degraded"))
+                guest_channel_error = guest.get("channel_error")
+                guest_distro_state = guest.get("distro_state")
+
                 restart_marker = None
                 restart_parse_error: Optional[str] = None
                 if guest_restart_marker is not None:
@@ -1657,21 +1875,33 @@ def run_watchdog(args: argparse.Namespace) -> int:
                         restart_marker = read_guest_restart_marker(guest_restart_marker, policy)
                     except MonitorError as exc:
                         restart_parse_error = str(exc)
+                terminal_marker = None
+                terminal_parse_error: Optional[str] = None
+                if guest_stop_marker is not None:
+                    try:
+                        terminal_marker = read_guest_terminal_marker(guest_stop_marker, policy, run_id or "")
+                    except MonitorError as exc:
+                        terminal_parse_error = str(exc)
+
                 restart_events: list[tuple[str, dict[str, Any]]] = []
+                terminal_events: list[tuple[str, dict[str, Any]]] = []
                 failure_msg: Optional[str] = None
                 with shared["lock"]:
                     now = time.monotonic()
+                    cleanup_started = bool(shared["cleanup_started"])
                     peaks.update(sample)
                     shared["last_sample"] = sample
                     shared["last_success_mono"] = now
                     shared["seq"] = seq
                     shared["sample_count"] += 1
+                    if cleanup_started:
+                        shared["cleanup_sample_count"] = int(shared.get("cleanup_sample_count", 0)) + 1
                     guest_ready = bool(sample.get("guest_ready"))
                     if guest_ready:
                         shared["guest_ever_ready"] = True
                     guest_started = shared["child_start_mono"]
-                    cleanup_started = bool(shared["cleanup_started"])
-                    guest_stopping = bool(cleanup_started and guest_stop_marker is not None and guest_stop_marker.exists())
+
+                    # --- R2 bounded guest restart transition (separate from R5) ---
                     rs = shared["guest_restart"]
                     restart_permits_unready = False
                     if guest_restart_marker is not None:
@@ -1685,6 +1915,8 @@ def run_watchdog(args: argparse.Namespace) -> int:
                             if rs["observed_request_id"] != rid:
                                 if rs["state"] == "in_progress":
                                     failure_msg = "guest_restart_marker_changed_in_progress"
+                                elif shared["guest_terminal"]["state"] in ("in_progress", "verified_stopped"):
+                                    failure_msg = "guest_restart_after_terminal"
                                 elif rs["count"] >= limits.guest_restart_max_count:
                                     failure_msg = "guest_restart_limit_exceeded"
                                 else:
@@ -1720,20 +1952,79 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                         "duration_ms": round((now - float(rs.get("started_mono") or now)) * 1000.0, 3),
                                     }))
                                 elif guest_ready and not rs["saw_unready"] and deadline_exceeded:
-                                    # Declared window elapsed while the guest remained ready
-                                    # throughout (restart not exercised); close the marker window
-                                    # so it cannot permit a later unannounced stop.
                                     rs["state"] = "completed"
                                     rs["completed_mono"] = now
                                     restart_events.append(("guest_restart_closed_unused", {"request_id": rid}))
                                 if rs["state"] == "in_progress" and not guest_ready:
                                     restart_permits_unready = True
-                    unready_allowed = guest_stopping or restart_permits_unready
+
+                    # --- R5 one-shot bounded terminal transition (separate from R2) ---
+                    ts = shared["guest_terminal"]
+                    terminal_permits_unready = False
+                    if guest_stop_marker is not None and failure_msg is None:
+                        if terminal_parse_error is not None:
+                            failure_msg = f"guest_terminal_marker_invalid:{terminal_parse_error}"
+                        elif terminal_marker is None:
+                            if ts["state"] in ("in_progress", "verified_stopped"):
+                                failure_msg = "guest_terminal_marker_disappeared"
+                        else:
+                            trid = terminal_marker["request_id"]
+                            if ts["state"] == "idle":
+                                if rs["state"] == "in_progress":
+                                    failure_msg = "guest_terminal_early_during_restart"
+                                else:
+                                    ts["state"] = "in_progress"
+                                    ts["observed_request_id"] = trid
+                                    ts["started_mono"] = now
+                                    ts["deadline_mono"] = now + (limits.guest_stop_timeout_ms / 1000.0)
+                                    ts["count"] = 1
+                                    terminal_events.append(("guest_terminal_started", {
+                                        "request_id": trid, "timeout_ms": limits.guest_stop_timeout_ms,
+                                    }))
+                            elif ts["observed_request_id"] != trid:
+                                failure_msg = "guest_terminal_marker_changed"
+                            if failure_msg is None:
+                                deadline_exceeded = ts["deadline_mono"] is not None and now > float(ts["deadline_mono"])
+                                if ts["state"] == "in_progress":
+                                    if deadline_exceeded:
+                                        failure_msg = "guest_terminal_timeout"
+                                    elif guest_degraded:
+                                        failure_msg = "guest_terminal_probe_lost"
+                                    elif guest_ready:
+                                        pass  # still running before terminate; bounded wait
+                                    elif guest_distro_state == "stopped":
+                                        ts["state"] = "verified_stopped"
+                                        ts["verified_mono"] = now
+                                        terminal_events.append(("guest_terminal_verified_stopped", {
+                                            "request_id": trid, "count": ts["count"],
+                                        }))
+                                    else:
+                                        failure_msg = "guest_terminal_stopped_unverified"
+                                elif ts["state"] == "verified_stopped":
+                                    if guest_degraded:
+                                        failure_msg = "guest_terminal_probe_lost"
+                                    elif guest_ready:
+                                        failure_msg = "guest_terminal_ready_after_stopped"
+                                    elif guest_distro_state != "stopped":
+                                        failure_msg = "guest_terminal_stopped_unverified"
+                                if ts["state"] == "verified_stopped":
+                                    terminal_permits_unready = True
+
+                    host_degraded = [c for c in (sample.get("degraded_channels") or []) if c.get("channel") != "guest_metrics"]
+                    if failure_msg is None and host_degraded:
+                        failure_msg = "channel_degraded:" + ",".join(
+                            f"{c.get('channel')}:{c.get('state')}" + (f":{c.get('path')}" if c.get("path") else "")
+                            for c in host_degraded
+                        )
+                    if failure_msg is None and require_guest and guest_degraded:
+                        failure_msg = "guest_metrics_degraded:" + (guest_channel_error or "unknown")
+                    unready_allowed = restart_permits_unready or terminal_permits_unready
                     if failure_msg is None and require_guest and not guest_ready and not unready_allowed:
                         if (not shared["guest_ever_ready"]) and guest_started is not None and (now - guest_started) * 1000.0 > limits.guest_ready_grace_ms:
                             failure_msg = "guest_metrics_not_ready"
                         elif shared["guest_ever_ready"]:
                             failure_msg = "guest_metrics_lost_after_ready"
+
                     if failure_msg is not None:
                         if cleanup_started:
                             shared["cleanup_monitor_error"] = failure_msg
@@ -1743,22 +2034,22 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 shared["abort_reason"] = failure_msg
                                 shared["abort_code"] = EXIT_MONITOR
                                 shared["abort_mono"] = now
-                    else:
-                        if cleanup_started and breaches:
-                            shared["cleanup_breaches"].extend(breaches)
-                        if shared["cleanup_monitor_error"] is None and (not cleanup_started) and breaches and shared["abort_reason"] is None:
-                            shared["abort_reason"] = f"threshold:{breaches[0]['metric']}:{breaches[0]['kind']}"
-                            shared["abort_code"] = EXIT_THRESHOLD
-                            shared["abort_mono"] = now
+                    if cleanup_started and breaches:
+                        shared["cleanup_breaches"].extend(breaches)
+                    if shared["cleanup_monitor_error"] is None and (not cleanup_started) and breaches and shared["abort_reason"] is None:
+                        shared["abort_reason"] = f"threshold:{breaches[0]['metric']}:{breaches[0]['kind']}"
+                        shared["abort_code"] = EXIT_THRESHOLD
+                        shared["abort_mono"] = now
+
                 for ev_kind, ev_fields in restart_events:
+                    safe_evidence_event(evidence, evidence_errors, ev_kind, **ev_fields)
+                for ev_kind, ev_fields in terminal_events:
                     safe_evidence_event(evidence, evidence_errors, ev_kind, **ev_fields)
                 safe_evidence_sample(evidence, evidence_errors, sample, breaches)
                 if failure_msg is not None:
                     safe_evidence_event(evidence, evidence_errors, "monitor_error", error=failure_msg)
-                    return
                 if breaches and not cleanup_started:
                     safe_evidence_event(evidence, evidence_errors, "threshold_breach", breaches=breaches, sample_seq=seq)
-                    return
                 interval_recorded = sample.get("sample_interval_ms")
                 if interval_recorded is not None and float(interval_recorded) > float(MAX_SAMPLE_INTERVAL_MS):
                     with shared["lock"]:
@@ -1771,11 +2062,9 @@ def run_watchdog(args: argparse.Namespace) -> int:
                                 shared["abort_code"] = EXIT_MONITOR
                                 shared["abort_mono"] = time.monotonic()
                     safe_evidence_event(evidence, evidence_errors, "monitor_interval_exceeded", sample_interval_ms=interval_recorded, max_ms=MAX_SAMPLE_INTERVAL_MS)
-                    return
                 prev_start = s_start
                 seq += 1
-                stop_wait = max(0.0, interval_s - (time.monotonic() - s_start))
-                shared["stop_event"].wait(stop_wait)
+                wait_next(s_start)
 
         # Popen immediately after final cancellation/evidence checks.
         if cancel_event.is_set() or (cancel_file is not None and cancel_file.exists()) or evidence.error is not None:
@@ -1874,6 +2163,22 @@ def run_watchdog(args: argparse.Namespace) -> int:
                     primary_code = EXIT_CHILD if stop_esc["stopped"] else EXIT_STOP_FAILED
                     cleanup_needed = True
                 else:
+                    # Normal R5 path may have written the one-shot terminal
+                    # marker and stopped the guest.  Wait boundedly for the
+                    # monitor thread to observe fresh distro_state=stopped
+                    # (never infer stopped from arbitrary probe errors).
+                    if guest_stop_marker is not None and guest_stop_marker.exists():
+                        term_wait_deadline = time.monotonic() + (limits.guest_stop_timeout_ms / 1000.0) + 0.5
+                        while time.monotonic() < term_wait_deadline:
+                            with shared["lock"]:
+                                term_state = shared["guest_terminal"]["state"]
+                                term_mon_err = shared["monitor_error"]
+                                term_abort = shared["abort_reason"]
+                            if term_state == "verified_stopped" or term_mon_err is not None or term_abort is not None:
+                                break
+                            if not guest_stop_marker.exists():
+                                break
+                            time.sleep(0.02)
                     # Keep monitor active during final synchronous sample; only clean
                     # success stops it without hooks.
                     final_seq = int(shared["seq"]) + 1
@@ -1885,14 +2190,31 @@ def run_watchdog(args: argparse.Namespace) -> int:
                         primary_code = EXIT_MONITOR
                         cleanup_needed = True
                     elif fbr:
-                        primary_reason = f"threshold_final:{fbr[0]['metric']}:{fbr[0]['kind']}"
+                        hardest_final = select_hardest_breach(fbr) or fbr[0]
+                        primary_reason = f"threshold_final:{hardest_final['metric']}:{hardest_final['kind']}"
                         primary_code = EXIT_THRESHOLD
                         cleanup_needed = True
                     else:
                         with shared["lock"]:
                             abort_late = shared["abort_reason"]
                             mon_err = shared["monitor_error"]
-                        if abort_late is not None:
+                            term_state = shared["guest_terminal"]["state"]
+                        final_guest = fsmp.get("guest") if isinstance(fsmp, dict) else {}
+                        if require_guest and isinstance(final_guest, dict) and final_guest.get("degraded"):
+                            primary_reason = "final_sample_guest_degraded"
+                            primary_code = EXIT_MONITOR
+                            cleanup_needed = True
+                        elif guest_stop_marker is not None and guest_stop_marker.exists() and term_state != "verified_stopped":
+                            primary_reason = mon_err or "guest_terminal_not_verified"
+                            primary_code = EXIT_MONITOR
+                            cleanup_needed = True
+                        elif guest_stop_marker is not None and guest_stop_marker.exists() and (
+                            final_guest.get("ready") is not False or final_guest.get("distro_state") != "stopped"
+                        ):
+                            primary_reason = "guest_terminal_final_sample_unverified"
+                            primary_code = EXIT_MONITOR
+                            cleanup_needed = True
+                        elif abort_late is not None:
                             primary_reason = abort_late
                             primary_code = int(shared["abort_code"] or EXIT_MONITOR)
                             cleanup_needed = True
@@ -1946,8 +2268,10 @@ def run_watchdog(args: argparse.Namespace) -> int:
             # Determine final outcome from primary + cleanup observations.
             final_primary_reason = primary_reason or "unknown"
             final_primary_code = int(primary_code if primary_code is not None else EXIT_MONITOR)
+            cleanup_hardest = select_hardest_breach(cleanup_breaches)
             extra_summary: dict[str, Any] = {
                 "cleanup_breaches": cleanup_breaches,
+                "cleanup_hardest_breach": cleanup_hardest,
                 "cleanup_monitor_error": cleanup_monitor_error,
                 "escaped_stage_work": escaped_work,
             }
@@ -1955,8 +2279,9 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 final_primary_reason = f"{final_primary_reason}:cleanup_monitor_error:{cleanup_monitor_error or monitor_error_val}"
                 final_primary_code = EXIT_MONITOR
             elif cleanup_breaches and final_primary_code not in (EXIT_STOP_FAILED, EXIT_ROLLBACK_FAILED):
+                hardest = cleanup_hardest or cleanup_breaches[0]
                 final_primary_code = EXIT_THRESHOLD
-                final_primary_reason = f"{final_primary_reason}:cleanup_threshold:{cleanup_breaches[0]['metric']}:{cleanup_breaches[0]['kind']}"
+                final_primary_reason = f"{final_primary_reason}:cleanup_threshold:{hardest['metric']}:{hardest['kind']}"
             if monitor_error_val is not None and final_primary_code == EXIT_MONITOR and monitor_error_val not in final_primary_reason:
                 final_primary_reason = final_primary_reason + f":{monitor_error_val}"
             child_out.close(); child_err.close()
@@ -2011,16 +2336,34 @@ def run_watchdog(args: argparse.Namespace) -> int:
         child_info = {"pid": child.pid if child else None, "started": bool(child_started), "exit_code": child.poll() if child else None, "survivors": []}
         st = stop_result
         rb = rollback_result
-        try:
-            if child is not None:
+        fatal_cleanup_errors: list[str] = []
+        if child is not None:
+            try:
                 stop_tree = terminate_child_process_tree(child, limits.child_grace_ms, extra_tracked=collect_stage_descendants(baseline_desc))
                 child_info["stop"] = stop_tree
                 child_info["exit_code"] = stop_tree.get("exit_code")
                 child_info["survivors"] = stop_tree.get("survivors", [])
-            if not hooks_done:
+            except Exception as cleanup_exc:
+                fatal_cleanup_errors.append(f"child_stop:{type(cleanup_exc).__name__}:{cleanup_exc}")
+                st = {"kind": "stop", "configured": stop_cmd is not None, "executed": False,
+                      "success": False, "error": f"fatal_child_stop_error:{type(cleanup_exc).__name__}:{cleanup_exc}"}
+        if not hooks_done:
+            try:
                 st, rb = run_cleanup_hooks()
-        except Exception:
-            pass
+            except Exception as cleanup_exc:
+                fatal_cleanup_errors.append(f"cleanup_hooks:{type(cleanup_exc).__name__}:{cleanup_exc}")
+                st = {"kind": "stop", "configured": stop_cmd is not None, "executed": False,
+                      "success": False, "error": f"fatal_cleanup_hook_error:{type(cleanup_exc).__name__}:{cleanup_exc}"}
+                rb = {"kind": "rollback", "configured": rollback_cmd is not None, "executed": False,
+                      "success": False, "error": f"fatal_cleanup_hook_error:{type(cleanup_exc).__name__}:{cleanup_exc}"}
+        if st is None:
+            st = {"kind": "stop", "configured": stop_cmd is not None, "executed": False,
+                  "success": False, "error": "fatal_stop_unverified"}
+        if rb is None:
+            rb = {"kind": "rollback", "configured": rollback_cmd is not None, "executed": False,
+                  "success": False, "error": "fatal_rollback_unverified"}
+        if fatal_cleanup_errors:
+            child_info["fatal_cleanup_errors"] = list(fatal_cleanup_errors)
         try:
             if child_out is not None:
                 child_out.close()
@@ -2042,7 +2385,10 @@ def run_watchdog(args: argparse.Namespace) -> int:
                 stop_result=st,
                 rollback_result=rb,
                 final_sample=None,
-                extra={"fatal_cleanup_executed": True},
+                extra={
+                    "fatal_cleanup_executed": not fatal_cleanup_errors,
+                    "fatal_cleanup_errors": fatal_cleanup_errors,
+                },
             )
         except Exception:
             try:

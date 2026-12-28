@@ -156,9 +156,28 @@ from pathlib import Path
 p = Path(sys.argv[1]); mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
 m = json.loads(p.read_text())
 c = m["container"]
-out = {"run_id": m["run_id"], "container_id": c["id"], "image_id": c["image_id"], "labels": c["labels"]}
+out = {
+    "run_id": m["run_id"],
+    "daemon": m["daemon"],
+    "container_state": "present",
+    "container_id": c["id"],
+    "image_id": c["image_id"],
+    "labels": c["labels"],
+}
 if mode == "mismatch":
-    out["container_id"] = "someone-elses-container"
+    out["container_id"] = "0" * 64
+elif mode == "wrong_daemon":
+    out["daemon"] = {"id": "e" * 64, "endpoint": m["daemon"]["endpoint"]}
+elif mode == "wrong_endpoint":
+    out["daemon"] = {"id": m["daemon"]["id"], "endpoint": "unix:///run/harnessport-t3/other.sock"}
+elif mode == "removed":
+    out["container_state"] = "removed"
+    out.pop("container_id", None); out.pop("image_id", None); out.pop("labels", None)
+elif mode == "never_created":
+    out["container_state"] = "never_created"
+    out.pop("container_id", None); out.pop("image_id", None); out.pop("labels", None)
+elif mode == "state_missing":
+    out.pop("container_state", None)
 print(json.dumps(out))
 '''
 
@@ -199,6 +218,10 @@ elif mode == "hook_hash_exception":
     def badsha(path):
         raise OSError("injected post-Popen hash exception")
     mod.sha256_file = badsha
+elif mode == "hook_raise":
+    def raising_hook(kind, *a, **k):
+        raise RuntimeError(f"injected {kind} hook exception")
+    mod.run_hook = raising_hook
 raise SystemExit(mod.run_watchdog(mod.parse_args(argv)))
 '''
 
@@ -248,8 +271,13 @@ elif mode == "exit14":
 elif mode == "exit11":
     if summary is not None:
         summary.parent.mkdir(parents=True, exist_ok=True)
-        summary.write_text(json.dumps({"final_exit_code": 11, "stop_failed": False, "rollback_failed": False}), encoding="utf-8")
+        summary.write_text(json.dumps({"final_exit_code": 11, "stop_failed": False, "rollback_failed": False, "cleanup_verified": True, "stop": {"success": True}, "rollback": {"success": True}}), encoding="utf-8")
     raise SystemExit(11)
+elif mode == "exit2_unverified":
+    if summary is not None:
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text(json.dumps({"final_exit_code": 2, "stop_failed": False, "rollback_failed": False, "cleanup_verified": False, "stop": None, "rollback": None}), encoding="utf-8")
+    raise SystemExit(2)
 '''
 
 PROBE_HELPER = r'''
@@ -261,6 +289,55 @@ elif mode == "ready_then_change":
     print(json.dumps({"ready": True, "guest_free_bytes": int(sys.argv[2]), "guest_run_bytes": int(sys.argv[3])}))
 elif mode == "not_ready":
     print(json.dumps({"ready": False, "error": "synthetic_not_ready"}))
+elif mode == "statefile":
+    from pathlib import Path
+    # Read-only probe: only observes the synthetic state file; it must never
+    # boot/start the distro or mutate state.
+    print(Path(sys.argv[2]).read_text(encoding="utf-8"))
+'''
+
+SCENARIO_HELPER = r'''
+import json, os, sys, time
+from pathlib import Path
+action = sys.argv[1]
+def write_json_atomic(path, obj):
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{time.monotonic_ns()}")
+    tmp.write_text(json.dumps(obj), encoding="utf-8")
+    os.replace(tmp, path)
+if action == "r2":
+    state = Path(sys.argv[2]); metrics = Path(sys.argv[3]); history = Path(sys.argv[4])
+    with open(history, "a", encoding="utf-8") as fh: fh.write("r2-stopped\n")
+    write_json_atomic(state, {"ready": False, "distro_state": "stopped", "error": "synthetic_restart_stopped"})
+    time.sleep(0.6)
+    write_json_atomic(state, {"ready": True, "guest_free_bytes": 8 * 1024 ** 3, "guest_run_bytes": 1000})
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        try:
+            if json.loads(metrics.read_text(encoding="utf-8")).get("ready") is True:
+                ready = True; break
+        except Exception:
+            pass
+        time.sleep(0.04)
+    if ready:
+        # Allow the watchdog one or more monitor samples to consume ready=true
+        # and complete the bounded R2 transition before R5 starts.
+        time.sleep(0.6)
+    with open(history, "a", encoding="utf-8") as fh:
+        fh.write("r2-ready\n" if ready else "r2-timeout\n")
+    if not ready:
+        raise SystemExit(6)
+elif action == "stop-guest":
+    state = Path(sys.argv[2]); history = Path(sys.argv[3])
+    with open(history, "a", encoding="utf-8") as fh: fh.write("r5-stopped\n")
+    write_json_atomic(state, {"ready": False, "distro_state": "stopped", "error": "synthetic_final_stopped"})
+elif action == "verify-stopped":
+    state = Path(sys.argv[2])
+    data = json.loads(state.read_text(encoding="utf-8"))
+    if data.get("ready") is not False or data.get("distro_state") != "stopped":
+        raise SystemExit(7)
+else:
+    raise SystemExit(8)
 '''
 
 SPAWN_DETACHED = r'''
@@ -299,6 +376,7 @@ class ClosureBase(unittest.TestCase):
             "mock_watchdog.py": MOCK_WATCHDOG,
             "probe_helper.py": PROBE_HELPER,
             "spawn_detached.py": SPAWN_DETACHED,
+            "scenario_helper.py": SCENARIO_HELPER,
         }
         for name, text in self._files.items():
             (self.helpers / name).write_text(text, encoding="utf-8")
@@ -388,12 +466,14 @@ class ClosureBase(unittest.TestCase):
         pids = self.read_json(self.run_dir / "child_pids.json")
         self.assertTrue(wait_for(lambda: not pid_running(pids["child_pid"]) and not pid_running(pids["grandchild_pid"]), timeout=5), "child or grandchild alive")
 
-    def write_metrics(self, path: Path, ready: bool, free: int = 8 * 1024 ** 3, run_bytes: int = 1000):
+    def write_metrics(self, path: Path, ready: bool, free: int = 8 * 1024 ** 3, run_bytes: int = 1000, distro_state=None):
         payload = {"ready": ready, "observed_at": "synthetic", "probe_seq": 1}
         if ready:
             payload.update({"guest_free_bytes": free, "guest_run_bytes": run_bytes})
         else:
             payload["error"] = "synthetic_not_ready"
+        if distro_state is not None:
+            payload["distro_state"] = distro_state
         write_json(path, payload)
 
     def write_restart_marker(self, path: Path, request_id: str = "restart-1"):
@@ -404,12 +484,31 @@ class ClosureBase(unittest.TestCase):
             "declared_utc": "synthetic",
         })
 
-    def start_metric_updater(self, path: Path, ready: bool, *, free: int = 8 * 1024 ** 3, run_bytes: int = 1000):
+    def write_terminal_marker(self, path: Path, request_id: str = "final-1", run_id: str | None = None, phase: str = "final_distro_termination"):
+        write_json(path, {
+            "schema": "r8a-t3-guest-terminal/v1",
+            "run_id": run_id if run_id is not None else self.base.name,
+            "request_id": request_id,
+            "phase": phase,
+            "declared_utc": "synthetic",
+        })
+
+    def terminal_extra(self, marker: Path, timeout_ms: int = 3000):
+        return [
+            "--run-id", self.base.name,
+            "--guest-stop-marker", str(marker),
+            "--guest-stop-timeout-ms", str(timeout_ms),
+            "--guest-free-hard-floor-bytes", "1073741824", "--guest-free-reserve-bytes", "268435456",
+            "--guest-growth-hard-max-bytes", "600000", "--guest-growth-reserve-bytes", "100000",
+            "--guest-metrics-max-age-ms", "1200", "--guest-ready-grace-ms", "5000",
+        ]
+
+    def start_metric_updater(self, path: Path, ready: bool, *, free: int = 8 * 1024 ** 3, run_bytes: int = 1000, distro_state=None):
         stop = threading.Event()
 
         def _loop():
             while not stop.is_set():
-                self.write_metrics(path, ready, free=free, run_bytes=run_bytes)
+                self.write_metrics(path, ready, free=free, run_bytes=run_bytes, distro_state=distro_state)
                 time.sleep(0.04)
 
         th = threading.Thread(target=_loop, daemon=True)
@@ -425,6 +524,33 @@ class ClosureBase(unittest.TestCase):
             "--guest-restart-timeout-ms", str(timeout_ms),
             "--guest-restart-max-count", str(max_count),
         ]
+
+
+    def make_supervisor_config(self, *, watchdog_argv, runner_dir=None, heartbeat_max_age_ms=300, probe_argv=None, emergency_stop=None, emergency_rollback=None, max_run_ms=None):
+        run_dir = runner_dir or (self.base / "supervised-run")
+        guard_dir = run_dir / "guard"
+        hb_file = guard_dir / "heartbeat.json"
+        summary_file = guard_dir / "summary.json"
+        metrics = run_dir / "guest-metrics.json"
+        probe_argv = probe_argv or [sys.executable, str(self.helpers / "probe_helper.py"), "ready", str(8 * 1024 ** 3), "1000"]
+        emergency_stop = emergency_stop or [sys.executable, str(self.helpers / "order_helper.py"), str(run_dir / "emergency.log"), "emergency-stop"]
+        emergency_rollback = emergency_rollback or [sys.executable, str(self.helpers / "order_helper.py"), str(run_dir / "emergency.log"), "emergency-rollback"]
+        cfg = {
+            "schema": "r8a-t3-supervisor/v1",
+            "run_id": self.base.name,
+            "run_dir": str(run_dir),
+            "guard_dir": str(guard_dir),
+            "heartbeat_max_age_ms": heartbeat_max_age_ms,
+            "poll_interval_ms": 40,
+            "watchdog": {"argv": watchdog_argv, "heartbeat_file": str(hb_file), "summary_file": str(summary_file)},
+            "guest_probe": {"argv": probe_argv, "interval_ms": 80, "timeout_ms": 1000, "metrics_file": str(metrics), "read_only": True},
+            "emergency": {"stop_argv": emergency_stop, "rollback_argv": emergency_rollback, "stop_timeout_ms": 3000, "rollback_timeout_ms": 3000},
+        }
+        if max_run_ms is not None:
+            cfg["max_run_ms"] = max_run_ms
+        path = self.base / "supervisor-config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        return path, run_dir, hb_file, summary_file, metrics
 
 
 class WatchdogClosure1Tests(ClosureBase):
@@ -533,7 +659,8 @@ class WatchdogClosure1Tests(ClosureBase):
         self.assertEqual(proc.returncode, 10, f"out={out} err={err}")
         summary = self.read_json(self.logs / "summary.json")
         self.assertTrue(summary.get("cleanup_breaches"), "no cleanup breach recorded")
-        self.assertIn("vhdx_growth", summary["primary_reason"])
+        self.assertIn("cleanup_threshold", summary["primary_reason"])
+        self.assertTrue(any(b["metric"].startswith("vhdx_growth:") for b in summary.get("cleanup_breaches", [])))
         self.assert_child_stopped()
         self.assert_inproc_stopped()
 
@@ -753,6 +880,7 @@ class WatchdogClosure1Tests(ClosureBase):
         self.assertEqual(proc.returncode, 10, f"out={out} err={err}")
         summary = self.read_json(self.logs / "summary.json")
         self.assertIn("vhdx_growth", summary["primary_reason"])
+        self.assertEqual(summary["cleanup_hardest_breach"]["kind"], "reserve")
         self.assertEqual(summary["guest_restart"]["count"], 1)
         self.assertEqual(summary["guest_restart"]["state"], "in_progress")
         self.assert_child_stopped()
@@ -859,13 +987,236 @@ class WatchdogClosure1Tests(ClosureBase):
         self.assertEqual(data["run_id"], self.base.name)
 
 
+class Closure2WatchdogTests(ClosureBase):
+    def test_initial_reserve_breach_then_transient_hard_spike_in_hooks_no_pass(self):
+        # Initial reserve breach aborts; during stop hook a transient hard-limit
+        # spike is reverted before the final sample.  The continuing monitor
+        # must record a cleanup sample and the hardest (hard_max) breach.
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            stop_cmd=self.hook_argv("stop", "vhdx-spike", str(self.vhdx), "200000"),
+            vhdx_hard=400_000, vhdx_reserve=100_000,
+            stop_timeout_ms=3000, rollback_timeout_ms=5000,
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        with open(self.vhdx, "ab") as fh:
+            fh.write(b"r" * 310_000); fh.flush(); os.fsync(fh.fileno())
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 10, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertNotEqual(summary["status"], "success")
+        self.assertGreaterEqual(summary.get("cleanup_sample_count", 0), 1)
+        self.assertIn("cleanup_threshold", summary["primary_reason"])
+        self.assertIn("hard_max", summary["primary_reason"])
+        self.assertEqual(summary["cleanup_hardest_breach"]["kind"], "hard_max")
+        self.assertTrue(any(b["kind"] == "hard_max" for b in summary.get("cleanup_breaches", [])))
+        self.assertTrue(any(b["kind"] == "reserve" for b in summary.get("cleanup_breaches", [])), "transient hard spike should also have initial reserve abort record")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_monitor_failure_keeps_host_sampling_in_cleanup(self):
+        metrics = self.run_dir / "guest-loss-host-metrics.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"),
+            stop_cmd=self.hook_argv("stop", "vhdx-spike", str(self.vhdx), "450000"),
+            guest_metrics=metrics, require_guest=True,
+            vhdx_hard=400_000, vhdx_reserve=100_000,
+            stop_timeout_ms=3000, rollback_timeout_ms=5000,
+            extra=["--guest-free-hard-floor-bytes", "1073741824", "--guest-free-reserve-bytes", "268435456",
+                   "--guest-growth-hard-max-bytes", "600000", "--guest-growth-reserve-bytes", "100000",
+                   "--guest-metrics-max-age-ms", "1200", "--guest-ready-grace-ms", "5000"],
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        metrics.unlink()
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertGreaterEqual(summary.get("cleanup_sample_count", 0), 1)
+        self.assertTrue(any(b["kind"] == "hard_max" for b in summary.get("cleanup_breaches", [])), f"host sampling stopped after guest loss: {summary.get('cleanup_breaches')}")
+        self.assertEqual(summary["cleanup_hardest_breach"]["kind"], "hard_max")
+        self.assertIn("guest_metrics_degraded", summary["primary_reason"])
+        self.assertNotEqual(summary["status"], "success")
+        ts_text = (self.logs / "timeseries.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"degraded_channels"', ts_text)
+        self.assertIn('"channel":"guest_metrics"', ts_text)
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_terminal_requires_verified_stopped_state(self):
+        metrics = self.run_dir / "terminal-unverified-metrics.json"
+        marker = self.run_dir / "terminal-unverified.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"), guest_metrics=metrics, require_guest=True,
+            extra=self.terminal_extra(marker, timeout_ms=3000),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_terminal_marker(marker)
+        stop_flag, th = self.start_metric_updater(metrics, False)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_terminal_stopped_unverified", summary["primary_reason"])
+        self.assertNotEqual(summary["guest_terminal"]["state"], "verified_stopped")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_terminal_timeout_fails_closed(self):
+        metrics = self.run_dir / "terminal-timeout-metrics.json"
+        marker = self.run_dir / "terminal-timeout.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"), guest_metrics=metrics, require_guest=True,
+            extra=self.terminal_extra(marker, timeout_ms=250),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_terminal_marker(marker)
+        stop_flag, th = self.start_metric_updater(metrics, True, run_bytes=1000)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_terminal_timeout", summary["primary_reason"])
+        self.assertEqual(summary["guest_terminal"]["state"], "in_progress")
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_terminal_invalid_marker_fails_closed(self):
+        metrics = self.run_dir / "terminal-invalid-metrics.json"
+        marker = self.run_dir / "terminal-invalid.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"), guest_metrics=metrics, require_guest=True,
+            extra=self.terminal_extra(marker, timeout_ms=3000),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_terminal_marker(marker, run_id="wrong-run-id")
+        stop_flag, th = self.start_metric_updater(metrics, False, distro_state="stopped")
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_terminal_marker_invalid", summary["primary_reason"])
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_terminal_early_during_restart_fails_closed(self):
+        metrics = self.run_dir / "terminal-early-metrics.json"
+        restart_marker = self.run_dir / "terminal-early-restart.json"
+        terminal_marker = self.run_dir / "terminal-early-stop.json"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        args = self.watchdog_args(
+            command=self.child_command("sleep"), guest_metrics=metrics, require_guest=True,
+            extra=self.restart_extra(restart_marker, timeout_ms=5000) + self.terminal_extra(terminal_marker, timeout_ms=3000),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        self.write_restart_marker(restart_marker, "r2-early")
+        stop_flag, th = self.start_metric_updater(metrics, False, distro_state="stopped")
+        try:
+            events = self.logs / "events.jsonl"
+            self.assertTrue(wait_for(lambda: events.exists() and '"event":"guest_restart_started"' in events.read_text(encoding="utf-8"), timeout=8), "R2 restart did not start")
+            self.write_terminal_marker(terminal_marker, "r5-early")
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertIn("guest_terminal_early_during_restart", summary["primary_reason"])
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_host_vhdx_channel_loss_recorded_unknown_and_cleanup_continues(self):
+        # Guest stays healthy; VHDX disappears only during the stop hook.  The
+        # sample records an explicit unknown VHDX channel, cleanup monitor error
+        # is fail-closed, and other channels/samples continue.
+        args = self.watchdog_args(
+            command=self.child_command("sleep"), guest_metrics=None,
+            stop_cmd=self.hook_argv("stop", "vhdx-hide", str(self.vhdx), "0.35"),
+            vhdx_hard=400_000, vhdx_reserve=100_000,
+            stop_timeout_ms=3000, rollback_timeout_ms=5000,
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        os.kill(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertNotEqual(summary["status"], "success")
+        self.assertGreaterEqual(summary.get("cleanup_sample_count", 0), 1)
+        self.assertIn("channel_degraded:vhdx:unknown", summary["primary_reason"])
+        ts_text = (self.logs / "timeseries.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"channel":"vhdx"', ts_text)
+        self.assertIn('"vhdx_total_bytes":null', ts_text)
+        self.assert_child_stopped()
+        self.assert_inproc_stopped()
+
+    def test_guest_terminal_unverified_after_child_exit0_never_passes(self):
+        metrics = self.run_dir / "terminal-exit0-metrics.json"
+        marker = self.run_dir / "terminal-exit0.json"
+        started = self.run_dir / "exit0_child_started"
+        self.write_metrics(metrics, True, run_bytes=1000)
+        cmd = [sys.executable, "-c", f"import pathlib,time; pathlib.Path({str(started)!r}).write_text('x'); time.sleep(0.5)"]
+        args = self.watchdog_args(
+            command=cmd, guest_metrics=metrics, require_guest=True,
+            extra=self.terminal_extra(marker, timeout_ms=300),
+        )
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: started.exists(), timeout=10))
+        self.write_terminal_marker(marker)
+        stop_flag, th = self.start_metric_updater(metrics, True, run_bytes=1000)
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            stop_flag.set(); th.join(timeout=2)
+        self.assertEqual(proc.returncode, 11, f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertNotEqual(summary["status"], "success")
+        self.assertIn("guest_terminal_timeout", summary["primary_reason"])
+        self.assertNotEqual(summary["guest_terminal"]["state"], "verified_stopped")
+        self.assertTrue(summary.get("cleanup_verified"))
+        self.assert_inproc_stopped()
+
+    def test_fatal_cleanup_exception_is_not_claimed_complete(self):
+        args = self.watchdog_args(command=self.child_command("sleep"), wrapper_mode="hook_raise")
+        proc = self.launch(args)
+        self.assertTrue(wait_for(lambda: (self.run_dir / "child_ready").exists(), timeout=10))
+        os.kill(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        self.assertIn(proc.returncode, (14, 15), f"out={out} err={err}")
+        summary = self.read_json(self.logs / "summary.json")
+        self.assertFalse(summary.get("cleanup_verified"), f"fatal cleanup claimed verified: {summary}")
+        self.assertTrue(summary.get("stop_failed"), summary)
+        self.assertTrue(summary.get("rollback_failed"), summary)
+        self.assertFalse(summary["stop"]["success"])
+        self.assertFalse(summary["rollback"]["success"])
+        self.assertTrue(summary.get("fatal_cleanup_errors"), summary)
+        self.assertFalse(summary.get("fatal_cleanup_executed"))
+        self.assert_child_stopped()
+
+
 class HooksClosure1Tests(ClosureBase):
-    def make_hook_config(self, *, stop_api=None, stop_owned=None, rollback_cleanup=None, rollback_stages=None, rollback_terminate=None, ownership_mode="ok", stop_require=True):
+    def make_hook_config(self, *, stop_api=None, stop_owned=None, rollback_cleanup=None, rollback_path_cleanup=None, rollback_stages=None, rollback_terminate=None, ownership_mode="ok", stop_require=True, preserve_commands=None, container_id=None):
+        cid = container_id if container_id is not None else "a" * 64
         manifest = self.run_dir / "ownership-manifest.json"
         manifest.write_text(json.dumps({
-            "schema": "r8a-t3-ownership/v1",
+            "schema": "r8a-t3-ownership/v2",
             "run_id": self.base.name,
-            "container": {"id": "cid-owned-1", "image_id": "sha256:img-owned-1", "labels": {"harnessport.owner": "core", "harnessport.sandbox": self.base.name}},
+            "daemon": {"id": "d" * 64, "endpoint": "unix:///run/harnessport-t3/docker.sock"},
+            "container": {"id": cid, "image_id": "sha256:" + "b" * 64, "labels": {"harnessport.owner": "core", "harnessport.sandbox": self.base.name}},
         }), encoding="utf-8")
         verify_cmd = [sys.executable, str(self.helpers / "verify_owner.py"), str(manifest), ownership_mode]
         stop_cfg = {
@@ -873,9 +1224,11 @@ class HooksClosure1Tests(ClosureBase):
             "owned_processes": stop_owned or [],
             "timeout_ms": 5000,
         }
+        preserve_cmds = preserve_commands if preserve_commands is not None else [[sys.executable, str(self.helpers / "order_helper.py"), str(self.run_dir / "order.log"), "preserve"]]
         rollback_cfg = {
-            "preserve_evidence_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(self.run_dir / "order.log"), "preserve"]],
+            "preserve_evidence_commands": preserve_cmds,
             "cleanup_commands": rollback_cleanup if rollback_cleanup is not None else [],
+            "test_path_cleanup_commands": rollback_path_cleanup if rollback_path_cleanup is not None else [],
             "stop_stages": rollback_stages or [],
             "terminate_commands": rollback_terminate or [],
             "stage_timeout_ms": 3000,
@@ -947,10 +1300,10 @@ class HooksClosure1Tests(ClosureBase):
         }
         order = str(self.run_dir / "order.log")
         cfg, _ = self.make_hook_config(
-            stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), order, "stop-api"]],
-            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-container-image"]],
+            stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-container-image"]],
             rollback_stages=[stage("harnessportd"), stage("dockerd"), stage("containerd")],
-            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate-distro"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate-distro"]],
         )
         stop = self.run_hook(cfg, "stop")
         self.assertEqual(stop.returncode, 0, stop.stderr + stop.stdout)
@@ -968,14 +1321,14 @@ class HooksClosure1Tests(ClosureBase):
         order = str(self.run_dir / "order.log")
         stage = {
             "name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
-            "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "harnessportd"]],
+            "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]],
             "timeout_ms": 3000,
         }
         cfg, _ = self.make_hook_config(
-            stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), order, "stop-api-fail", "9"]],
-            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-MUST-NOT-RUN"]],
+            stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api-fail", "9"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
             rollback_stages=[stage],
-            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
         )
         stop = self.run_hook(cfg, "stop")
         self.assertEqual(stop.returncode, 1)
@@ -997,10 +1350,10 @@ class HooksClosure1Tests(ClosureBase):
         cfg, _ = self.make_hook_config(
             stop_require=False,
             ownership_mode="mismatch",
-            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-MUST-NOT-RUN"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
             rollback_stages=[{"name": "dockerd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
-                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "dockerd"]], "timeout_ms": 3000}],
-            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "dockerd"]], "timeout_ms": 3000}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
         )
         rb = self.run_hook(cfg, "rollback")
         self.assertEqual(rb.returncode, 1)
@@ -1019,10 +1372,10 @@ class HooksClosure1Tests(ClosureBase):
             stop_require=False,
             rollback_stages=[{
                 "name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
-                "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "harnessportd-slow", "0", "5000"]],
+                "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd-slow", "0", "5000"]],
                 "timeout_ms": 200,
             }],
-            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
         )
         t0 = time.monotonic()
         rb = self.run_hook(cfg, "rollback")
@@ -1035,33 +1388,179 @@ class HooksClosure1Tests(ClosureBase):
         self.assertIn("stage_harnessportd_command_failed", status["residuals"])
 
 
-class SupervisorClosure1Tests(ClosureBase):
-    def make_supervisor_config(self, *, watchdog_argv, runner_dir=None, heartbeat_max_age_ms=300, probe_argv=None, emergency_stop=None, emergency_rollback=None, max_run_ms=None):
-        run_dir = runner_dir or (self.base / "supervised-run")
-        guard_dir = run_dir / "guard"
-        hb_file = guard_dir / "heartbeat.json"
-        summary_file = guard_dir / "summary.json"
-        metrics = run_dir / "guest-metrics.json"
-        probe_argv = probe_argv or [sys.executable, str(self.helpers / "probe_helper.py"), "ready", str(8 * 1024 ** 3), "1000"]
-        emergency_stop = emergency_stop or [sys.executable, str(self.helpers / "order_helper.py"), str(run_dir / "emergency.log"), "emergency-stop"]
-        emergency_rollback = emergency_rollback or [sys.executable, str(self.helpers / "order_helper.py"), str(run_dir / "emergency.log"), "emergency-rollback"]
-        cfg = {
-            "schema": "r8a-t3-supervisor/v1",
-            "run_id": self.base.name,
-            "run_dir": str(run_dir),
-            "guard_dir": str(guard_dir),
-            "heartbeat_max_age_ms": heartbeat_max_age_ms,
-            "poll_interval_ms": 40,
-            "watchdog": {"argv": watchdog_argv, "heartbeat_file": str(hb_file), "summary_file": str(summary_file)},
-            "guest_probe": {"argv": probe_argv, "interval_ms": 80, "timeout_ms": 1000, "metrics_file": str(metrics)},
-            "emergency": {"stop_argv": emergency_stop, "rollback_argv": emergency_rollback, "stop_timeout_ms": 3000, "rollback_timeout_ms": 3000},
-        }
-        if max_run_ms is not None:
-            cfg["max_run_ms"] = max_run_ms
-        path = self.base / "supervisor-config.json"
-        path.write_text(json.dumps(cfg), encoding="utf-8")
-        return path, run_dir, hb_file, summary_file, metrics
+    def test_rollback_preserve_failure_inhibits_all_deletion_but_runs_safe_stop(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            stop_require=False,
+            preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve-fail", "9"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertIn("preserve-fail", lines)
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("harnessportd", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertEqual(status["cleanup_skipped_reason"], "evidence_preservation_failed")
+        self.assertFalse(status["success"])
+        self.assertIn("owned_container_or_image_cleanup_skipped", status["residuals"])
+        self.assertTrue(any(r.startswith("test_path_cleanup_skipped:") for r in status["residuals"]))
 
+    def test_rollback_wrong_daemon_skips_all_deletion_but_runs_safe_stop(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            ownership_mode="wrong_daemon",
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("harnessportd", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertIn("ownership_uncertain", status["cleanup_skipped_reason"])
+        self.assertFalse(status["success"])
+
+    def test_rollback_partial_container_id_skips_all_deletion(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            container_id="a" * 12,
+            preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertIn("manifest_invalid", status["cleanup_skipped_reason"])
+        self.assertIn("full 64-hex", status["cleanup_skipped_reason"])
+        self.assertFalse(status["success"])
+
+    def test_rollback_stale_stop_record_skips_all_deletion(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        # Stale record from a different run (matching schema is not enough).
+        write_json(self.run_dir / "stop-status.json", {
+            "schema": "r8a-t3-stop-status/v1", "hook": "stop", "run_id": "other-run",
+            "success": True, "stop_confirmed": True, "finished_utc": "2026-01-01T00:00:00.000000Z",
+        })
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("harnessportd", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertEqual(status["cleanup_skipped_reason"], "stop_not_confirmed")
+        self.assertIn("stop_status_invalid:run_id_mismatch", status["errors"])
+        self.assertTrue(any(r.startswith("test_path_cleanup_skipped:") for r in status["residuals"]))
+
+    def test_rollback_stale_stop_schema_skips_all_deletion(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-MUST-NOT-RUN"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        write_json(self.run_dir / "stop-status.json", {
+            "schema": "r8a-t3-stop-status/v2", "hook": "stop", "run_id": self.base.name,
+            "success": True, "stop_confirmed": True, "finished_utc": "2026-01-01T00:00:00.000000Z",
+        })
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        self.assertNotIn("cleanup-MUST-NOT-RUN", self.order_lines())
+        self.assertIn("terminate", self.order_lines())
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertEqual(status["cleanup_skipped_reason"], "stop_not_confirmed")
+        self.assertIn("stop_status_invalid:schema_mismatch", status["errors"])
+
+    def test_rollback_verified_already_removed_does_not_repeat_delete(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            ownership_mode="removed",
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 0, self.read_json(self.run_dir / "rollback-status.json"))
+        lines = self.order_lines()
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("preserve", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertTrue(status["success"])
+        self.assertEqual(status["cleanup_not_needed"], "removed")
+        self.assertFalse(status["residuals"])
+
+    def test_rollback_verified_never_created_skips_delete(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            ownership_mode="never_created",
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 0, self.read_json(self.run_dir / "rollback-status.json"))
+        self.assertNotIn("cleanup-MUST-NOT-RUN", self.order_lines())
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertEqual(status["cleanup_not_needed"], "never_created")
+        self.assertTrue(status["success"])
+
+    def test_rollback_path_cleanup_requires_stop_confirmation(self):
+        order = str(self.run_dir / "order.log")
+        cfg, _ = self.make_hook_config(
+            stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api-fail", "9"]],
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 1)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        lines = self.order_lines()
+        self.assertIn("stop-api-fail", lines)
+        self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
+        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
+        self.assertIn("harnessportd", lines)
+        self.assertIn("terminate", lines)
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertEqual(status["cleanup_skipped_reason"], "stop_not_confirmed")
+        self.assertTrue(any(r.startswith("test_path_cleanup_skipped:") for r in status["residuals"]))
+
+
+class SupervisorClosure1Tests(ClosureBase):
     def test_supervisor_heartbeat_loss_runs_emergency_once_and_does_not_restart(self):
         run_dir = self.base / "supervised-run"
         counter = self.base / "watchdog-start-count.txt"
@@ -1150,6 +1649,181 @@ class SupervisorClosure1Tests(ClosureBase):
         if pid_running(pid):
             os.kill(pid, signal.SIGKILL)
         self.assertIn(pid, [r["pid"] for r in summary["residuals"]])
+
+
+class Closure2SupervisorTests(ClosureBase):
+    def test_supervisor_probe_errors_are_not_observed_stopped(self):
+        import importlib.util
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        spec = importlib.util.spec_from_file_location("t3_supervisor_under_test", SUPERVISOR)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        metrics = self.base / "probe-error-metrics.json"
+        failing = mod.GuestProbe([sys.executable, "-c", "import sys; sys.exit(3)"], 50, 500, metrics, self.run_dir)
+        failing.probe_once()
+        data = self.read_json(metrics)
+        self.assertIs(data["ready"], False)
+        self.assertEqual(data["error"], "probe_exit_3")
+        self.assertNotIn("distro_state", data)
+        state_file = self.base / "probe-stopped-state.json"
+        write_json(state_file, {"ready": False, "distro_state": "stopped", "error": "observed_stopped"})
+        metrics2 = self.base / "probe-stopped-metrics.json"
+        stopped = mod.GuestProbe([sys.executable, str(self.helpers / "probe_helper.py"), "statefile", str(state_file)], 50, 500, metrics2, self.run_dir)
+        stopped.probe_once()
+        data2 = self.read_json(metrics2)
+        self.assertIs(data2["ready"], False)
+        self.assertEqual(data2["distro_state"], "stopped")
+
+    def test_supervisor_requires_read_only_probe_contract(self):
+        run_dir = self.base / "supervised-run"
+        wd_argv = [sys.executable, str(self.helpers / "mock_watchdog.py"), "exit2_unverified", str(self.base / "c.txt"),
+                   str(run_dir / "guard" / "heartbeat.json"), str(run_dir / "guard" / "summary.json")]
+        cfg, run_dir, hb, summ, metrics = self.make_supervisor_config(watchdog_argv=wd_argv, runner_dir=run_dir)
+        raw = json.loads(cfg.read_text(encoding="utf-8"))
+        raw["guest_probe"].pop("read_only", None)
+        cfg.write_text(json.dumps(raw), encoding="utf-8")
+        res = subprocess.run([sys.executable, str(SUPERVISOR), "--f-root", "/mnt/f", "--config", str(cfg)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 16, res.stderr + res.stdout)
+        self.assertIn("guest_probe.read_only must be true", res.stderr)
+
+    def test_supervisor_rejects_matching_exit2_with_unverified_cleanup(self):
+        run_dir = self.base / "supervised-run"
+        counter = self.base / "watchdog-start-count.txt"
+        hb_file = run_dir / "guard" / "heartbeat.json"
+        summary_file = run_dir / "guard" / "summary.json"
+        wd_argv = [sys.executable, str(self.helpers / "mock_watchdog.py"), "exit2_unverified", str(counter), str(hb_file), str(summary_file)]
+        cfg, run_dir, hb, summ, metrics = self.make_supervisor_config(watchdog_argv=wd_argv, runner_dir=run_dir)
+        res = subprocess.run([sys.executable, str(SUPERVISOR), "--f-root", "/mnt/f", "--config", str(cfg)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 16, res.stderr + res.stdout)
+        summary = self.read_json(run_dir / "supervisor-status.json")
+        self.assertFalse(summary["watchdog_cleanup_verified"])
+        self.assertIn("watchdog_abnormal_exit:2", summary["emergency_trigger"])
+        self.assertIn("cleanup_unverified", summary["emergency_trigger"])
+        em = (run_dir / "emergency.log").read_text().splitlines()
+        self.assertEqual(em, ["emergency-stop", "emergency-rollback"])
+        self.assertFalse(summary["restarted_watchdog"])
+
+    def test_full_supervisor_watchdog_runner_hooks_normal_r5_cycle(self):
+        run_dir = self.base / "supervised-run"
+        hook_cfg = self.base / "hook-config.json"
+        stage_cfg = self.base / "stage-config.json"
+        manifest = self.base / "ownership-manifest.json"
+        state_file = self.base / "probe-state.json"
+        history = self.base / "probe-history.log"
+        order = str(self.base / "order.log")
+        wd_hooks = str(self.base / "watchdog-hooks.log")
+        emergency = self.base / "emergency.log"
+        run_id = self.base.name
+        write_json(state_file, {"ready": True, "guest_free_bytes": 8 * 1024 ** 3, "guest_run_bytes": 1000})
+        write_json(manifest, {
+            "schema": "r8a-t3-ownership/v2",
+            "run_id": run_id,
+            "daemon": {"id": "d" * 64, "endpoint": "unix:///run/harnessport-t3/docker.sock"},
+            "container": {"id": "a" * 64, "image_id": "sha256:" + "b" * 64,
+                          "labels": {"harnessport.owner": "core", "harnessport.sandbox": run_id}},
+        })
+        write_json(hook_cfg, {
+            "schema": "r8a-t3-hooks/v1",
+            "run_id": run_id,
+            "run_marker": "e2e-run-marker-" + run_id,
+            "run_dir": str(run_dir),
+            "ownership": {
+                "manifest_path": str(manifest),
+                "verify_command": [sys.executable, str(self.helpers / "verify_owner.py"), str(manifest), "ok"],
+                "verify_timeout_ms": 3000,
+            },
+            "stop": {
+                "api_stop_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api"]],
+                "owned_processes": [], "timeout_ms": 5000,
+            },
+            "rollback": {
+                "preserve_evidence_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
+                "cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-container"]],
+                "test_path_cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-test-path"]],
+                "stop_stages": [{
+                    "name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                    "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]],
+                }],
+                "terminate_commands": [[sys.executable, str(self.helpers / "scenario_helper.py"), "stop-guest", str(state_file), str(history)]],
+                "verify_terminated_commands": [[sys.executable, str(self.helpers / "scenario_helper.py"), "verify-stopped", str(state_file)]],
+                "guest_stop_marker": str(run_dir / "guest-terminal.marker"),
+                "stage_timeout_ms": 3000, "cleanup_timeout_ms": 3000, "terminate_timeout_ms": 3000,
+                "require_stop_confirmation": True,
+            },
+        })
+        write_json(stage_cfg, {
+            "schema": "r8a-t3-stages/v1",
+            "run_id": run_id,
+            "run_dir": str(run_dir),
+            "stages": [
+                {"name": "r2-restart", "argv": [sys.executable, str(self.helpers / "scenario_helper.py"), "r2", str(state_file), str(run_dir / "guest-metrics.json"), str(history)],
+                 "timeout_ms": 10000, "guest_restart_marker": str(run_dir / "guest-restart.marker")},
+                {"name": "r5-stop", "argv": [sys.executable, str(HOOKS), "stop", "--f-root", "/mnt/f", "--config", str(hook_cfg)], "timeout_ms": 10000},
+                {"name": "r5-rollback", "argv": [sys.executable, str(HOOKS), "rollback", "--f-root", "/mnt/f", "--config", str(hook_cfg)], "timeout_ms": 10000},
+            ],
+        })
+        guard_dir = run_dir / "guard"
+        wd_argv = [
+            sys.executable, str(WATCHDOG), "--f-root", "/mnt/f", "--log-dir", str(guard_dir),
+            "--interval-ms", "40", "--max-sample-gap-ms", "400",
+            "--host-free-hard-floor-bytes", "0", "--host-free-reserve-bytes", "0",
+            "--artifact-hard-max-bytes", "50000000", "--artifact-reserve-bytes", "1000000",
+            "--vhdx-growth-hard-max-bytes", "50000000", "--vhdx-reserve-bytes", "1000000",
+            "--vhdx", str(self.vhdx), "--artifact", str(self.artifacts),
+            "--command-json", json.dumps([sys.executable, str(RUNNER), "--f-root", "/mnt/f", "--config", str(stage_cfg)]),
+            "--stop-command-json", json.dumps([sys.executable, str(self.helpers / "order_helper.py"), str(wd_hooks), "watchdog-stop"]),
+            "--rollback-command-json", json.dumps([sys.executable, str(self.helpers / "order_helper.py"), str(wd_hooks), "watchdog-rollback"]),
+            "--stop-timeout-ms", "3000", "--rollback-timeout-ms", "3000", "--child-grace-ms", "150", "--require-hooks",
+            "--guest-metrics-file", str(run_dir / "guest-metrics.json"), "--require-guest-metrics",
+            "--guest-free-hard-floor-bytes", "1073741824", "--guest-free-reserve-bytes", "268435456",
+            "--guest-growth-hard-max-bytes", "600000", "--guest-growth-reserve-bytes", "100000",
+            "--guest-metrics-max-age-ms", "1200", "--guest-ready-grace-ms", "5000",
+            "--guest-restart-marker", str(run_dir / "guest-restart.marker"),
+            "--guest-restart-timeout-ms", "4000", "--guest-restart-max-count", "1",
+            "--run-id", run_id,
+            "--guest-stop-marker", str(run_dir / "guest-terminal.marker"), "--guest-stop-timeout-ms", "5000",
+        ]
+        cfg, run_dir, hb, summ, metrics = self.make_supervisor_config(
+            watchdog_argv=wd_argv, runner_dir=run_dir,
+            probe_argv=[sys.executable, str(self.helpers / "probe_helper.py"), "statefile", str(state_file)],
+            emergency_stop=[sys.executable, str(self.helpers / "order_helper.py"), str(emergency), "emergency-stop"],
+            emergency_rollback=[sys.executable, str(self.helpers / "order_helper.py"), str(emergency), "emergency-rollback"],
+        )
+        res = subprocess.run([sys.executable, str(SUPERVISOR), "--f-root", "/mnt/f", "--config", str(cfg)], capture_output=True, text=True, timeout=40)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}\nsummary={self.read_json(run_dir / 'supervisor-status.json') if (run_dir / 'supervisor-status.json').exists() else None}")
+        sup = self.read_json(run_dir / "supervisor-status.json")
+        self.assertIsNone(sup["emergency_trigger"])
+        self.assertEqual(sup["final_exit_code"], 0)
+        self.assertTrue(sup["watchdog_cleanup_verified"])
+        self.assertEqual(sup["residuals"], [])
+        self.assertFalse(emergency.exists(), "supervisor emergency hooks ran on normal R5 cycle")
+        self.assertFalse(Path(wd_hooks).exists(), "watchdog abort hooks ran/repeated teardown on success")
+        wd_summary = self.read_json(guard_dir / "summary.json")
+        self.assertEqual(wd_summary["final_exit_code"], 0)
+        self.assertEqual(wd_summary["status"], "success")
+        self.assertTrue(wd_summary["cleanup_verified"])
+        self.assertEqual(wd_summary["guest_restart"]["state"], "completed")
+        self.assertEqual(wd_summary["guest_restart"]["count"], 1)
+        self.assertEqual(wd_summary["guest_terminal"]["state"], "verified_stopped")
+        self.assertEqual(wd_summary["guest_terminal"]["count"], 1)
+        self.assertFalse(wd_summary["stop"]["executed"])
+        self.assertEqual(wd_summary["stop"]["skipped_reason"], "success")
+        self.assertFalse(wd_summary["rollback"]["executed"])
+        stage_results = self.read_json(run_dir / "stage-results.json")
+        self.assertTrue(stage_results["success"])
+        self.assertEqual([s["name"] for s in stage_results["stages"]], ["r2-restart", "r5-stop", "r5-rollback"])
+        hook_rollback = self.read_json(run_dir / "rollback-status.json")
+        self.assertTrue(hook_rollback["success"])
+        self.assertFalse(hook_rollback["residuals"])
+        hist = history.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(hist, ["r2-stopped", "r2-ready", "r5-stopped"])
+        # Exact hook order: stop, preserve, container cleanup, path cleanup,
+        # daemon stage, terminate.  No watchdog emergency/repeat teardown.
+        self.assertEqual(Path(order).read_text(encoding="utf-8").splitlines(), [
+            "stop-api", "preserve", "cleanup-container", "cleanup-test-path", "harnessportd",
+        ])
 
 
 if __name__ == "__main__":

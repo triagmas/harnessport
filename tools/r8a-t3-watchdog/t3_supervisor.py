@@ -87,6 +87,8 @@ def load_supervisor_config(config_path: Path, f_root: Path) -> dict[str, Any]:
     if not isinstance(gp, dict):
         raise HookError("guest_probe section missing")
     cfg["guest_probe_argv"] = validate_argv(gp.get("argv"), "guest_probe.argv")
+    if gp.get("read_only") is not True:
+        raise HookError("guest_probe.read_only must be true; the probe must never start/boot a stopped distro or mutate it")
     gp_interval = gp.get("interval_ms", 250)
     gp_timeout = gp.get("timeout_ms", 1000)
     for name, val in (("guest_probe.interval_ms", gp_interval), ("guest_probe.timeout_ms", gp_timeout)):
@@ -187,18 +189,33 @@ class GuestProbe:
             if not isinstance(data, dict) or not isinstance(data.get("ready"), bool):
                 self._write_metrics({"ready": False, "error": "probe_schema_invalid"})
                 return
+            distro_state = data.get("distro_state")
+            if distro_state is not None and distro_state not in ("running", "stopped", "starting", "unknown"):
+                self._write_metrics({"ready": False, "error": "probe_fields_invalid"})
+                return
             if data["ready"]:
                 free = data.get("guest_free_bytes")
                 run_bytes = data.get("guest_run_bytes")
                 if not isinstance(free, int) or isinstance(free, bool) or free < 0 or not isinstance(run_bytes, int) or isinstance(run_bytes, bool) or run_bytes < 0:
                     self._write_metrics({"ready": False, "error": "probe_fields_invalid"})
                     return
+                if distro_state is not None and distro_state != "running":
+                    self._write_metrics({"ready": False, "error": "probe_fields_invalid"})
+                    return
                 payload: dict[str, Any] = {"ready": True, "guest_free_bytes": free, "guest_run_bytes": run_bytes}
                 if isinstance(data.get("guest_used_bytes"), int):
                     payload["guest_used_bytes"] = int(data["guest_used_bytes"])
+                if distro_state is not None:
+                    payload["distro_state"] = distro_state
                 self._write_metrics(payload)
             else:
-                self._write_metrics({"ready": False, "error": str(data.get("error", "probe_not_ready"))})
+                payload = {"ready": False, "error": str(data.get("error", "probe_not_ready"))}
+                # Only an explicit probe-reported stopped state may authorize the
+                # R5 terminal transition.  Timeouts/nonzero/parse errors and
+                # arbitrary ready=false errors never carry distro_state.
+                if distro_state is not None:
+                    payload["distro_state"] = distro_state
+                self._write_metrics(payload)
         except Exception as exc:
             self._write_metrics({"ready": False, "error": f"probe_error:{type(exc).__name__}:{exc}"})
         finally:
@@ -240,6 +257,22 @@ class GuestProbe:
                     pass
         if self._thread is not None:
             self._thread.join(timeout=timeout)
+
+
+def cleanup_summary_verified(summary: Optional[dict[str, Any]]) -> tuple[bool, Optional[str]]:
+    if not isinstance(summary, dict):
+        return False, "summary_missing"
+    if summary.get("cleanup_verified") is not True:
+        return False, "cleanup_not_verified"
+    stop = summary.get("stop")
+    rollback = summary.get("rollback")
+    if not isinstance(stop, dict) or stop.get("success") is not True:
+        return False, "stop_not_verified"
+    if not isinstance(rollback, dict) or rollback.get("success") is not True:
+        return False, "rollback_not_verified"
+    if summary.get("stop_failed") or summary.get("rollback_failed"):
+        return False, "cleanup_failed_flags"
+    return True, None
 
 
 def run_supervisor(args: argparse.Namespace) -> int:
@@ -358,12 +391,16 @@ def run_supervisor(args: argparse.Namespace) -> int:
         watchdog_summary = wd_summary if isinstance(wd_summary, dict) else None
         if emergency_trigger is None:
             abnormal = watchdog_rc is None or watchdog_rc in (fw.EXIT_STOP_FAILED, fw.EXIT_ROLLBACK_FAILED)
+            cleanup_verified, cleanup_reason = cleanup_summary_verified(watchdog_summary)
             if watchdog_summary is None or watchdog_summary.get("final_exit_code") != watchdog_rc:
+                abnormal = True
+                cleanup_reason = cleanup_reason or "summary_exit_mismatch"
+            elif not cleanup_verified:
                 abnormal = True
             if watchdog_summary and (watchdog_summary.get("stop_failed") or watchdog_summary.get("rollback_failed")):
                 abnormal = True
             if abnormal:
-                emergency_trigger = f"watchdog_abnormal_exit:{watchdog_rc}"
+                emergency_trigger = f"watchdog_abnormal_exit:{watchdog_rc}" + (f":cleanup_unverified:{cleanup_reason}" if cleanup_reason else "")
 
         if emergency_trigger is not None:
             safe_dir = supervisor_dir
@@ -400,6 +437,7 @@ def run_supervisor(args: argparse.Namespace) -> int:
             "watchdog_exit_code": watchdog_rc,
             "watchdog_summary_present": watchdog_summary is not None,
             "watchdog_final_exit_code": watchdog_summary.get("final_exit_code") if watchdog_summary else None,
+            "watchdog_cleanup_verified": cleanup_summary_verified(watchdog_summary)[0],
             "heartbeat_monitoring": heartbeat_state,
             "emergency_trigger": emergency_trigger,
             "emergency": emergency_results,
