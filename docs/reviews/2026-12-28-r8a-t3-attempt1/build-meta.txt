@@ -1,0 +1,8 @@
+build_rc=0
+build_sha=2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1
+worktree_add_rc=0
+-rwxrwxrwx 2 triag triag 8593376 Dec 24 17:45 /mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/target/release/harnessportd
+40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff  /mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/target/release/harnessportd
+df_f_after_build:
+Filesystem        1B-blocks         Used   Available Use% Mounted on
+F:\            960178941952 918300659712 41878282240  96% /mnt/f

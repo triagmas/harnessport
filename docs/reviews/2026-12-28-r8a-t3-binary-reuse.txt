@@ -1,0 +1,27 @@
+binary_reuse_check_utc=2026-12-28T02:31:54Z
+build_sha_expected=2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1
+worktree_head=2e04a626d5c6b37a19ff21b67da1fa27cf1fbaf1
+worktree_status_porcelain_bytes=0
+worktree_status_porcelain=
+worktree_tree=eabf0522f02e3162bb9adb54875db0d90e3ac01e
+commit_tree=eabf0522f02e3162bb9adb54875db0d90e3ac01e
+worktree_diff_vs_build_sha=empty_rc0
+binary=/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/target/release/harnessportd
+binary_size_bytes=8593376 binary_mtime=2026-12-24 17:45:18.295615100 +1000 binary_nlink=2
+binary_sha256_worktree=40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff
+binary_sha256_logdir_copy=40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff
+binary_sha256_recorded=40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff
+worktree_vs_logdir_copy=byte_identical
+c78b2edff0b2a8fc7217619572e8eac137bc98a20f53ca7c4e982137b8371083  /mnt/f/_tmp/r8a-t3-docker-2026-12-24-01/binary-sha.txt
+88ceb3072ca7d93b58b7c715845bf551abb0799f1d52f786806f997cedb3aa1f  /mnt/f/_tmp/r8a-t3-docker-2026-12-24-01/build-meta.txt
+2eede01dc0d6df1fc1779f16f109ab34113bc79777890175c0e86e3fc5049277  /mnt/f/_tmp/r8a-t3-docker-2026-12-24-01/build-release.log
+build_release_tail:
+   Compiling harnessport-runtimes v0.1.0 (/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/crates/harnessport-runtimes)
+   Compiling rusqlite v0.37.0
+   Compiling harnessport-registry v0.1.0 (/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/crates/harnessport-registry)
+   Compiling harnessport-core v0.1.0 (/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/crates/harnessport-core)
+   Compiling harnessportd v0.1.0 (/mnt/f/_Project/DSH WSL/.dsh-worktrees/worktree/impl/r8a-t3-build-2e04a62/crates/harnessportd)
+    Finished `release` profile [optimized] target(s) in 47.64s
+binary_contains_build_sha_string=0
+reuse_decision=REUSE_EXISTING_BINARY_WITHOUT_REBUILD_IF_PREFLIGHT_RECHECKS_MATCH
+reuse_conditions=worktree HEAD==BUILD_SHA; worktree clean/tree equal; binary sha256==40c53b8faaa3e882ecf5918bc3ff96a0ef7e903e317bbbc2f482ad792fc30cff and size 8593376; log-dir copy and binary-sha.txt agree; no cargo invocation made in T3a

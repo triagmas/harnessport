@@ -1,0 +1,13 @@
+test_cancellation_stops_processes_and_runs_rollback (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_cancellation_stops_processes_and_runs_rollback) ... ok
+test_child_failure_runs_cleanup_and_rolls_back (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_child_failure_runs_cleanup_and_rolls_back) ... ok
+test_monitoring_loss_fails_closed_and_stops_processes (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_monitoring_loss_fails_closed_and_stops_processes) ... ok
+test_rollback_failure_is_visible_in_final_exit_code (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_rollback_failure_is_visible_in_final_exit_code) ... ok
+test_success_does_not_invoke_abort_hooks (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_success_does_not_invoke_abort_hooks) ... ok
+test_threshold_reserve_aborts_stops_actual_processes_and_preserves_evidence (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_threshold_reserve_aborts_stops_actual_processes_and_preserves_evidence) ... ok
+test_unit_interval_limit_and_reserve_math (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_unit_interval_limit_and_reserve_math) ... ok
+test_vhdx_growth_threshold_aborts_before_hard_max (tools.r8a-t3-watchdog.test_f_only_watchdog.WatchdogTests.test_vhdx_growth_threshold_aborts_before_hard_max) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 2.906s
+
+OK

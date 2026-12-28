@@ -1,0 +1,70 @@
+=== services ===
+inactive
+docker_service_active_rc=0
+disabled
+docker_service_enabled_rc=0
+inactive
+docker_socket_active_rc=0
+disabled
+docker_socket_enabled_rc=0
+active
+containerd_active_rc=0
+enabled
+containerd_enabled_rc=0
+inactive
+podman_service_active_rc=0
+disabled
+podman_service_enabled_rc=0
+inactive
+podman_socket_active_rc=0
+disabled
+podman_socket_enabled_rc=0
+=== processes ===
+dockerd_pgrep_rc=0
+263 /usr/bin/containerd
+containerd_pgrep_rc=0
+harnessportd_pgrep_rc=0
+podman_pgrep_rc=0
+=== isolation presence ===
+drwxrwxrwx 1 root root 4096 Dec 23 20:17 /mnt/c
+drwxrwxrwx 1 root root  512 Dec 19 23:57 /mnt/d
+drwxrwxrwx 1 root root  512 Dec 19 23:57 /mnt/e
+drwxrwxrwx 1 root root  512 Dec 19 23:57 /mnt/f
+drwxrwxrwx 1 root root 4096 Dec 19 23:57 /mnt/g
+drwxrwxrwx 1 root root 4096 Dec 19 23:57 /mnt/h
+drwxrwxrwx 1 root root 4096 Dec 20 23:39 /mnt/i
+ls: cannot access '/proc/sys/fs/binfmt_misc/WSLInterop-late': No such file or directory
+-rw-r--r-- 1 root root 0 Dec 24 07:36 /proc/sys/fs/binfmt_misc/WSLInterop
+drwxr-xr-x 2 root root 100 Dec 24 17:47 /run/WSL
+total 0
+lrwxrwxrwx 1 root root 18 Dec 24 17:47 1_interop -> /run/WSL/2_interop
+srwxrwxrwx 1 root root  0 Dec 24 17:47 2_interop
+srwxrwxrwx 1 root root  0 Dec 24 17:47 418_interop
+ls: cannot access '/var/run/docker.sock': No such file or directory
+ls: cannot access '/run/docker.sock': No such file or directory
+ls: cannot access '/run/podman/podman.sock': No such file or directory
+=== docker data root ===
+drwx--x--- 10 root root 4096 Dec 23 14:28 /var/lib/docker
+-rw------- 1 root root   36 Dec 23 14:26 /var/lib/docker/engine-id
+
+/var/lib/docker/containers:
+total 0
+=== t3 paths ===
+ls: cannot access '/var/lib/harnessport': No such file or directory
+ls: cannot access '/var/lib/harnessport/t3': No such file or directory
+ls: cannot access '/var/lib/harnessport/t3-workspace': No such file or directory
+=== mounts markers ===
+/mnt/wsl tmpfs
+/usr/lib/wsl/drivers 9p
+/mnt/wslg tmpfs
+/mnt/wslg/distro ext4
+/mnt/wslg/versions.txt overlay
+/mnt/wslg/doc overlay
+/mnt/c 9p
+/mnt/d 9p
+/mnt/e 9p
+/mnt/f 9p
+/mnt/g 9p
+/mnt/h 9p
+/mnt/i 9p
+/mnt/wslg/run/user/0 tmpfs

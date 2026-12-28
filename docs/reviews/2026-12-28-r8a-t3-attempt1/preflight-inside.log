@@ -1,0 +1,350 @@
+=== identity ===
+PRETTY_NAME="Ubuntu 24.04 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+Linux SeibonPC 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+uid=0(root) gid=0(root) groups=0(root)
+=== wsl.conf ===
+[boot]
+systemd=true
+=== mounts ===
+/usr/lib/modules/6.18.58.1-microsoft-standard-WSL2 overlay none rw,nosuid,nodev,noatime,lowerdir=/modules/6.18.58.1-microsoft-standard-WSL2/modules,upperdir=/lib/modules/6.18.58.1-microsoft-standard-WSL2/rw/upper,workdir=/lib/modules/6.18.58.1-microsoft-standard-WSL2/rw/work,uuid=on
+/usr/src/linux-headers-6.18.58.1-microsoft-standard-WSL2 ext4 /dev/sdb[/6.18.58.1-microsoft-standard-WSL2/linux-headers] ro,relatime
+/mnt/wsl tmpfs none rw,relatime
+/usr/lib/wsl/drivers 9p drivers ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8
+/ ext4 /dev/sde rw,relatime,discard,errors=remount-ro,data=ordered
+/mnt/wslg tmpfs none rw,relatime
+/mnt/wslg/distro ext4 /dev/sde ro,relatime,discard,errors=remount-ro,data=ordered
+/usr/lib/wsl/lib overlay none rw,nosuid,nodev,noatime,lowerdir=/gpu_lib_packaged:/gpu_lib_inbox,upperdir=/gpu_lib/rw/upper,workdir=/gpu_lib/rw/work,uuid=on
+/init rootfs rootfs[/init] ro,size=10235836k,nr_inodes=2558959
+/dev devtmpfs none rw,nosuid,relatime,size=10235836k,nr_inodes=2558959,mode=755
+/sys sysfs sysfs rw,nosuid,nodev,noexec,noatime
+/proc proc proc rw,nosuid,nodev,noexec,noatime
+/dev/pts devpts devpts rw,nosuid,noexec,noatime,gid=5,mode=620,ptmxmode=000
+/run tmpfs none rw,nosuid,nodev,mode=755
+/run/lock tmpfs none rw,nosuid,nodev,noexec,noatime
+/run/shm tmpfs none rw,nosuid,nodev,noatime
+/dev/shm tmpfs none rw,nosuid,nodev,noatime
+/run/user tmpfs none rw,nosuid,nodev,noexec,noatime,mode=755
+/proc/sys/fs/binfmt_misc binfmt_misc binfmt_misc rw,relatime
+/sys/fs/cgroup cgroup2 cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate
+/mnt/wslg/versions.txt overlay none[/etc/versions.txt] rw,relatime,lowerdir=/systemvhd,upperdir=/system/rw/upper,workdir=/system/rw/work,uuid=on
+/mnt/wslg/doc overlay none[/usr/share/doc] rw,relatime,lowerdir=/systemvhd,upperdir=/system/rw/upper,workdir=/system/rw/work,uuid=on
+/tmp/.X11-unix tmpfs none[/.X11-unix] ro,relatime
+/mnt/c 9p C:\x5c rw,noatime,aname=drvfs;path=C:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/d 9p D:\x5c rw,noatime,aname=drvfs;path=D:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/e 9p E:\x5c rw,noatime,aname=drvfs;path=E:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/f 9p F:\x5c rw,noatime,aname=drvfs;path=F:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/g 9p G:\x5c rw,noatime,aname=drvfs;path=G:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/h 9p H:\x5c rw,noatime,aname=drvfs;path=H:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/mnt/i 9p I:\x5c rw,noatime,aname=drvfs;path=I:\x5c;uid=0;gid=0;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6
+/run/user tmpfs none[/run/user] rw,relatime
+/proc/sys/fs/binfmt_misc/status tmpfs none[/wsl/binfmt-status-lock] rw,nosuid,nodev,mode=755
+/dev/hugepages hugetlbfs hugetlbfs rw,nosuid,nodev,relatime,pagesize=2M
+/dev/mqueue mqueue mqueue rw,nosuid,nodev,noexec,relatime
+/sys/kernel/debug debugfs debugfs rw,nosuid,nodev,noexec,relatime
+/sys/kernel/tracing tracefs tracefs rw,nosuid,nodev,noexec,relatime
+/sys/fs/fuse/connections fusectl fusectl rw,nosuid,nodev,noexec,relatime
+/sys/kernel/config configfs configfs rw,nosuid,nodev,noexec,relatime
+/run/user/0 tmpfs tmpfs rw,nosuid,nodev,relatime,size=2048188k,nr_inodes=512047,mode=700
+/mnt/wslg/run/user/0 tmpfs tmpfs rw,nosuid,nodev,relatime,size=2048188k,nr_inodes=512047,mode=700
+=== forbidden paths ===
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT 
+ABSENT_GLOB 
+ABSENT_GLOB 
+=== binfmt ===
+total 4
+drwxr-xr-x 2 root root 0 Dec 24 07:36 .
+dr-xr-xr-x 1 root root 0 Dec 24 17:46 ..
+-rw-r--r-- 1 root root 0 Dec 24 07:36 WSLInterop
+-rw-r--r-- 1 root root 0 Dec 24 07:36 python3.14
+--w------- 1 root root 0 Dec 24 07:36 register
+-rw-r--r-- 1 root root 8 Dec 24 17:46 status
+ABSENT 
+ABSENT 
+=== sessions/processes ===
+UID          PID    PPID  C STIME TTY          TIME CMD
+root           1       0  8 17:46 ?        00:00:00 /sbin/init
+root           2       1  0 17:46 hvc0     00:00:00 /init
+root           3       2  0 17:46 hvc0     00:00:00 init-watcher
+root          13       2  0 17:46 hvc0     00:00:00 plan9 --control-socket 7 --log-level 4 --server-fd 8 --pipe-fd 10 --log-truncate
+root          71       1  2 17:46 ?        00:00:00 /usr/lib/systemd/systemd-journald
+root         106       1  2 17:46 ?        00:00:00 /usr/lib/systemd/systemd-udevd
+root         116     106  0 17:46 ?        00:00:00 (udev-worker)
+root         117     106  0 17:46 ?        00:00:00 (udev-worker)
+root         118     106  0 17:46 ?        00:00:00 (udev-worker)
+root         119     106  0 17:46 ?        00:00:00 (udev-worker)
+root         120     106  0 17:46 ?        00:00:00 (udev-worker)
+root         121     106  0 17:46 ?        00:00:00 (udev-worker)
+root         122     106  0 17:46 ?        00:00:00 (udev-worker)
+root         123     106  0 17:46 ?        00:00:00 (udev-worker)
+root         124     106  0 17:46 ?        00:00:00 (udev-worker)
+root         125     106  0 17:46 ?        00:00:00 (udev-worker)
+root         126     106  0 17:46 ?        00:00:00 (udev-worker)
+root         128     106  0 17:46 ?        00:00:00 (udev-worker)
+root         129     106  0 17:46 ?        00:00:00 (udev-worker)
+root         130     106  0 17:46 ?        00:00:00 (udev-worker)
+systemd+     131       1  2 17:46 ?        00:00:00 /usr/lib/systemd/systemd-resolved
+root         132     106  0 17:46 ?        00:00:00 (udev-worker)
+root         133     106  0 17:46 ?        00:00:00 (udev-worker)
+root         134     106  0 17:46 ?        00:00:00 (udev-worker)
+root         135     106  0 17:46 ?        00:00:00 (udev-worker)
+systemd+     136       1  1 17:46 ?        00:00:00 /usr/lib/systemd/systemd-timesyncd
+root         138     106  0 17:46 ?        00:00:00 (udev-worker)
+root         149     106  0 17:46 ?        00:00:00 (udev-worker)
+root         150     106  0 17:46 ?        00:00:00 (udev-worker)
+root         152     106  0 17:46 ?        00:00:00 (udev-worker)
+root         154     106  0 17:46 ?        00:00:00 (udev-worker)
+root         158     106  0 17:46 ?        00:00:00 (udev-worker)
+root         159     106  0 17:46 ?        00:00:00 (udev-worker)
+root         161     106  0 17:46 ?        00:00:00 (udev-worker)
+root         162     106  0 17:46 ?        00:00:00 (udev-worker)
+root         163     106  0 17:46 ?        00:00:00 (udev-worker)
+root         164     106  0 17:46 ?        00:00:00 (udev-worker)
+root         166     106  0 17:46 ?        00:00:00 (udev-worker)
+root         167     106  0 17:46 ?        00:00:00 (udev-worker)
+root         168     106  0 17:46 ?        00:00:00 (udev-worker)
+root         209       1  1 17:46 ?        00:00:00 /usr/lib/systemd/systemd-logind
+root         211       1  0 17:46 ?        00:00:00 /usr/sbin/cron -f -P
+message+     212       1  0 17:46 ?        00:00:00 @dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only
+root         227       1  3 17:46 ?        00:00:00 /usr/lib/snapd/snapd
+root         229       1  1 17:46 ?        00:00:00 /usr/libexec/wsl-pro-service -vv
+syslog       244       1  1 17:46 ?        00:00:00 /usr/sbin/rsyslogd -n -iNONE
+root         252       1  2 17:46 ?        00:00:00 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal
+root         348       1  3 17:46 ?        00:00:00 /usr/bin/containerd
+root         399       1  1 17:46 ?        00:00:00 /usr/lib/systemd/systemd-timedated
+root         473       1  0 17:46 tty1     00:00:00 /sbin/agetty -o -p -- \u --noclear - linux
+root         482       2  0 17:46 ?        00:00:00 /init
+root         483     482  0 17:46 ?        00:00:00 /init
+root         484     483  3 17:46 pts/0    00:00:00 sh -lc  set +e echo "=== identity ===" cat /etc/os-release; uname -a; id echo "=== wsl.conf ===" if [ -e /etc/wsl.conf ]; then cat /etc/wsl.conf; else echo WSL_CONF_ABSENT; fi echo "=== mounts ===" findmnt -rn -o TARGET,FSTYPE,SOURCE,OPTIONS echo "=== forbidden paths ===" for p in /mnt/c /mnt/f /mnt/wsl /mnt/wslg /run/WSL /var/run/docker.sock /run/docker.sock /run/podman/podman.sock; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done for p in /run/user/*/podman/podman.sock /run/user/*/docker.sock; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT_GLOB "; fi; done echo "=== binfmt ===" ls -la /proc/sys/fs/binfmt_misc 2>&1 for p in /proc/sys/fs/binfmt_misc/WSLInterop /proc/sys/fs/binfmt_misc/WSLInterop-late; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done echo "=== sessions/processes ===" ps -ef echo "=== sockets ===" ss -lx 2>&1; echo "---"; ss -ltnup 2>&1 echo "=== processes runtime ===" pgrep -af "dockerd|containerd|podman|conmon" 2>&1; echo pgrep_rc=0 echo "=== services ===" for u in docker.service docker.socket podman.service podman.socket; do echo " active=Too few arguments. enabled=Too few arguments."; done echo "=== docker unit ===" systemctl cat docker.service 2>&1 echo "=== docker config ===" if [ -e /etc/docker/daemon.json ]; then cat /etc/docker/daemon.json; else echo DOCKER_DAEMON_JSON_ABSENT; fi echo "=== data root ===" ls -ld /var/lib/docker 2>&1; readlink -f /var/lib/docker 2>&1; findmnt -T /var/lib/docker -o TARGET,FSTYPE,SOURCE,OPTIONS 2>&1 || true echo "=== data root inventory ===" find /var/lib/docker -maxdepth 2 -mindepth 1 -printf "%P\n" 2>&1 | head -50 echo "=== podman data ===" ls -ld /var/lib/containers 2>&1 || true echo "=== test paths ===" for p in /var/lib/harnessport /var/lib/harnessport/t3 /var/lib/harnessport/t3-workspace; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done echo "=== disk ===" df -B1 /; df -B1 /var/lib/docker 2>&1 || true 
+root         485       2  0 17:46 pts/1    00:00:00 /bin/login -f
+root         519       1 78 17:46 pts/1    00:00:00 /usr/bin/python3 /usr/lib/ubuntu-release-upgrader/check-new-release -q
+root         523       1 14 17:46 ?        00:00:00 /usr/lib/systemd/systemd --user
+root         524     523  0 17:46 ?        00:00:00 (sd-pam)
+root         561     485  0 17:46 pts/1    00:00:00 -bash
+root         634     484  0 17:46 pts/0    00:00:00 ps -ef
+=== sockets ===
+Netid State  Recv-Q Send-Q                                   Local Address:Port   Peer Address:PortProcess
+u_str LISTEN 0      4096                              /run/WSL/483_interop 519006            * 0          
+u_str LISTEN 0      255                /tmp/dotnet-diagnostic-6-425-socket 9709              * 0          
+u_str LISTEN 0      4096                                /run/WSL/1_interop 516437            * 0          
+u_str LISTEN 0      4096                                /run/WSL/1_interop 2096              * 0          
+u_seq LISTEN 0      1                         /mnt/wslg/weston-notify.sock 509937            * 0          
+u_seq LISTEN 0      1                         /mnt/wslg/weston-notify.sock 2109              * 0          
+u_str LISTEN 0      4096                                /run/WSL/2_interop 522256            * 0          
+u_str LISTEN 0      4096                       /run/dbus/system_bus_socket 511397            * 0          
+u_str LISTEN 0      4096                              /run/WSL/598_interop 14558             * 0          
+u_str LISTEN 0      4096                       /run/dbus/system_bus_socket 3420              * 0          
+u_str LISTEN 0      4096                                /run/WSL/2_interop 5391              * 0          
+u_str LISTEN 0      128                    /mnt/wslg/runtime-dir/wayland-0 517455            * 0          
+u_str LISTEN 0      128                    /mnt/wslg/runtime-dir/wayland-0 1221              * 0          
+u_str LISTEN 0      1                                    /tmp/.X11-unix/X0 517458            * 0          
+u_str LISTEN 0      1                                    /tmp/.X11-unix/X0 1224              * 0          
+u_str LISTEN 0      5                   /mnt/wslg/runtime-dir/pulse/native 519410            * 0          
+u_str LISTEN 0      5                                /mnt/wslg/PulseServer 519471            * 0          
+u_str LISTEN 0      5                   /mnt/wslg/runtime-dir/pulse/native 12837             * 0          
+u_str LISTEN 0      100                      /mnt/wslg/PulseAudioRDPSource 517624            * 0          
+u_str LISTEN 0      5                                /mnt/wslg/PulseServer 9790              * 0          
+u_dgr UNCONN 0      0                        /run/user/1000/systemd/notify 2532              * 0          
+u_str LISTEN 0      100                      /mnt/wslg/PulseAudioRDPSource 2679              * 0          
+u_str LISTEN 0      4096                    /run/user/1000/systemd/private 2539              * 0          
+u_str LISTEN 0      100                        /mnt/wslg/PulseAudioRDPSink 517636            * 0          
+u_str LISTEN 0      4096         /run/user/1000/systemd/io.systemd.Manager 2541              * 0          
+u_str LISTEN 0      100                        /mnt/wslg/PulseAudioRDPSink 3447              * 0          
+u_str LISTEN 0      4096                                /run/user/1000/bus 8452              * 0          
+u_dgr UNCONN 0      0                         /var/run/chrony/chronyd.sock 4233              * 0          
+u_dgr UNCONN 0      0                           /run/user/0/systemd/notify 507750            * 0          
+u_str LISTEN 0      4096                       /run/user/0/systemd/private 507753            * 0          
+u_str LISTEN 0      4096                    /run/user/1000/gnupg/S.dirmngr 8453              * 0          
+u_str LISTEN 0      4096                                   /run/user/0/bus 507761            * 0          
+u_str LISTEN 0      4096          /run/user/1000/gnupg/S.gpg-agent.browser 8454              * 0          
+u_str LISTEN 0      4096            /run/user/1000/gnupg/S.gpg-agent.extra 8455              * 0          
+u_str LISTEN 0      4096              /run/user/1000/gnupg/S.gpg-agent.ssh 8456              * 0          
+u_str LISTEN 0      4096                       /run/user/0/gnupg/S.dirmngr 507762            * 0          
+u_str LISTEN 0      4096             /run/user/0/gnupg/S.gpg-agent.browser 507764            * 0          
+u_str LISTEN 0      4096                  /run/user/1000/gnupg/S.gpg-agent 8457              * 0          
+u_str LISTEN 0      4096               /run/user/0/gnupg/S.gpg-agent.extra 507766            * 0          
+u_str LISTEN 0      4096                    /run/user/1000/gnupg/S.keyboxd 8458              * 0          
+u_str LISTEN 0      4096                     /run/user/0/gnupg/S.gpg-agent 507768            * 0          
+u_str LISTEN 0      4096                  /run/user/1000/pk-debconf-socket 8459              * 0          
+u_str LISTEN 0      4096                       /run/user/0/gnupg/S.keyboxd 507770            * 0          
+u_str LISTEN 0      4096         /run/user/1000/snapd-session-agent.socket 8460              * 0          
+u_str LISTEN 0      4096                     /run/user/0/pk-debconf-socket 507772            * 0          
+u_str LISTEN 0      4096                      /run/user/1000/openssh_agent 8461              * 0          
+u_str LISTEN 0      4096            /run/user/0/snapd-session-agent.socket 507774            * 0          
+u_str LISTEN 0      4096     /run/user/1000/systemd/io.systemd.AskPassword 8462              * 0          
+u_str LISTEN 0      4096                 /run/user/0/gnupg/S.gpg-agent.ssh 507785            * 0          
+u_str LISTEN 0      4096                              /tmp/dbus-lHQIFDIv4d 509948            * 0          
+u_str LISTEN 0      4096                              /run/systemd/private 1233              * 0          
+u_str LISTEN 0      4096                   /run/polkit/agent-helper.socket 16447             * 0          
+u_str LISTEN 0      4096                              /tmp/dbus-O0tQgN3jnm 4827              * 0          
+u_str LISTEN 0      4096        /run/systemd/userdb/io.systemd.DynamicUser 1234              * 0          
+u_str LISTEN 0      4096                /run/systemd/io.systemd.ManagedOOM 1235              * 0          
+u_str LISTEN 0      4096                              /run/systemd/private 516512            * 0          
+u_str LISTEN 0      4096                   /run/systemd/io.systemd.Manager 1236              * 0          
+u_str LISTEN 0      4096                                 /run/snapd.socket 12478             * 0          
+u_str LISTEN 0      4096        /run/systemd/userdb/io.systemd.DynamicUser 516516            * 0          
+u_str LISTEN 0      4096                /run/systemd/io.systemd.ManagedOOM 516518            * 0          
+u_dgr UNCONN 0      0                          /run/systemd/journal/syslog 1242              * 0          
+u_str LISTEN 0      4096               /run/systemd/io.systemd.AskPassword 1243              * 0          
+u_str LISTEN 0      4096               /run/systemd/io.systemd.Credentials 1244              * 0          
+u_dgr UNCONN 0      0                          /run/systemd/journal/syslog 516528            * 0          
+u_str LISTEN 0      4096              /run/systemd/io.systemd.FactoryReset 1245              * 0          
+u_str LISTEN 0      4096                            /run/snapd-snap.socket 11333             * 0          
+u_str LISTEN 0      4096                       /run/systemd/journal/stdout 1248              * 0          
+u_str LISTEN 0      4096                       /run/systemd/journal/stdout 516534            * 0          
+u_str LISTEN 0      4096               /run/systemd/io.systemd.MuteConsole 1249              * 0          
+u_seq LISTEN 0      4096                                 /run/udev/control 516537            * 0          
+u_str LISTEN 0      4096   /run/systemd/resolve/io.systemd.Resolve.Monitor 1250              * 0          
+u_str LISTEN 0      4096           /run/systemd/resolve/io.systemd.Resolve 1251              * 0          
+u_seq LISTEN 0      4096                                 /run/udev/control 1252              * 0          
+u_str LISTEN 0      4096                         /run/udev/io.systemd.Udev 1254              * 0          
+u_str LISTEN 0      4096                  /run/systemd/io.systemd.Hostname 15507             * 0          
+u_str LISTEN 0      4096                     /run/systemd/io.systemd.Login 9533              * 0          
+u_str LISTEN 0      4096           /run/systemd/journal/io.systemd.journal 511433            * 0          
+u_str LISTEN 0      4096           /run/systemd/journal/io.systemd.journal 10301             * 0          
+u_str LISTEN 0      4096           /run/systemd/resolve/io.systemd.Resolve 524444            * 0          
+u_str LISTEN 0      4096   /run/systemd/resolve/io.systemd.Resolve.Monitor 515643            * 0          
+u_str LISTEN 0      5                                   /run/apport.socket 518767            * 0          
+u_str LISTEN 0      4096                       /run/dbus/system_bus_socket 518770            * 0          
+u_str LISTEN 0      4096                                 /run/snapd.socket 518772            * 0          
+u_str LISTEN 0      4096                            /run/snapd-snap.socket 518773            * 0          
+u_str LISTEN 0      4096                                /run/uuidd/request 518775            * 0          
+u_str LISTEN 0      4096                    /run/systemd/io.systemd.sysext 517555            * 0          
+u_str LISTEN 0      4096                    /run/systemd/io.systemd.sysext 15418             * 0          
+u_dgr UNCONN 0      0                             /run/chrony/chronyd.sock 8415              * 0          
+u_str LISTEN 0      5                                   /run/apport.socket 16431             * 0          
+u_str LISTEN 0      4096             /run/containerd/containerd.sock.ttrpc 511720            * 0          
+u_str LISTEN 0      4096                             /var/run/nri/nri.sock 514046            * 0          
+u_str LISTEN 0      4096                   /run/containerd/containerd.sock 514882            * 0          
+u_str LISTEN 0      4096                       /run/dbus/system_bus_socket 16433             * 0          
+u_dgr UNCONN 0      0                                 @4470565492740639465 5410              * 0          
+---
+Netid State  Recv-Q Send-Q  Local Address:Port  Peer Address:PortProcess                              
+udp   UNCONN 0      0          127.0.0.54:53         0.0.0.0:*                                        
+udp   UNCONN 0      0       127.0.0.53%lo:53         0.0.0.0:*                                        
+udp   UNCONN 0      0      10.255.255.254:53         0.0.0.0:*                                        
+udp   UNCONN 0      0           127.0.0.1:323        0.0.0.0:*                                        
+udp   UNCONN 0      0           127.0.0.1:323        0.0.0.0:*                                        
+udp   UNCONN 0      0               [::1]:323           [::]:*                                        
+udp   UNCONN 0      0               [::1]:323           [::]:*                                        
+tcp   LISTEN 0      4096        127.0.0.1:45733      0.0.0.0:*    users:(("containerd",pid=348,fd=12))
+tcp   LISTEN 0      4096       127.0.0.54:53         0.0.0.0:*                                        
+tcp   LISTEN 0      128         127.0.0.1:18080      0.0.0.0:*                                        
+tcp   LISTEN 0      128         127.0.0.1:18318      0.0.0.0:*                                        
+tcp   LISTEN 0      128         127.0.0.1:18317      0.0.0.0:*                                        
+tcp   LISTEN 0      1000   10.255.255.254:53         0.0.0.0:*                                        
+tcp   LISTEN 0      511         127.0.0.1:3080       0.0.0.0:*                                        
+tcp   LISTEN 0      4096    127.0.0.53%lo:53         0.0.0.0:*                                        
+=== processes runtime ===
+348 /usr/bin/containerd
+484 sh -lc  set +e echo "=== identity ===" cat /etc/os-release; uname -a; id echo "=== wsl.conf ===" if [ -e /etc/wsl.conf ]; then cat /etc/wsl.conf; else echo WSL_CONF_ABSENT; fi echo "=== mounts ===" findmnt -rn -o TARGET,FSTYPE,SOURCE,OPTIONS echo "=== forbidden paths ===" for p in /mnt/c /mnt/f /mnt/wsl /mnt/wslg /run/WSL /var/run/docker.sock /run/docker.sock /run/podman/podman.sock; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done for p in /run/user/*/podman/podman.sock /run/user/*/docker.sock; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT_GLOB "; fi; done echo "=== binfmt ===" ls -la /proc/sys/fs/binfmt_misc 2>&1 for p in /proc/sys/fs/binfmt_misc/WSLInterop /proc/sys/fs/binfmt_misc/WSLInterop-late; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done echo "=== sessions/processes ===" ps -ef echo "=== sockets ===" ss -lx 2>&1; echo "---"; ss -ltnup 2>&1 echo "=== processes runtime ===" pgrep -af "dockerd|containerd|podman|conmon" 2>&1; echo pgrep_rc=0 echo "=== services ===" for u in docker.service docker.socket podman.service podman.socket; do echo " active=Too few arguments. enabled=Too few arguments."; done echo "=== docker unit ===" systemctl cat docker.service 2>&1 echo "=== docker config ===" if [ -e /etc/docker/daemon.json ]; then cat /etc/docker/daemon.json; else echo DOCKER_DAEMON_JSON_ABSENT; fi echo "=== data root ===" ls -ld /var/lib/docker 2>&1; readlink -f /var/lib/docker 2>&1; findmnt -T /var/lib/docker -o TARGET,FSTYPE,SOURCE,OPTIONS 2>&1 || true echo "=== data root inventory ===" find /var/lib/docker -maxdepth 2 -mindepth 1 -printf "%P\n" 2>&1 | head -50 echo "=== podman data ===" ls -ld /var/lib/containers 2>&1 || true echo "=== test paths ===" for p in /var/lib/harnessport /var/lib/harnessport/t3 /var/lib/harnessport/t3-workspace; do if [ -e "" ]; then echo "PRESENT "; else echo "ABSENT "; fi; done echo "=== disk ===" df -B1 /; df -B1 /var/lib/docker 2>&1 || true 
+pgrep_rc=0
+=== services ===
+ active=Too few arguments. enabled=Too few arguments.
+ active=Too few arguments. enabled=Too few arguments.
+ active=Too few arguments. enabled=Too few arguments.
+ active=Too few arguments. enabled=Too few arguments.
+=== docker unit ===
+# /usr/lib/systemd/system/docker.service
+[Unit]
+Description=Docker Application Container Engine
+Documentation=https://docs.docker.com
+After=network-online.target firewalld.service containerd.service
+Wants=network-online.target
+Requires=docker.socket
+Wants=containerd.service
+
+[Service]
+Type=notify
+# the default is not to use systemd for cgroups because the delegate issues still
+# exists and systemd currently does not support the cgroup feature set required
+# for containers run by docker
+ExecStart=/usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutSec=0
+RestartSec=2
+Restart=always
+
+# Note that StartLimit* options were moved from "Service" to "Unit" in systemd 229.
+# Both the old, and new location are accepted by systemd 229 and up, so using the old location
+# to make them work for either version of systemd.
+StartLimitBurst=3
+
+# Note that StartLimitInterval was renamed to StartLimitIntervalSec in systemd 230.
+# Both the old, and new name are accepted by systemd 230 and up, so using the old name to make
+# this option work for either version of systemd.
+StartLimitInterval=60s
+
+# Having non-zero Limit*s causes performance problems due to accounting overhead
+# in the kernel. We recommend using cgroups to do container-local accounting.
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+
+# Comment TasksMax if your systemd version does not support it.
+# Only systemd 226 and above support this option.
+TasksMax=infinity
+
+# set delegate yes so that systemd does not reset the cgroups of docker containers
+Delegate=yes
+
+# kill only the docker process, not all processes in the cgroup
+KillMode=process
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+=== docker config ===
+DOCKER_DAEMON_JSON_ABSENT
+=== data root ===
+drwx--x--- 10 root root 4096 Dec 23 14:28 /var/lib/docker
+/var/lib/docker
+TARGET FSTYPE SOURCE   OPTIONS
+/      ext4   /dev/sde rw,relatime,discard,errors=remount-ro,data=ordered
+=== data root inventory ===
+runtimes
+network
+network/files
+tmp
+containers
+volumes
+volumes/metadata.db
+volumes/backingFsBlockDev
+plugins
+plugins/tmp
+engine-id
+swarm
+buildkit
+buildkit/history_c8d.db
+buildkit/cache.db
+buildkit/executor
+buildkit/containerd-overlayfs
+=== podman data ===
+drwx------ 3 root root 4096 Dec 23 14:26 /var/lib/containers
+=== test paths ===
+ABSENT 
+ABSENT 
+ABSENT 
+=== disk ===
+Filesystem         1B-blocks       Used     Available Use% Mounted on
+/dev/sde       1081101176832 1898258432 1024210563072   1% /
+Filesystem         1B-blocks       Used     Available Use% Mounted on
+/dev/sde       1081101176832 1898258432 1024210563072   1% /

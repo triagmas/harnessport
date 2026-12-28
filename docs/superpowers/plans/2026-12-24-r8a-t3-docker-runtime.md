@@ -1,5 +1,13 @@
 # R8a T3 — Real Docker Runtime Run in `r8a-runtime` (Final Approval-Gated Runbook)
 
+> **REVISION NOTE (2026-12-28, T3a preparation):** attempt 1 failed mandatory
+> isolation preflight and lacked continuous disk-budget monitoring. Execution is
+> **HOLD**; this Rev 1 file is retained for history and its original requirements.
+> The superseding prepared plan is
+> [2026-12-28-r8a-t3-docker-runtime-rev2.md](2026-12-28-r8a-t3-docker-runtime-rev2.md).
+> Preserved attempt-1 evidence: `docs/reviews/2026-12-28-r8a-t3-attempt1/`.
+
+
 > **Status: PROPOSED / HOLD EXECUTION — NOT AUTHORIZED / NOT STARTED.**
 > Do not run any command against `r8a-runtime`, Docker, Podman, `wsl.exe`,
 > `cargo build`, or registry/pull until the owner gives a separate explicit T3
