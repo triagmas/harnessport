@@ -23,6 +23,7 @@ test_rollback_ordering_and_stop_cleanup_separation (test_r8a_t3_closure1.HooksCl
 test_rollback_partial_container_id_skips_all_deletion (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_partial_container_id_skips_all_deletion) ... ok
 test_rollback_path_cleanup_requires_stop_confirmation (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_path_cleanup_requires_stop_confirmation) ... ok
 test_rollback_preserve_failure_inhibits_all_deletion_but_runs_safe_stop (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_preserve_failure_inhibits_all_deletion_but_runs_safe_stop) ... ok
+test_rollback_rejects_wildcard_and_baseline_path_cleanup_targets (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_rejects_wildcard_and_baseline_path_cleanup_targets) ... ok
 test_rollback_skips_cleanup_when_ownership_mismatch (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_skips_cleanup_when_ownership_mismatch) ... ok
 test_rollback_skips_cleanup_when_stop_not_confirmed (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_skips_cleanup_when_stop_not_confirmed) ... ok
 test_rollback_stale_stop_record_skips_all_deletion (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_stale_stop_record_skips_all_deletion) ... ok
@@ -57,6 +58,6 @@ test_success_with_detached_descendant_is_not_success (test_r8a_t3_closure1.Watch
 test_unit_allocated_vhdx_and_guest_metrics (test_r8a_t3_closure1.WatchdogClosure1Tests.test_unit_allocated_vhdx_and_guest_metrics) ... ok
 
 ----------------------------------------------------------------------
-Ran 57 tests in 33.550s
+Ran 58 tests in 35.225s
 
 OK

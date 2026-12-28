@@ -392,13 +392,25 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    paths); non-destructive safe stop/termination still runs, residuals are
    recorded. Verified `removed`/`never_created` state explicitly skips repeat
    deletion (not ambiguity). Test path deletion is a **separate**
-   `test_path_cleanup_commands` phase, never part of terminate, and also
-   requires stop confirmation.
+   `test_path_cleanup_commands` phase (step 5a), never part of terminate, and
+   also requires stop confirmation.
 5. **rollback phase ordered test daemons:** stop test-owned `harnessportd`,
    then test-owned dockerd (`dockerd.pid`), then test-owned containerd
    (`containerd.pid`); verify PID + starttime + cmdline/run marker (+ cgroup
    unit/scope where provided) before each signal, SIGTERM then bounded SIGKILL,
    verify gone. Mismatch/uncertainty skips that stage and records residual.
+5a. **rollback phase test path cleanup (separate; after test daemons):** runs
+   only when preserve evidence succeeded, ownership is verified, the stop
+   record is run-bound confirmed, owned container/image cleanup succeeded, and
+   all ordered test-daemon stages are confirmed stopped. It may delete **only**
+   approved exact test-owned paths at or under
+   `/var/lib/harnessport/t3`, `/var/lib/harnessport/t3-workspace`, and
+   `/run/harnessport-t3`. Config validation rejects wildcards/globs, parent
+   traversal (`..`), the parent `/var/lib/harnessport`, baseline paths
+   (`/var/lib/docker`, `/var/lib/containers`, `/var/run/docker.sock`,
+   `/etc/wsl.conf`), and arbitrary absolute targets before any action; no
+   prune/prefix/wildcard deletion. If any precondition or daemon stage is
+   unconfirmed, the phase is skipped and a residual is recorded.
 6. **rollback phase termination last:** write the validated one-shot
    `r8a-t3-guest-terminal/v1` marker (run-bound, phase
    `final_distro_termination`; separate from R2, only for this final step),
@@ -412,8 +424,10 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    `distro_state=stopped` inside the bounded deadline; probe loss/errors are
    not stopped. Residuals make the hook exit nonzero; never restart or retry
    blindly. Test-owned path deletion is performed only in the separate phase
-   above when stop is confirmed, before daemon stop, never after daemon stop is
-   unconfirmed. A concurrent `hook.lock` makes the second pass fail closed.
+   5a after ordered test-daemon stages and before this final terminate; it is
+   skipped when stop or daemon stages are unconfirmed, and the terminate phase
+   itself contains no test-path deletion. A concurrent `hook.lock` makes the
+   second pass fail closed.
 
 ## 6. F:-only guard, outer supervisor and hooks (Closure #1 implementation)
 

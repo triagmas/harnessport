@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 49 synthetic regressions: 28 for Closure #1 and 21 for Closure #2 (review 8142232832) |
+| `test_r8a_t3_closure1.py` | 50 synthetic regressions: 28 for Closure #1 and 22 for Closure #2 (review 8142232832 + path-deletion allowlist follow-up) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -187,7 +187,13 @@ executed by T3a. Example shapes (mock argv in tests only):
   `container_state` in `present/removed/never_created`; `stop` section with
   `api_stop_commands` and optional local `owned_processes`; `rollback` section
   with ordered `preserve_evidence_commands`, `cleanup_commands`, separate
-  `test_path_cleanup_commands`, `stop_stages`, `terminate_commands`, optional
+  `test_path_cleanup_commands` (targets restricted to explicit approved exact
+  paths at/under `/var/lib/harnessport/t3`,
+  `/var/lib/harnessport/t3-workspace`, and `/run/harnessport-t3`; config
+  validation rejects wildcards/globs, `..` traversal, parent
+  `/var/lib/harnessport`, baseline paths `/var/lib/docker`,
+  `/var/lib/containers`, `/var/run/docker.sock`, `/etc/wsl.conf` and arbitrary
+  absolute targets), `stop_stages`, `terminate_commands`, optional
   `verify_terminated_commands`, optional `guest_stop_marker`, and timeouts.
 
 Hook semantics:
@@ -201,9 +207,12 @@ Hook semantics:
   daemon/ownership and run-bound stop confirmation (`stop-status.json` schema
   `r8a-t3-stop-status/v1`, hook=stop, matching run_id, success and
   stop_confirmed) → clean exact owned container/image while daemon is alive →
-  delete test-owned paths in the separate `test_path_cleanup_commands` phase →
   stop test-owned daemon stages in listed order (`harnessportd`, `dockerd`,
-  `containerd`) → terminate daemon/distro last. Failed evidence preservation,
+  `containerd`) → delete test-owned paths in the separate
+  `test_path_cleanup_commands` phase → terminate daemon/distro last. Path
+  deletion runs only after container cleanup and all test-daemon stages are
+  confirmed, is limited to the explicit allowlist above, and is skipped with a
+  residual otherwise; the terminate phase contains no path deletion. Failed evidence preservation,
   unconfirmed stop, wrong daemon/partial ID, or ambiguous ownership **inhibit
   all deletion** (container cleanup and test path cleanup); non-destructive
   stop/terminate still run as safe emergency shutdown, residuals are recorded,
@@ -252,11 +261,11 @@ metrics and hashes, not walked each sample.
 
 Run on F:-only mocks:
 `python3 -m unittest test_f_only_watchdog.py test_r8a_t3_closure1.py -v` →
-**57 tests, OK**, 33.550 s. Full log retained at
+**58 tests, OK**, 35.225 s. Full log retained at
 `/mnt/f/_tmp/closure2-all-tests.log` and
 `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (`closure1-*` and
-`closure2-*`). This is original 8 + 28 Closure #1 + 21 Closure #2 regressions:
+`closure2-*`). This is original 8 + 28 Closure #1 + 22 Closure #2 regressions:
 Closure #2 covers continuous host sampling/cleanup samples on initial reserve
 breach with a transient hard-limit spike and no PASS, guest/host/VHDX channel
 loss recorded as explicit unknown/degraded metrics while healthy channels keep
@@ -269,5 +278,5 @@ stopped, failed preserve/wrong daemon/partial ID/stale stop record → zero
 delete calls with safe stop still running, verified removed/never-created
 skipping deletion, separate test-path cleanup gated on stop confirmation,
 fatal cleanup exception not claimed complete, and supervisor rejection of a
-matching exit=2 summary with unverified cleanup. Real
+matching exit=2 summary with unverified cleanup, plus path-cleanup allowlist rejection of wildcard/baseline/traversal targets and ordering after test-daemon stages. Real
 WSL/Docker/VHDX/API behavior remains NOT VERIFIED.
