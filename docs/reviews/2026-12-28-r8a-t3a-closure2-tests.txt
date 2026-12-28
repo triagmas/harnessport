@@ -21,6 +21,7 @@ test_host_vhdx_channel_loss_recorded_unknown_and_cleanup_continues (test_r8a_t3_
 test_initial_reserve_breach_then_transient_hard_spike_in_hooks_no_pass (test_r8a_t3_closure1.Closure2WatchdogTests.test_initial_reserve_breach_then_transient_hard_spike_in_hooks_no_pass) ... ok
 test_fixed_path_cleanup_refuses_mount_crossings (test_r8a_t3_closure1.HooksClosure1Tests.test_fixed_path_cleanup_refuses_mount_crossings) ... ok
 test_fixed_path_cleanup_refuses_symlinks_without_traversal (test_r8a_t3_closure1.HooksClosure1Tests.test_fixed_path_cleanup_refuses_symlinks_without_traversal) ... ok
+test_fixed_path_cleanup_rejects_malformed_mountinfo (test_r8a_t3_closure1.HooksClosure1Tests.test_fixed_path_cleanup_rejects_malformed_mountinfo) ... ok
 test_rollback_fixed_path_cleanup_removes_exact_paths_after_daemons (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_fixed_path_cleanup_removes_exact_paths_after_daemons) ... ok
 test_rollback_ordering_and_stop_cleanup_separation (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_ordering_and_stop_cleanup_separation) ... ok
 test_rollback_partial_container_id_skips_all_deletion (test_r8a_t3_closure1.HooksClosure1Tests.test_rollback_partial_container_id_skips_all_deletion) ... ok
@@ -62,6 +63,6 @@ test_success_with_detached_descendant_is_not_success (test_r8a_t3_closure1.Watch
 test_unit_allocated_vhdx_and_guest_metrics (test_r8a_t3_closure1.WatchdogClosure1Tests.test_unit_allocated_vhdx_and_guest_metrics) ... ok
 
 ----------------------------------------------------------------------
-Ran 62 tests in 39.484s
+Ran 63 tests in 52.426s
 
 OK

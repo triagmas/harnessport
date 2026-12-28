@@ -416,10 +416,14 @@ the watchdog hooks and supervisor emergency fallback. Exact fixed order:
    entry, refuses any symlink component or symlink entry (fail closed, no
    traversal, outside targets untouched; residual/nonzero) and never runs an
    external command for path deletion. It also refuses any mount crossing:
-   before deleting anything it scans `/proc/self/mountinfo` and aborts the
-   whole operation if any mount point is at or beneath any target, and every
-   directory fd opened during traversal must have an fdinfo `mnt_id` equal to
-   the root mount id (fail closed if mountinfo/fdinfo is unavailable); the
+   before deleting anything it strictly validates `/proc/self/mountinfo`
+   (required fields, numeric IDs/major:minor, absolute root/mountpoint,
+   options, `-` separator, exactly three post-separator fields, valid octal
+   escapes; any truncated/malformed record aborts the whole operation), then
+   aborts the whole operation if any mount point is at or beneath any target,
+   and every directory fd opened during traversal must have an fdinfo `mnt_id`
+   equal to the root mount id (fail closed if mountinfo/fdinfo is
+   unavailable); the
    guest setup must still guarantee no mounts at/beneath these targets, with
    this check as runtime enforcement. If any precondition or daemon stage is
    unconfirmed, the phase is skipped and a residual is recorded.
@@ -651,8 +655,9 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   runtime; baseline containerd/data untouched in T3a. Effective config/paths/
   listeners and sanitized env must be validated at run time; any baseline path/
   listener or drift aborts. The fixed test-path cleanup was verified with
-  synthetic mountinfo (refuses mounts at/beneath targets and unavailable
-  mountinfo); an actual live-mount crossing in WSL was not created/run and
+  synthetic mountinfo (strict schema validation, refuses mounts at/beneath
+  targets and unavailable/malformed/truncated mountinfo); an actual live-mount
+  crossing in WSL was not created/run and
   remains NOT VERIFIED. The approved real run must also verify the guest setup
   has no mounts at/beneath the test-owned target paths before cleanup.
 - Windows gate, Docker/Podman A/B/C, production certification, roadmap
