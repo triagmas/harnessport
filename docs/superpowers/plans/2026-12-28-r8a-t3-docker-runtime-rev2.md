@@ -20,6 +20,18 @@
 > PID+starttime+cmdline+unit/scope ownership validation and fail-closed
 > rollback; and consistent phase/LOG_DIR/baseline wording below. 30/30
 > synthetic F:-only tests pass; no real WSL/Docker run occurred.
+>
+> **Closure #2 (PR #21 review 8142232832, 2026-12-28):** addressed P1-02a
+> (continuous host/VHDX/artifact sampling through cleanup after threshold or
+> guest loss, explicit degraded/unknown channel records), P1-02b (validated
+> one-shot bounded R5 terminal transition verifying actual stopped state,
+> separate from R2, plus read-only probe and synthetic full
+> supervisor→watchdog→runner→hooks R5 cycle), and P1-03a (pinned daemon/endpoint
+> and full IDs, run-bound stop record, preserve-failure/uncertain-ownership
+> deletion inhibition, verified removed/never-created states, separate test
+> path deletion, truthful fatal cleanup status and supervisor cleanup
+> verification). 57/57 synthetic F:-only tests pass; no real WSL/Docker/Podman
+> run occurred and no product source was changed.
 
 **Original baseline plan (preserved):**
 `docs/superpowers/plans/2026-12-24-r8a-t3-docker-runtime.md` at master
@@ -357,39 +369,51 @@ Implemented by `tools/r8a-t3-watchdog/t3_hooks.py` (stop + rollback), wired as
 the watchdog hooks and supervisor emergency fallback. Exact fixed order:
 
 1. **stop hook (watchdog first hook):** verify exact ownership (manifest
-   `{run_id, container.id, image_id, labels}` + read-only verification command
-   output must match; labels include `harnessport.owner=core`,
+   `r8a-t3-ownership/v2`: `{run_id, daemon:{id,endpoint},
+   container:{id,image_id,labels}}` with full 64-hex container ID,
+   `sha256:<64-hex>` image ID and run-owned `unix:///` endpoint; read-only
+   verification output must match those pins exactly and state
+   `present/removed/never_created`; labels include `harnessport.owner=core`,
    `harnessport.sandbox=<run_id>`) and run only bounded freeze/stop API
-   mutations. Optionally stop locally owned workload processes after PID +
-   `/proc` starttime + `run_marker` in cmdline (+ optional unit/scope) checks.
-   It never deletes containers/images or stops daemons. A failed/uncertain stop
-   is reported and does not get bypassed.
+   mutations on a verified present container. Optionally stop locally owned
+   workload processes after PID + `/proc` starttime + `run_marker` in cmdline
+   (+ optional unit/scope) checks. It never deletes containers/images or stops
+   daemons. A failed/uncertain stop is reported and does not get bypassed.
 2. **rollback hook, phase preserve_evidence:** capture sanitized logs/evidence
    to F: before any deletion or termination.
 3. **rollback phase ownership/stop confirmation:** require verified ownership
-   and `stop-status.json` success/stop_confirmed before any destructive cleanup.
+   and run-bound `stop-status.json` (`schema r8a-t3-stop-status/v1`, hook stop,
+   matching run_id, success/stop_confirmed) before any destructive cleanup.
 4. **rollback phase owned cleanup (daemon alive):** resolve/stop/remove exactly
    the owned test container and pinned image (only if absent at baseline) using
-   the test-owned socket and exact IDs; no prune/prefix/wildcard. If stop or
-   ownership is uncertain, **skip this phase** (fail closed), preserve evidence,
-   and record residuals.
+   the test-owned socket and exact IDs; no prune/prefix/wildcard. Failed
+   evidence preservation, unconfirmed stop, wrong daemon, partial ID or
+   ambiguous ownership **inhibit all deletion** (container/image and test
+   paths); non-destructive safe stop/termination still runs, residuals are
+   recorded. Verified `removed`/`never_created` state explicitly skips repeat
+   deletion (not ambiguity). Test path deletion is a **separate**
+   `test_path_cleanup_commands` phase, never part of terminate, and also
+   requires stop confirmation.
 5. **rollback phase ordered test daemons:** stop test-owned `harnessportd`,
    then test-owned dockerd (`dockerd.pid`), then test-owned containerd
    (`containerd.pid`); verify PID + starttime + cmdline/run marker (+ cgroup
    unit/scope where provided) before each signal, SIGTERM then bounded SIGKILL,
    verify gone. Mismatch/uncertainty skips that stage and records residual.
-6. **rollback phase termination last:** write the guest-stop marker (only for
-   this final step), verify baseline containerd (post-restart PID/starttime/
-   unit) active+enabled, `/var/lib/docker/engine-id` hash/inventory unchanged,
+6. **rollback phase termination last:** write the validated one-shot
+   `r8a-t3-guest-terminal/v1` marker (run-bound, phase
+   `final_distro_termination`; separate from R2, only for this final step),
+   verify baseline containerd (post-restart PID/starttime/unit)
+   active+enabled, `/var/lib/docker/engine-id` hash/inventory unchanged,
    `/var/lib/containers` untouched, Docker/Podman units inactive/disabled, no
-   `/var/run/docker.sock`/test TCP listener, then remove only approved exact
-   test-owned paths under `/var/lib/harnessport/t3`,
-   `/var/lib/harnessport/t3-workspace`, `/run/harnessport-t3` (never
-   wildcard-delete `/var/lib/harnessport` or baseline path). Terminate
-   `r8a-runtime` last (restore `/etc/wsl.conf` first only on approved rollback
-   of isolation, exact verified bytes/hash) and verify Stopped + baseline data
-   preserved. Residuals make the hook exit nonzero; never restart or retry
-   blindly. A concurrent `hook.lock` makes the second pass fail closed.
+   `/var/run/docker.sock`/test TCP listener, then terminate `r8a-runtime` last
+   (restore `/etc/wsl.conf` first only on approved rollback of isolation, exact
+   verified bytes/hash) and verify Stopped + baseline data preserved. The
+   watchdog accepts terminal ready=false only with fresh explicit
+   `distro_state=stopped` inside the bounded deadline; probe loss/errors are
+   not stopped. Residuals make the hook exit nonzero; never restart or retry
+   blindly. Test-owned path deletion is performed only in the separate phase
+   above when stop is confirmed, before daemon stop, never after daemon stop is
+   unconfirmed. A concurrent `hook.lock` makes the second pass fail closed.
 
 ## 6. F:-only guard, outer supervisor and hooks (Closure #1 implementation)
 
@@ -406,13 +430,24 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   restart, keeping host/VHDX/artifact monitoring active and preserving the
   original budget baseline; deadline is enforced before accepting recovery,
   and timeout/invalid/missing marker/extra restarts or ready=false after
-  completion fail closed. The separate `--guest-stop-marker`
-  covers only final distro termination. Stop and
+  completion fail closed. The separate `--guest-stop-marker` (with `--run-id`
+  and `--guest-stop-timeout-ms`) covers only the bounded one-shot R5 terminal
+  transition: marker schema/run/phase validation, pre-existing/early-during-R2/
+  invalid/missing/changed marker rejection, explicit fresh
+  `distro_state=stopped` required, timeout/lost-probe/unverified/ready-after-
+  stopped fail closed; normal child exit 0 with the marker requires
+  `verified_stopped` and an explicit stopped final sample. Stop and
   rollback hooks are shell-free bounded argv arrays; exceptions/timeouts in
   hooks or evidence cannot bypass child-tree cleanup. Pre-Popen cancellation
   prevents spawn. Child subreaper detects escaped/reparented stage work; a
-  launcher exit 0 with leftover work is not success. Monitoring through
-  stop/rollback records `cleanup_breaches`/`cleanup_monitor_error`.
+  launcher exit 0 with leftover work is not success. Monitoring continues
+  through stop/rollback after threshold or guest/channel loss: host/VHDX/
+  artifact samples keep running, lost channels are recorded explicitly as
+  degraded/unknown (`degraded_channels`, null fields), cleanup samples and
+  `cleanup_sample_count` plus `cleanup_breaches`/`cleanup_hardest_breach` and
+  `cleanup_monitor_error` are recorded; no clean final sample can hide a
+  transient spike. Fatal cleanup exceptions produce failed stop/rollback
+  records and `cleanup_verified=false` (never claimed complete).
 - `t3_supervisor.py`: outer F:-only runner and independent heartbeat monitor.
   Creates a **new** `RUN_DIR` and nested new `GUARD_DIR` (never reuses a
   pre-existing LOG_DIR; `--log-dir` is `GUARD_DIR`, while `--artifact` is the
@@ -421,9 +456,13 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   wrapping `t3_stage_runner.py` for the entire run (binary copy, isolation,
   runtime start, API cycle, between-stage work, stop/rollback), and monitors
   `GUARD_DIR/heartbeat.json` independently. On heartbeat loss/hang or watchdog
-  exit 14/15/missing/mismatched summary, it stops only its watchdog group and
+  exit 14/15/missing/mismatched summary **or unverified cleanup (including a
+  matching exit=2 summary where `cleanup_verified` is not true / stop or
+  rollback is not verified success)**, it stops only its watchdog group and
   PID+starttime-validated heartbeat child, invokes bounded emergency
-  stop→rollback hooks once, reports residuals and never restarts. Exit 16.
+  stop→rollback hooks once, reports residuals and never restarts. Exit 16. The
+  supervisor config requires `guest_probe.read_only: true`; the probe must never
+  boot a stopped distro and probe errors/timeouts never carry `distro_state`.
 - `t3_stage_runner.py`: guard child executing ordered stage argv arrays without
   a shell, per-stage timeouts, stage logs/results under RUN_DIR. Supports
   optional per-stage `guest_restart_marker` (new F: path): writes the atomic
@@ -433,12 +472,16 @@ Tools in `tools/r8a-t3-watchdog/` (F:-only; README has full contracts):
   descendants are stopped and make exit nonzero (so watchdog sees child
   failure and runs hooks).
 - `t3_hooks.py`: concrete `stop`/`rollback` hooks implementing §5.3.
-  Ownership: manifest exact IDs/labels + verification command output exact
-  match; local processes require PID + `/proc/PID/stat` starttime + `run_marker`
-  in cmdline + optional cgroup unit/scope; baseline/unrelated processes are
-  never signalled. Destructive cleanup requires confirmed stop and verified
-  ownership; otherwise skipped with recorded residuals. Hook lock serializes
-  passes. All actions are bounded shell-free argv arrays.
+  Ownership: manifest v2 pinned daemon ID/endpoint, full 64-hex container ID,
+  full image ID and labels + verification output exact match and explicit
+  `container_state`; local processes require PID + `/proc/PID/stat` starttime +
+  `run_marker` in cmdline + optional cgroup unit/scope; baseline/unrelated
+  processes are never signalled. Destructive cleanup (container/image and the
+  separate test-path phase) requires preserved evidence, validated run-bound
+  stop confirmation, verified ownership and present/removed/never-created
+  state; otherwise deletion is skipped with recorded residuals and safe
+  stop/terminate still runs. Hook lock serializes passes. All actions are
+  bounded shell-free argv arrays.
 
 Invocation (future separate approval only): the supervisor config
 (`schema r8a-t3-supervisor/v1`) is a run-owned F: JSON built from this plan's
@@ -446,9 +489,10 @@ Invocation (future separate approval only): the supervisor config
 VHDX `/mnt/f/WSL/r8a-runtime/ext4.vhdx`, artifact `RUN_DIR`, guest probe argv,
 watchdog argv (limits/guest/restart-marker/stop-marker values above), and
 hook/emergency argv pointing at `t3_hooks.py` + the hook config. The hook config
-(`schema r8a-t3-hooks/v1`) carries the ownership manifest, verification
-command, API stop commands, preserve/cleanup/stage/terminate argv arrays and
-`guest_stop_marker=RUN_DIR/guest-terminated.marker` (final termination only).
+(`schema r8a-t3-hooks/v1`) carries the v2 ownership manifest, verification
+command, API stop commands, preserve/cleanup/**test_path_cleanup**/stage/
+terminate argv arrays and `guest_stop_marker=RUN_DIR/guest-terminated.marker`
+(one-shot validated final termination only; separate from R2).
 The stage config (`schema r8a-t3-stages/v1`) lists R1-R5 stages and sets
 `guest_restart_marker=RUN_DIR/guest-restart.marker` only on the R2 restart
 stage; no per-stage guard/baseline is created. All command argv targets and paths are validated under F: by these
@@ -513,14 +557,20 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   T4/T5.
 - **R5 Guarded ordered rollback/teardown:** execute §5.3 through
   `t3_hooks.py stop` then `t3_hooks.py rollback` (watchdog hooks and supervisor
-  emergency fallback): preserve evidence, verify ownership/stop, clean owned
-  container/image while daemon alive, stop test-owned daemons in order, write
-  guest-stop marker, terminate `r8a-runtime` last (restore `/etc/wsl.conf` only
-  on approved isolation rollback, exact verified bytes/hash). On any abort or
-  uncertain preconditions, no unsafe deletion; residuals reported. Success
-  normal path may run R5 cleanup as the final guarded stage; the same hooks are
-  used for abort (hooks not skipped on watchdog failure). Hook failure yields
-  exit 14/15; supervisor emergency yields 16 and never restarts.
+  emergency fallback): preserve evidence, verify pinned ownership and run-bound
+  stop confirmation, clean owned container/image while daemon alive, delete
+  test-owned paths in the separate gated phase, stop test-owned daemons in
+  order, write the validated one-shot guest-stop marker, terminate
+  `r8a-runtime` last (restore `/etc/wsl.conf` only on approved isolation
+  rollback, exact verified bytes/hash). R5 normal completion uses the guarded
+  one-shot terminal transition: R2 is ready→stopped→ready, R5 is
+  ready→stopped (explicit `distro_state=stopped`); child exit 0 with the marker
+  is accepted only if terminal state is verified stopped and host monitoring
+  stays active. On any abort or uncertain preconditions, no unsafe deletion;
+  residuals reported. Success normal path may run R5 cleanup as the final
+  guarded stage; the same hooks are used for abort (hooks not skipped on
+  watchdog failure). Hook failure yields exit 14/15; supervisor emergency
+  yields 16 and never restarts.
 - **R6 Report/stop:** PASS only for one real bounded Docker owned-sandbox run
   if every check/evidence/rollback passes; otherwise FAIL/BLOCKED with first
   failed assertion and rollback outcome. Always label TEST MODE / NOT
@@ -538,6 +588,13 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   active and baseline preserved; late readiness after the deadline is tested
   to fail closed (deadline checked before recovery). Pending owner re-review;
   PR #21 not merged.
+- Closure #2 (PR #21 review 8142232832): P1-02a/P1-02b/P1-03a targeted
+  closures implemented and covered by 57/57 synthetic tests (original 8 +
+  28 Closure #1 + 21 Closure #2, log
+  `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`); no product source,
+  architecture expansion, real WSL/Docker/Podman/registry action, or merge was
+  performed. Pending owner re-review of PR #21 at the new head; real runtime
+  remains NOT VERIFIED.
 - Isolation after `/etc/wsl.conf` change: **NOT VERIFIED** (WSL not run in T3a);
   WSLg/shared `/mnt/wsl` may remain, forcing VM alternative. Baseline
   containerd PID changes across the targeted restart; snapshot authority is
@@ -553,9 +610,11 @@ cleanup hooks are also the watchdog/supervisor rollback path.
   Guest probe readiness/value quality depends on the approved probe command and
   freshness bound. After the guest first reports ready, ready=false is accepted
   only inside the declared bounded R2 restart transition (host monitoring
-  active, original baseline preserved; timeout/count enforced) or for the final
-  distro-termination step gated by the separate stop marker; any unannounced
-  ready loss fails closed.
+  active, original baseline preserved; timeout/count enforced) or inside the
+  validated bounded R5 terminal transition with explicit fresh
+  `distro_state=stopped` (probe loss/errors are not stopped); any unannounced
+  ready loss or unverified termination fails closed. Terminate/stop phases
+  never delete test paths; deletion is separate and requires confirmed stop.
 - Baseline containerd/Docker separation: designed, **NOT VERIFIED** on real
   runtime; baseline containerd/data untouched in T3a. Effective config/paths/
   listeners and sanitized env must be validated at run time; any baseline path/
