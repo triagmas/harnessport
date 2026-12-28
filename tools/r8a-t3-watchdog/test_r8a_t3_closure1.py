@@ -1690,6 +1690,39 @@ class HooksClosure1Tests(ClosureBase):
         self.assertTrue(any("mountinfo_unavailable" in e for e in report3["errors"]), report3["errors"])
         self.assertTrue(sentinel.exists())
 
+    def test_fixed_path_cleanup_rejects_malformed_mountinfo(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t3_hooks_mount_parse_test", HOOKS)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        root, outside = self.make_cleanup_root()
+        sentinel = root / "var/lib/harnessport/t3/owned-file.txt"
+        malformed_records = [
+            "1 0 0:1 / /",  # advisor example: 5 fields, no options/separator/fstype
+            "1 0 0:1 / / rw - ext4 none",  # missing super options
+            "1 0 0:1 / / rw ext4 none rw",  # missing "-" separator
+            "1 0 bad / / rw - ext4 none rw",  # invalid major:minor
+            "x 0 0:1 / / rw - ext4 none rw",  # invalid mount id
+            "1 0 0:1 / relative rw - ext4 none rw",  # relative mountpoint
+            "1 0 0:1 / / rw - ext4 none rw extra",  # extra post-separator field
+            "1 0 0:1 / / rw - ext4 none rw\n1 0 0:1 / /",  # mixed valid + truncated
+            "1 0 0:1 / / rw - ext4 none rw\n1 0 0:1 / /bad\\999 rw - ext4 none rw",  # invalid escape
+        ]
+        malformed_path = self.base / "malformed-mountinfo"
+        for idx, content in enumerate(malformed_records):
+            malformed_path.write_text(content + "\n", encoding="utf-8")
+            report = mod.cleanup_exact_test_paths(
+                root, list(TEST_PATH_CLEANUP_EXACT_PATHS), mountinfo_path=malformed_path
+            )
+            self.assertFalse(report["success"], f"malformed record accepted: {content!r}")
+            self.assertTrue(
+                any("mountinfo_malformed" in e or "mountinfo_invalid" in e for e in report["errors"]),
+                f"wrong error for {content!r}: {report['errors']}",
+            )
+            self.assertTrue(sentinel.exists(), f"target deleted for malformed record {idx}")
+            self.assertTrue(outside.exists())
+
     def test_rollback_symlink_path_cleanup_fails_closed_and_terminate_runs(self):
         order = str(self.run_dir / "order.log")
         cleanup_root, cleanup_outside = self.make_cleanup_root()

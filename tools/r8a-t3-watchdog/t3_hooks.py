@@ -281,9 +281,23 @@ _MOUNTINFO_ESCAPES = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
 
 
 def _unescape_mountinfo_field(field: str) -> str:
-    def repl(match: re.Match[str]) -> str:
-        return _MOUNTINFO_ESCAPES.get(match.group(1), match.group(0))
-    return re.sub(r"\\([0-7]{3})", repl, field)
+    out: list[str] = []
+    i = 0
+    while i < len(field):
+        ch = field[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        key = field[i + 1:i + 4]
+        if len(key) != 3 or key not in _MOUNTINFO_ESCAPES:
+            raise HookError(f"mountinfo_invalid_escape:{field!r}")
+        out.append(_MOUNTINFO_ESCAPES[key])
+        i += 4
+    decoded = "".join(out)
+    if "\x00" in decoded:
+        raise HookError("mountinfo_nul_byte")
+    return decoded
 
 
 def read_mountpoints(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> list[str]:
@@ -293,12 +307,37 @@ def read_mountpoints(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> lis
         raise HookError(f"mountinfo_unavailable:{exc}") from exc
     mountpoints: list[str] = []
     for line in text.splitlines():
+        if not line.strip():
+            raise HookError("mountinfo_malformed:blank_line")
         parts = line.split()
-        if len(parts) < 5:
-            raise HookError("mountinfo_malformed")
+        # Mandatory fields: mount ID, parent ID, major:minor, root, mount point,
+        # mount options, optional fields..., "-", fstype, source, super options.
+        if len(parts) < 10:
+            raise HookError(f"mountinfo_malformed:too_few_fields:{len(parts)}")
+        try:
+            mount_id = int(parts[0])
+            parent_id = int(parts[1])
+            major_s, minor_s = parts[2].split(":")
+            major = int(major_s)
+            minor = int(minor_s)
+        except (ValueError, TypeError) as exc:
+            raise HookError("mountinfo_malformed:invalid_ids") from exc
+        if mount_id < 0 or parent_id < 0 or major < 0 or minor < 0:
+            raise HookError("mountinfo_malformed:negative_id")
+        if "-" not in parts[6:]:
+            raise HookError("mountinfo_malformed:missing_separator")
+        sep_idx = parts.index("-", 6)
+        if sep_idx < 6:
+            raise HookError("mountinfo_malformed:bad_separator")
+        after = parts[sep_idx + 1:]
+        if len(after) != 3 or any(not x for x in after):
+            raise HookError("mountinfo_malformed:bad_post_separator_fields")
+        if any(x == "-" for x in parts[sep_idx + 1:]):
+            raise HookError("mountinfo_malformed:extra_separator")
+        root_field = _unescape_mountinfo_field(parts[3])
         mountpoint = _unescape_mountinfo_field(parts[4])
-        if not mountpoint.startswith("/"):
-            raise HookError(f"mountinfo_invalid_mountpoint:{mountpoint!r}")
+        if not root_field.startswith("/") or not mountpoint.startswith("/"):
+            raise HookError("mountinfo_malformed:non_absolute_path")
         mountpoints.append(posixpath.normpath(mountpoint))
     if not mountpoints:
         raise HookError("mountinfo_empty")
@@ -410,9 +449,11 @@ def cleanup_exact_test_paths(
 ) -> dict[str, Any]:
     """Fixed symlink/mount-safe removal of the exact approved test-owned paths.
 
-    Before deleting anything, `/proc/self/mountinfo` is scanned and the whole
-    operation is refused if any mount point is at or beneath any target (or
-    if mountinfo is unavailable/malformed).
+    Before deleting anything, `/proc/self/mountinfo` is fully validated
+    (required fields, numeric IDs, absolute root/mountpoint, options,
+    ``-`` separator, exactly three post-separator fields, octal escapes) and
+    the whole operation is refused if any mount point is at or beneath any
+    target, or if mountinfo is unavailable/malformed/truncated.
     During traversal every opened directory's fdinfo mount id must equal the
     root mount id (defence in depth against a mount crossing/race), every
     component is opened with O_NOFOLLOW, every entry is lstat-checked and any
