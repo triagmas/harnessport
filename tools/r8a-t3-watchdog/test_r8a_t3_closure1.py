@@ -141,8 +141,8 @@ ORDER_HELPER = r'''
 import json, sys, time
 from pathlib import Path
 path = Path(sys.argv[1]); label = sys.argv[2]
-exit_code = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-sleep_ms = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+exit_code = int(sys.argv[3]) if len(sys.argv) > 3 and str(sys.argv[3]).lstrip("-").isdigit() else 0
+sleep_ms = int(sys.argv[4]) if len(sys.argv) > 4 and str(sys.argv[4]).lstrip("-").isdigit() else 0
 with open(path, "a", encoding="utf-8") as fh:
     fh.write(label + "\n"); fh.flush()
 if sleep_ms > 0:
@@ -1394,7 +1394,7 @@ class HooksClosure1Tests(ClosureBase):
             stop_require=False,
             preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve-fail", "9"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1418,7 +1418,7 @@ class HooksClosure1Tests(ClosureBase):
         cfg, _ = self.make_hook_config(
             ownership_mode="wrong_daemon",
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1441,7 +1441,7 @@ class HooksClosure1Tests(ClosureBase):
             container_id="a" * 12,
             preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
         )
         self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
@@ -1460,7 +1460,7 @@ class HooksClosure1Tests(ClosureBase):
         order = str(self.run_dir / "order.log")
         cfg, _ = self.make_hook_config(
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1536,12 +1536,33 @@ class HooksClosure1Tests(ClosureBase):
         self.assertEqual(status["cleanup_not_needed"], "never_created")
         self.assertTrue(status["success"])
 
+    def test_rollback_rejects_wildcard_and_baseline_path_cleanup_targets(self):
+        bad_targets = [
+            "/var/lib/harnessport/t3/*",
+            "/var/lib/docker",
+            "/var/lib/harnessport",
+            "/var/lib/harnessport/t3/../docker",
+        ]
+        for idx, bad in enumerate(bad_targets):
+            order = self.run_dir / f"bad-path-order-{idx}.log"
+            cfg, _ = self.make_hook_config(
+                rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order),
+                                        "path-cleanup-MUST-NOT-RUN", bad]],
+                rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
+            )
+            rb = self.run_hook(cfg, "rollback")
+            self.assertEqual(rb.returncode, 1, f"bad target accepted: {bad}")
+            self.assertFalse(order.exists(), f"deletion command ran for rejected target {bad}")
+            status = self.read_json(self.run_dir / "rollback-status.json")
+            self.assertFalse(status["success"])
+            self.assertTrue(any("test_path_cleanup_commands" in e for e in status["errors"]), status["errors"])
+
     def test_rollback_path_cleanup_requires_stop_confirmation(self):
         order = str(self.run_dir / "order.log")
         cfg, _ = self.make_hook_config(
             stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api-fail", "9"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN"]],
+            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1741,7 +1762,7 @@ class Closure2SupervisorTests(ClosureBase):
             "rollback": {
                 "preserve_evidence_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
                 "cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-container"]],
-                "test_path_cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-test-path"]],
+                "test_path_cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-test-path", f"/var/lib/harnessport/t3/{self.base.name}"]],
                 "stop_stages": [{
                     "name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                     "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]],
@@ -1822,7 +1843,7 @@ class Closure2SupervisorTests(ClosureBase):
         # Exact hook order: stop, preserve, container cleanup, path cleanup,
         # daemon stage, terminate.  No watchdog emergency/repeat teardown.
         self.assertEqual(Path(order).read_text(encoding="utf-8").splitlines(), [
-            "stop-api", "preserve", "cleanup-container", "cleanup-test-path", "harnessportd",
+            "stop-api", "preserve", "cleanup-container", "harnessportd", "cleanup-test-path",
         ])
 
 

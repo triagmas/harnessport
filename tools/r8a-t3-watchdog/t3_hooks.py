@@ -28,6 +28,7 @@ import datetime as _dt
 import fcntl
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -213,6 +214,79 @@ def validate_owned_processes(records: Any, run_marker: str, label: str) -> tuple
                 continue
         owned.append((pid, starttime))
     return owned, errors
+
+
+ALLOWED_TEST_CLEANUP_ROOTS = (
+    "/var/lib/harnessport/t3",
+    "/var/lib/harnessport/t3-workspace",
+    "/run/harnessport-t3",
+)
+FORBIDDEN_BASELINE_PATHS = (
+    "/var/lib/docker",
+    "/var/lib/containers",
+    "/var/run/docker.sock",
+    "/etc/wsl.conf",
+)
+_WILDCARD_RE = re.compile(r"[*?\[\]{}]")
+
+
+def _same_or_under_path(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def validate_path_cleanup_commands(cmds: list[list[str]], f_root: Path) -> None:
+    """Only explicit test-owned paths under the approved roots may be targeted.
+
+    The separate test_path_cleanup_commands phase must never accept wildcards,
+    parent traversal, baseline paths, or arbitrary absolute targets.  F: tool/
+    config paths and executable argv entries remain allowed as command inputs.
+    """
+    if not cmds:
+        return
+    f_root_str = str(f_root)
+    for idx, argv in enumerate(cmds):
+        target_seen = False
+        for tidx, token in enumerate(argv):
+            if not isinstance(token, str) or not token:
+                raise HookError(f"rollback.test_path_cleanup_commands[{idx}] has invalid token")
+            if _WILDCARD_RE.search(token):
+                raise HookError(
+                    f"rollback.test_path_cleanup_commands[{idx}] must not use wildcards/globs: {token!r}"
+                )
+            if not token.startswith("/"):
+                continue
+            if ".." in token.split("/"):
+                raise HookError(
+                    f"rollback.test_path_cleanup_commands[{idx}] must not contain parent traversal: {token!r}"
+                )
+            normalized = posixpath.normpath(token)
+            if normalized != token:
+                raise HookError(
+                    f"rollback.test_path_cleanup_commands[{idx}] path must be canonical exact path: {token!r}"
+                )
+            if any(_same_or_under_path(normalized, root) for root in ALLOWED_TEST_CLEANUP_ROOTS):
+                target_seen = True
+                continue
+            if _same_or_under_path(normalized, "/var/lib/harnessport"):
+                raise HookError(
+                    f"rollback.test_path_cleanup_commands[{idx}] path not under approved exact test-owned roots: {token!r}"
+                )
+            if any(_same_or_under_path(normalized, bad) for bad in FORBIDDEN_BASELINE_PATHS):
+                raise HookError(
+                    f"rollback.test_path_cleanup_commands[{idx}] baseline path is forbidden: {token!r}"
+                )
+            if _same_or_under_path(normalized, f_root_str) or token == argv[0]:
+                continue
+            if os.path.isfile(normalized) and os.access(normalized, os.X_OK):
+                continue
+            raise HookError(
+                f"rollback.test_path_cleanup_commands[{idx}] absolute target outside approved test-owned roots: {token!r}"
+            )
+        if not target_seen:
+            raise HookError(
+                f"rollback.test_path_cleanup_commands[{idx}] must include an explicit approved target under "
+                + ", ".join(ALLOWED_TEST_CLEANUP_ROOTS)
+            )
 
 
 def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Path, phase: str, log_dir: Path) -> dict[str, Any]:
@@ -481,6 +555,7 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         preserve_cmds = validate_cmd_list(rb.get("preserve_evidence_commands"), "rollback.preserve_evidence_commands")
         cleanup_cmds = validate_cmd_list(rb.get("cleanup_commands"), "rollback.cleanup_commands")
         path_cleanup_cmds = validate_cmd_list(rb.get("test_path_cleanup_commands"), "rollback.test_path_cleanup_commands")
+        validate_path_cleanup_commands(path_cleanup_cmds, f_root)
         terminate_cmds = validate_cmd_list(rb.get("terminate_commands"), "rollback.terminate_commands")
         stop_timeout_ms = int(rb.get("stage_timeout_ms", 10_000))
         cleanup_timeout_ms = int(rb.get("cleanup_timeout_ms", 15_000))
@@ -561,47 +636,22 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             status["phases"].append({"name": "owned_container_image_cleanup", "actions": [], "success": True})
             cleanup_phase_success = True
 
-        # Phase 3b: deletion of test-owned paths is separate from safe terminate
-        # and only runs after stop confirmation + ownership + preserve + cleanup.
-        path_cleanup_results = []
-        path_cleanup_skipped_reason = None
-        if path_cleanup_cmds:
-            if not destructive_allowed:
-                path_cleanup_skipped_reason = status["cleanup_skipped_reason"]
-            elif not cleanup_phase_success:
-                path_cleanup_skipped_reason = "owned_container_image_cleanup_not_successful"
-            else:
-                for idx, argv in enumerate(path_cleanup_cmds):
-                    res = run_action(f"rollback-path-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
-                    path_cleanup_results.append(res)
-                    if not res.get("success"):
-                        status["errors"].append(f"path_cleanup_failed:{idx}:exit={res.get('exit_code')}")
-                        status["residuals"].append("test_path_cleanup_failed")
-                        break
-            path_success = all(r.get("success") for r in path_cleanup_results) and path_cleanup_skipped_reason is None
-            status["phases"].append({
-                "name": "test_path_cleanup", "actions": path_cleanup_results,
-                "skipped_reason": path_cleanup_skipped_reason,
-                "success": bool(path_success),
-            })
-            if path_cleanup_skipped_reason is not None and destructive_needed:
-                status["residuals"].append(f"test_path_cleanup_skipped:{path_cleanup_skipped_reason}")
-        else:
-            status["phases"].append({"name": "test_path_cleanup", "actions": [], "success": True})
-
         # Phase 4: ordered test-owned daemon stages (harnessportd -> dockerd -> containerd).
         stages = rb.get("stop_stages", [])
         if not isinstance(stages, list):
             raise HookError("rollback.stop_stages must be a list")
+        stop_stages_ok = True
         for sidx, stage in enumerate(stages):
             if not isinstance(stage, dict):
                 status["errors"].append(f"stage_{sidx}_invalid")
                 status["residuals"].append(f"stage_{sidx}_invalid")
+                stop_stages_ok = False
                 continue
             name = stage.get("name")
             if not isinstance(name, str) or not STAGE_NAME_RE.match(name):
                 status["errors"].append(f"stage_{sidx}_invalid_name")
                 status["residuals"].append(f"stage_{sidx}_invalid_name")
+                stop_stages_ok = False
                 continue
             stage_timeout = int(stage.get("timeout_ms", stop_timeout_ms))
             stage_rec: dict[str, Any] = {"name": name, "success": False, "errors": [], "owned_processes": []}
@@ -633,6 +683,7 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             if stage_rec["errors"]:
                 status["errors"].extend(f"{name}:{e}" for e in stage_rec["errors"])
                 status["residuals"].append(f"stage_{name}_unsafe_or_failed")
+                stop_stages_ok = False
                 # fail closed: do not run this stage's commands when ownership failed.
             else:
                 results = []
@@ -646,7 +697,43 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                         break
                 stage_rec["actions"] = results
                 stage_rec["success"] = not stage_rec["errors"]
+                if not stage_rec["success"]:
+                    stop_stages_ok = False
             status["phases"].append({"name": f"stop_stage:{name}", **stage_rec})
+
+        # Phase 4b: deletion of test-owned paths is separate from safe
+        # terminate; runs only after preserve/ownership/stop confirmation,
+        # successful owned cleanup, and confirmed test-daemon stages.  Only
+        # explicit approved paths under ALLOWED_TEST_CLEANUP_ROOTS are allowed
+        # (validated at config load); wildcards and baseline paths are rejected.
+        path_cleanup_results = []
+        path_cleanup_skipped_reason = None
+        if path_cleanup_cmds:
+            if not destructive_allowed:
+                path_cleanup_skipped_reason = status["cleanup_skipped_reason"]
+            elif not cleanup_phase_success:
+                path_cleanup_skipped_reason = "owned_container_image_cleanup_not_successful"
+            elif not stop_stages_ok:
+                path_cleanup_skipped_reason = "test_daemon_stages_not_confirmed"
+            else:
+                for idx, argv in enumerate(path_cleanup_cmds):
+                    res = run_action(f"rollback-path-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
+                    path_cleanup_results.append(res)
+                    if not res.get("success"):
+                        status["errors"].append(f"path_cleanup_failed:{idx}:exit={res.get('exit_code')}")
+                        status["residuals"].append("test_path_cleanup_failed")
+                        break
+            path_success = all(r.get("success") for r in path_cleanup_results) and path_cleanup_skipped_reason is None
+            status["phases"].append({
+                "name": "test_path_cleanup", "actions": path_cleanup_results,
+                "allowlist_roots": list(ALLOWED_TEST_CLEANUP_ROOTS),
+                "skipped_reason": path_cleanup_skipped_reason,
+                "success": bool(path_success),
+            })
+            if path_cleanup_skipped_reason is not None and destructive_needed:
+                status["residuals"].append(f"test_path_cleanup_skipped:{path_cleanup_skipped_reason}")
+        else:
+            status["phases"].append({"name": "test_path_cleanup", "actions": [], "success": True})
 
         # Phase 5: terminate daemon/distro last (even after earlier uncertainty,
         # but never deleting ambiguous resources).  The optional marker tells
