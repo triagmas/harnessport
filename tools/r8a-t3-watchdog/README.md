@@ -12,7 +12,7 @@ mock helpers and processes.
 | `t3_stage_runner.py` | Guarded child: ordered bounded stages, no shell, stage timeouts, escaped-process detection |
 | `t3_hooks.py` | Concrete `stop`/`rollback` hooks: ownership validation, ordered cleanup, fail-closed residuals |
 | `test_f_only_watchdog.py` | Original 8 synthetic tests (retained) |
-| `test_r8a_t3_closure1.py` | 55 synthetic regressions: 28 for Closure #1 and 27 for Closure #2 (review 8142232832 + fixed path-cleanup/mount-safety corrections) |
+| `test_r8a_t3_closure1.py` | 59 synthetic regressions: 28 for Closure #1 and 31 for Closure #2 (review 8142232832 + path-cleanup/mount-safety/deletion-gate corrections) |
 
 ## Watchdog behavior (implemented, synthetically tested)
 
@@ -206,7 +206,10 @@ Hook semantics:
   locally owned workload processes. Local records require PID + `/proc`
   starttime + `run_marker` in cmdline + optional cgroup `unit`/`scope`; mismatches
   fail closed and never signal baseline containerd/unrelated processes. Stop
-  never deletes containers/images or daemons.
+  never deletes containers/images or daemons. Empty stop/owned lists never
+  confirm a stop: stop must either execute a real stop action or explicitly
+  verify the owned container as `removed`/`never_created` (else
+  `stop_no_operation_configured_or_verified_absent_state`).
 - **rollback** runs in fixed order: preserve evidence → verify pinned
   daemon/ownership and run-bound stop confirmation (`stop-status.json` schema
   `r8a-t3-stop-status/v1`, hook=stop, matching run_id, success and
@@ -226,7 +229,15 @@ Hook semantics:
   unavailable, truncated or malformed (required numeric IDs, absolute
   root/mountpoint, options, `-` separator, exactly three post-separator fields,
   valid octal escapes). The terminate phase contains no path
-  deletion. Failed evidence preservation,
+  deletion. **Deletion prerequisites cannot be bypassed by config/empty
+  lists:** destructive rollback requires non-empty preserve commands
+  (`preserve_evidence_commands_missing`), never accepts
+  `require_stop_confirmation:false` (config error/residual, cleanup skipped),
+  and requires non-empty `stop_stages` where every stage has a real stop
+  operation (commands or owned processes) plus ownership evidence (owned
+  processes, verify command, or explicit
+  `commands_need_no_process_ownership:true`); empty or no-op stages prevent all
+  cleanup argv before deletion. Failed evidence preservation,
   unconfirmed stop, wrong daemon/partial ID, or ambiguous ownership **inhibit
   all deletion** (container cleanup and test path cleanup); non-destructive
   stop/terminate still run as safe emergency shutdown, residuals are recorded,
@@ -275,11 +286,11 @@ metrics and hashes, not walked each sample.
 
 Run on F:-only mocks:
 `python3 -m unittest test_f_only_watchdog.py test_r8a_t3_closure1.py -v` →
-**63 tests, OK**, 52.426 s. Full log retained at
+**67 tests, OK**, 47.388 s. Full log retained at
 `/mnt/f/_tmp/closure2-all-tests.log` and
 `docs/reviews/2026-12-28-r8a-t3a-closure2-tests.txt`; test run directories are
 retained under `/mnt/f/_tmp/r8a-t3a-watchdog-tests/` (`closure1-*` and
-`closure2-*`). This is original 8 + 28 Closure #1 + 27 Closure #2 regressions:
+`closure2-*`). This is original 8 + 28 Closure #1 + 31 Closure #2 regressions:
 Closure #2 covers continuous host sampling/cleanup samples on initial reserve
 breach with a transient hard-limit spike and no PASS, guest/host/VHDX channel
 loss recorded as explicit unknown/degraded metrics while healthy channels keep
@@ -292,5 +303,5 @@ stopped, failed preserve/wrong daemon/partial ID/stale stop record → zero
 delete calls with safe stop still running, verified removed/never-created
 skipping deletion, separate test-path cleanup gated on stop confirmation,
 fatal cleanup exception not claimed complete, and supervisor rejection of a
-matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, mount-crossing refusal via synthetic mountinfo (below/exact target and unavailable mountinfo fail closed), malformed/truncated mountinfo records failing closed without deletion (including the 5-field truncated record and invalid separator/IDs/escapes), removal only after confirmed daemon stages, and corrected full-cycle assertion. Real
+matching exit=2 summary with unverified cleanup, plus fixed symlink-safe exact-path cleanup (F: sandbox root), rejection of invalid/extra/wildcard/baseline/traversal configs, symlink component/entry refusal with outside targets intact, mount-crossing refusal via synthetic mountinfo (below/exact target and unavailable mountinfo fail closed), malformed/truncated/NUL-containing mountinfo records failing closed without deletion (including the 5-field truncated record, invalid separator/IDs/escapes, and NUL in source/options/fstype), removal only after confirmed daemon stages, no-op stop rejection and explicit verified-absent stop acceptance, rejection of `require_stop_confirmation:false`, missing preserve commands and empty/no-op daemon confirmations with zero cleanup argv and intact path sentinels, and corrected full-cycle assertion. Real
 WSL/Docker/VHDX/API behavior remains NOT VERIFIED.
