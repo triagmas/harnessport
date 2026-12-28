@@ -13,9 +13,11 @@ Contract:
 - ``rollback`` runs strictly in order: preserve evidence, verify exact
   ownership/stop confirmation, clean owned container/image while daemon is
   alive, stop test-owned daemon stages in listed order (harnessportd, dockerd,
-  containerd), then terminate the daemon/distro last.  If stop/ownership is
-  uncertain, destructive cleanup is skipped (fail closed), later non-destructive
-  stop/terminate steps still run, residuals are reported and exit is nonzero.
+  containerd), run the built-in fixed symlink-safe cleanup for the exact three
+  test-owned paths, then terminate the daemon/distro last.  Path cleanup never
+  executes external argv.  If stop/ownership is uncertain, destructive cleanup
+  is skipped (fail closed), later non-destructive stop/terminate steps still
+  run, residuals are reported and exit is nonzero.
 - Local process ownership requires PID + /proc starttime + run marker in
   cmdline (and optional unit/scope cgroup substring).  Baseline processes
   without the run marker are never signalled.
@@ -216,77 +218,163 @@ def validate_owned_processes(records: Any, run_marker: str, label: str) -> tuple
     return owned, errors
 
 
-ALLOWED_TEST_CLEANUP_ROOTS = (
+TEST_PATH_CLEANUP_EXACT_PATHS = (
     "/var/lib/harnessport/t3",
     "/var/lib/harnessport/t3-workspace",
     "/run/harnessport-t3",
 )
-FORBIDDEN_BASELINE_PATHS = (
-    "/var/lib/docker",
-    "/var/lib/containers",
-    "/var/run/docker.sock",
-    "/etc/wsl.conf",
-)
-_WILDCARD_RE = re.compile(r"[*?\[\]{}]")
 
 
 def _same_or_under_path(path: str, root: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
-def validate_path_cleanup_commands(cmds: list[list[str]], f_root: Path) -> None:
-    """Only explicit test-owned paths under the approved roots may be targeted.
+def validate_test_path_cleanup_config(spec: Any, f_root: Path) -> dict[str, Any]:
+    """Validate the structured fixed test-path cleanup operation.
 
-    The separate test_path_cleanup_commands phase must never accept wildcards,
-    parent traversal, baseline paths, or arbitrary absolute targets.  F: tool/
-    config paths and executable argv entries remain allowed as command inputs.
+    No external argv is accepted for path deletion.  The operation removes only
+    the exact approved test-owned paths for the current run from ``root``:
+    ``/`` in the real guest context, or an existing F: sandbox directory for
+    synthetic/mock tests (never another host path).
     """
-    if not cmds:
-        return
-    f_root_str = str(f_root)
-    for idx, argv in enumerate(cmds):
-        target_seen = False
-        for tidx, token in enumerate(argv):
-            if not isinstance(token, str) or not token:
-                raise HookError(f"rollback.test_path_cleanup_commands[{idx}] has invalid token")
-            if _WILDCARD_RE.search(token):
-                raise HookError(
-                    f"rollback.test_path_cleanup_commands[{idx}] must not use wildcards/globs: {token!r}"
-                )
-            if not token.startswith("/"):
+    if not isinstance(spec, dict):
+        raise HookError("rollback.test_path_cleanup must be an object")
+    extra = set(spec) - {"root", "paths"}
+    if extra:
+        raise HookError(f"rollback.test_path_cleanup has unsupported keys: {sorted(extra)}")
+    root = spec.get("root")
+    if not isinstance(root, str) or not root or not root.startswith("/"):
+        raise HookError("rollback.test_path_cleanup.root must be an absolute path")
+    if ".." in root.split("/") or any(ch in root for ch in "*?[]{}"):
+        raise HookError("rollback.test_path_cleanup.root must be canonical without wildcards/traversal")
+    root_norm = posixpath.normpath(root)
+    if root_norm != root:
+        raise HookError("rollback.test_path_cleanup.root must be canonical")
+    root_path = Path(root_norm)
+    try:
+        root_st = os.lstat(root_path)
+    except OSError as exc:
+        raise HookError(f"rollback.test_path_cleanup.root not accessible: {exc}") from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise HookError("rollback.test_path_cleanup.root must be a real non-symlink directory")
+    if root_norm != "/":
+        f_real = Path(os.path.realpath(f_root))
+        root_real = Path(os.path.realpath(root_path))
+        try:
+            root_real.relative_to(f_real)
+        except ValueError as exc:
+            raise HookError("non-root rollback.test_path_cleanup.root must be under --f-root (synthetic/mock mode only)") from exc
+    paths = spec.get("paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(x, str) and x for x in paths):
+        raise HookError("rollback.test_path_cleanup.paths must be a non-empty string list")
+    if len(paths) != len(set(paths)):
+        raise HookError("rollback.test_path_cleanup.paths must not contain duplicates")
+    if set(paths) != set(TEST_PATH_CLEANUP_EXACT_PATHS):
+        raise HookError(
+            "rollback.test_path_cleanup.paths must equal the exact approved current-run set: "
+            + ", ".join(TEST_PATH_CLEANUP_EXACT_PATHS)
+        )
+    return {"root": root_path, "paths": list(TEST_PATH_CLEANUP_EXACT_PATHS)}
+
+
+def _open_dir_nofollow(name: str, *, dir_fd: Optional[int] = None) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if dir_fd is None:
+        return os.open(name, flags)
+    return os.open(name, flags, dir_fd=dir_fd)
+
+
+def _open_parent_nofollow(root: Path, parts: list[str]) -> Optional[int]:
+    try:
+        fd = _open_dir_nofollow(str(root))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HookError(f"path_cleanup_root_open_failed:{exc}") from exc
+    try:
+        for comp in parts:
+            if not comp or comp == "." or comp == "..":
+                raise HookError(f"invalid path component: {comp!r}")
+            try:
+                nxt = _open_dir_nofollow(comp, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise HookError(f"path_cleanup_parent_refused:{comp}:{exc}") from exc
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_entry_nofollow(parent_fd: int, name: str, rel: str) -> bool:
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return False
+    mode = st.st_mode
+    if stat.S_ISLNK(mode):
+        raise HookError(f"symlink_refused:{rel}")
+    if stat.S_ISDIR(mode):
+        try:
+            child_fd = _open_dir_nofollow(name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise HookError(f"directory_open_refused:{rel}:{exc}") from exc
+        try:
+            names = sorted(os.listdir(child_fd))
+            for child in names:
+                _remove_entry_nofollow(child_fd, child, f"{rel}/{child}")
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+    if stat.S_ISREG(mode) or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+        os.unlink(name, dir_fd=parent_fd)
+        return True
+    raise HookError(f"unsupported_file_type:{rel}")
+
+
+def cleanup_exact_test_paths(root: Path, paths: list[str]) -> dict[str, Any]:
+    """Fixed symlink-safe removal of the exact approved test-owned paths.
+
+    Every component is opened with O_NOFOLLOW and every entry is lstat-checked;
+    any symlink anywhere under a target raises symlink_refused without
+    traversing or deleting its target.  Only the three exact approved paths are
+    accepted; the operation never runs external commands.
+    """
+    if set(paths) != set(TEST_PATH_CLEANUP_EXACT_PATHS) or len(paths) != len(TEST_PATH_CLEANUP_EXACT_PATHS):
+        raise HookError("fixed cleanup requires exactly the approved test-owned paths")
+    report: dict[str, Any] = {"root": str(root), "paths": [], "removed": [], "absent": [], "errors": []}
+    for path in TEST_PATH_CLEANUP_EXACT_PATHS:
+        parts = [x for x in path.split("/") if x]
+        rec: dict[str, Any] = {"path": path, "success": False, "state": None}
+        try:
+            parent_fd = _open_parent_nofollow(root, parts[:-1])
+            if parent_fd is None:
+                rec["success"] = True
+                rec["state"] = "absent"
+                report["absent"].append(path)
+                report["paths"].append(rec)
                 continue
-            if ".." in token.split("/"):
-                raise HookError(
-                    f"rollback.test_path_cleanup_commands[{idx}] must not contain parent traversal: {token!r}"
-                )
-            normalized = posixpath.normpath(token)
-            if normalized != token:
-                raise HookError(
-                    f"rollback.test_path_cleanup_commands[{idx}] path must be canonical exact path: {token!r}"
-                )
-            if any(_same_or_under_path(normalized, root) for root in ALLOWED_TEST_CLEANUP_ROOTS):
-                target_seen = True
-                continue
-            if _same_or_under_path(normalized, "/var/lib/harnessport"):
-                raise HookError(
-                    f"rollback.test_path_cleanup_commands[{idx}] path not under approved exact test-owned roots: {token!r}"
-                )
-            if any(_same_or_under_path(normalized, bad) for bad in FORBIDDEN_BASELINE_PATHS):
-                raise HookError(
-                    f"rollback.test_path_cleanup_commands[{idx}] baseline path is forbidden: {token!r}"
-                )
-            if _same_or_under_path(normalized, f_root_str) or token == argv[0]:
-                continue
-            if os.path.isfile(normalized) and os.access(normalized, os.X_OK):
-                continue
-            raise HookError(
-                f"rollback.test_path_cleanup_commands[{idx}] absolute target outside approved test-owned roots: {token!r}"
-            )
-        if not target_seen:
-            raise HookError(
-                f"rollback.test_path_cleanup_commands[{idx}] must include an explicit approved target under "
-                + ", ".join(ALLOWED_TEST_CLEANUP_ROOTS)
-            )
+            try:
+                removed = _remove_entry_nofollow(parent_fd, parts[-1], path)
+            finally:
+                os.close(parent_fd)
+            rec["success"] = True
+            rec["state"] = "removed" if removed else "absent"
+            (report["removed"] if removed else report["absent"]).append(path)
+        except Exception as exc:
+            rec["state"] = "failed"
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            report["errors"].append(f"{path}:{rec['error']}")
+        report["paths"].append(rec)
+    report["success"] = not report["errors"]
+    return report
 
 
 def validate_container_ownership(cfg: dict[str, Any], f_root: Path, run_dir: Path, phase: str, log_dir: Path) -> dict[str, Any]:
@@ -554,8 +642,8 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                 return 1
         preserve_cmds = validate_cmd_list(rb.get("preserve_evidence_commands"), "rollback.preserve_evidence_commands")
         cleanup_cmds = validate_cmd_list(rb.get("cleanup_commands"), "rollback.cleanup_commands")
-        path_cleanup_cmds = validate_cmd_list(rb.get("test_path_cleanup_commands"), "rollback.test_path_cleanup_commands")
-        validate_path_cleanup_commands(path_cleanup_cmds, f_root)
+        tf_config = rb.get("test_path_cleanup")
+        path_cleanup_cfg = validate_test_path_cleanup_config(tf_config, f_root) if tf_config is not None else None
         terminate_cmds = validate_cmd_list(rb.get("terminate_commands"), "rollback.terminate_commands")
         stop_timeout_ms = int(rb.get("stage_timeout_ms", 10_000))
         cleanup_timeout_ms = int(rb.get("cleanup_timeout_ms", 15_000))
@@ -572,7 +660,7 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
         status["phases"].append({"name": "preserve_evidence", "actions": preserve_results, "success": preserve_ok})
 
         # Phase 2: ownership + run-bound stop confirmation before destructive cleanup.
-        destructive_needed = bool(cleanup_cmds or path_cleanup_cmds)
+        destructive_needed = bool(cleanup_cmds or path_cleanup_cfg is not None)
         ownership_required = destructive_needed or bool(cfg.get("ownership"))
         own: dict[str, Any] = {"verified": True, "reason": None, "skipped": True, "container_state": None}
         if ownership_required:
@@ -701,14 +789,13 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
                     stop_stages_ok = False
             status["phases"].append({"name": f"stop_stage:{name}", **stage_rec})
 
-        # Phase 4b: deletion of test-owned paths is separate from safe
-        # terminate; runs only after preserve/ownership/stop confirmation,
-        # successful owned cleanup, and confirmed test-daemon stages.  Only
-        # explicit approved paths under ALLOWED_TEST_CLEANUP_ROOTS are allowed
-        # (validated at config load); wildcards and baseline paths are rejected.
-        path_cleanup_results = []
-        path_cleanup_skipped_reason = None
-        if path_cleanup_cmds:
+        # Phase 4b: fixed symlink-safe deletion operation for the exact
+        # approved test-owned paths of this run.  No external argv is executed
+        # for path deletion; runs only after preserve/ownership/stop
+        # confirmation, successful owned cleanup and confirmed daemon stages.
+        path_cleanup_report: Optional[dict[str, Any]] = None
+        path_cleanup_skipped_reason: Optional[str] = None
+        if path_cleanup_cfg is not None:
             if not destructive_allowed:
                 path_cleanup_skipped_reason = status["cleanup_skipped_reason"]
             elif not cleanup_phase_success:
@@ -716,24 +803,30 @@ def hook_rollback(cfg: dict[str, Any], f_root: Path) -> int:
             elif not stop_stages_ok:
                 path_cleanup_skipped_reason = "test_daemon_stages_not_confirmed"
             else:
-                for idx, argv in enumerate(path_cleanup_cmds):
-                    res = run_action(f"rollback-path-cleanup-{idx:02d}", argv, cleanup_timeout_ms, log_dir, run_dir)
-                    path_cleanup_results.append(res)
-                    if not res.get("success"):
-                        status["errors"].append(f"path_cleanup_failed:{idx}:exit={res.get('exit_code')}")
-                        status["residuals"].append("test_path_cleanup_failed")
-                        break
-            path_success = all(r.get("success") for r in path_cleanup_results) and path_cleanup_skipped_reason is None
+                try:
+                    path_cleanup_report = cleanup_exact_test_paths(path_cleanup_cfg["root"], path_cleanup_cfg["paths"])
+                except Exception as exc:
+                    path_cleanup_report = {
+                        "root": str(path_cleanup_cfg["root"]), "paths": [], "removed": [], "absent": [],
+                        "errors": [f"{type(exc).__name__}: {exc}"], "success": False,
+                    }
+                if path_cleanup_report.get("errors"):
+                    status["errors"].append("test_path_cleanup_failed")
+                    status["residuals"].append("test_path_cleanup_failed")
+            path_success = bool(path_cleanup_report is not None and path_cleanup_report.get("success"))
             status["phases"].append({
-                "name": "test_path_cleanup", "actions": path_cleanup_results,
-                "allowlist_roots": list(ALLOWED_TEST_CLEANUP_ROOTS),
+                "name": "test_path_cleanup",
+                "operation": "fixed_exact_paths",
+                "root": str(path_cleanup_cfg["root"]),
+                "approved_paths": list(path_cleanup_cfg["paths"]),
+                "report": path_cleanup_report,
                 "skipped_reason": path_cleanup_skipped_reason,
                 "success": bool(path_success),
             })
             if path_cleanup_skipped_reason is not None and destructive_needed:
                 status["residuals"].append(f"test_path_cleanup_skipped:{path_cleanup_skipped_reason}")
         else:
-            status["phases"].append({"name": "test_path_cleanup", "actions": [], "success": True})
+            status["phases"].append({"name": "test_path_cleanup", "actions": [], "skipped_reason": "not_configured", "success": True})
 
         # Phase 5: terminate daemon/distro last (even after earlier uncertainty,
         # but never deleting ambiguous resources).  The optional marker tells

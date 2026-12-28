@@ -19,6 +19,11 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+TEST_PATH_CLEANUP_EXACT_PATHS = (
+    "/var/lib/harnessport/t3",
+    "/var/lib/harnessport/t3-workspace",
+    "/run/harnessport-t3",
+)
 WATCHDOG = HERE / "f_only_watchdog.py"
 HOOKS = HERE / "t3_hooks.py"
 RUNNER = HERE / "t3_stage_runner.py"
@@ -551,6 +556,20 @@ class ClosureBase(unittest.TestCase):
         path = self.base / "supervisor-config.json"
         path.write_text(json.dumps(cfg), encoding="utf-8")
         return path, run_dir, hb_file, summary_file, metrics
+
+
+    def make_cleanup_root(self, name: str = "guest-root"):
+        root = self.base / name
+        for rel in ("var/lib/harnessport/t3", "var/lib/harnessport/t3-workspace", "run/harnessport-t3"):
+            d = root / rel
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "owned-file.txt").write_text("test-owned", encoding="utf-8")
+        outside = self.base / f"{name}-outside-sentinel.txt"
+        outside.write_text("must-stay", encoding="utf-8")
+        return root, outside
+
+    def cleanup_spec(self, root: Path) -> dict:
+        return {"root": str(root), "paths": list(TEST_PATH_CLEANUP_EXACT_PATHS)}
 
 
 class WatchdogClosure1Tests(ClosureBase):
@@ -1209,7 +1228,7 @@ class Closure2WatchdogTests(ClosureBase):
 
 
 class HooksClosure1Tests(ClosureBase):
-    def make_hook_config(self, *, stop_api=None, stop_owned=None, rollback_cleanup=None, rollback_path_cleanup=None, rollback_stages=None, rollback_terminate=None, ownership_mode="ok", stop_require=True, preserve_commands=None, container_id=None):
+    def make_hook_config(self, *, stop_api=None, stop_owned=None, rollback_cleanup=None, path_cleanup=None, rollback_stages=None, rollback_terminate=None, ownership_mode="ok", stop_require=True, preserve_commands=None, container_id=None):
         cid = container_id if container_id is not None else "a" * 64
         manifest = self.run_dir / "ownership-manifest.json"
         manifest.write_text(json.dumps({
@@ -1228,7 +1247,7 @@ class HooksClosure1Tests(ClosureBase):
         rollback_cfg = {
             "preserve_evidence_commands": preserve_cmds,
             "cleanup_commands": rollback_cleanup if rollback_cleanup is not None else [],
-            "test_path_cleanup_commands": rollback_path_cleanup if rollback_path_cleanup is not None else [],
+            "test_path_cleanup": path_cleanup,
             "stop_stages": rollback_stages or [],
             "terminate_commands": rollback_terminate or [],
             "stage_timeout_ms": 3000,
@@ -1390,11 +1409,12 @@ class HooksClosure1Tests(ClosureBase):
 
     def test_rollback_preserve_failure_inhibits_all_deletion_but_runs_safe_stop(self):
         order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         cfg, _ = self.make_hook_config(
             stop_require=False,
             preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve-fail", "9"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1404,9 +1424,10 @@ class HooksClosure1Tests(ClosureBase):
         lines = self.order_lines()
         self.assertIn("preserve-fail", lines)
         self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
-        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
         self.assertIn("harnessportd", lines)
         self.assertIn("terminate", lines)
+        self.assertTrue((cleanup_root / "var/lib/harnessport/t3/owned-file.txt").exists())
+        self.assertTrue(cleanup_outside.exists())
         status = self.read_json(self.run_dir / "rollback-status.json")
         self.assertEqual(status["cleanup_skipped_reason"], "evidence_preservation_failed")
         self.assertFalse(status["success"])
@@ -1415,10 +1436,11 @@ class HooksClosure1Tests(ClosureBase):
 
     def test_rollback_wrong_daemon_skips_all_deletion_but_runs_safe_stop(self):
         order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         cfg, _ = self.make_hook_config(
             ownership_mode="wrong_daemon",
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1428,20 +1450,22 @@ class HooksClosure1Tests(ClosureBase):
         self.assertEqual(rb.returncode, 1)
         lines = self.order_lines()
         self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
-        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
         self.assertIn("harnessportd", lines)
         self.assertIn("terminate", lines)
+        self.assertTrue((cleanup_root / "var/lib/harnessport/t3/owned-file.txt").exists())
+        self.assertTrue(cleanup_outside.exists())
         status = self.read_json(self.run_dir / "rollback-status.json")
         self.assertIn("ownership_uncertain", status["cleanup_skipped_reason"])
         self.assertFalse(status["success"])
 
     def test_rollback_partial_container_id_skips_all_deletion(self):
         order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         cfg, _ = self.make_hook_config(
             container_id="a" * 12,
             preserve_commands=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
         )
         self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
@@ -1449,8 +1473,9 @@ class HooksClosure1Tests(ClosureBase):
         self.assertEqual(rb.returncode, 1)
         lines = self.order_lines()
         self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
-        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
         self.assertIn("terminate", lines)
+        self.assertTrue((cleanup_root / "var/lib/harnessport/t3/owned-file.txt").exists())
+        self.assertTrue(cleanup_outside.exists())
         status = self.read_json(self.run_dir / "rollback-status.json")
         self.assertIn("manifest_invalid", status["cleanup_skipped_reason"])
         self.assertIn("full 64-hex", status["cleanup_skipped_reason"])
@@ -1458,9 +1483,10 @@ class HooksClosure1Tests(ClosureBase):
 
     def test_rollback_stale_stop_record_skips_all_deletion(self):
         order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         cfg, _ = self.make_hook_config(
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1475,9 +1501,10 @@ class HooksClosure1Tests(ClosureBase):
         self.assertEqual(rb.returncode, 1)
         lines = self.order_lines()
         self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
-        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
         self.assertIn("harnessportd", lines)
         self.assertIn("terminate", lines)
+        self.assertTrue((cleanup_root / "var/lib/harnessport/t3/owned-file.txt").exists())
+        self.assertTrue(cleanup_outside.exists())
         status = self.read_json(self.run_dir / "rollback-status.json")
         self.assertEqual(status["cleanup_skipped_reason"], "stop_not_confirmed")
         self.assertIn("stop_status_invalid:run_id_mismatch", status["errors"])
@@ -1536,33 +1563,127 @@ class HooksClosure1Tests(ClosureBase):
         self.assertEqual(status["cleanup_not_needed"], "never_created")
         self.assertTrue(status["success"])
 
-    def test_rollback_rejects_wildcard_and_baseline_path_cleanup_targets(self):
-        bad_targets = [
-            "/var/lib/harnessport/t3/*",
-            "/var/lib/docker",
-            "/var/lib/harnessport",
-            "/var/lib/harnessport/t3/../docker",
+    def test_rollback_rejects_invalid_fixed_path_cleanup_config(self):
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
+        sentinel = cleanup_root / "var/lib/harnessport/t3/owned-file.txt"
+        bad_specs = [
+            {"root": str(cleanup_root), "paths": ["/var/lib/harnessport/t3/*"]},
+            {"root": str(cleanup_root), "paths": ["/var/lib/docker"]},
+            {"root": str(cleanup_root), "paths": ["/var/lib/harnessport"]},
+            {"root": str(cleanup_root), "paths": ["/var/lib/harnessport/t3/../docker"]},
+            {"root": str(cleanup_root), "paths": ["var/lib/harnessport/t3"]},
+            {"root": "relative-root", "paths": list(TEST_PATH_CLEANUP_EXACT_PATHS)},
+            {"root": str(cleanup_root), "paths": list(TEST_PATH_CLEANUP_EXACT_PATHS),
+             "commands": [["/bin/rm", "-rf", "/var/lib/harnessport/t3"]]},
         ]
-        for idx, bad in enumerate(bad_targets):
+        for idx, bad in enumerate(bad_specs):
             order = self.run_dir / f"bad-path-order-{idx}.log"
             cfg, _ = self.make_hook_config(
-                rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order),
-                                        "path-cleanup-MUST-NOT-RUN", bad]],
+                path_cleanup=bad,
                 rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
             )
             rb = self.run_hook(cfg, "rollback")
-            self.assertEqual(rb.returncode, 1, f"bad target accepted: {bad}")
-            self.assertFalse(order.exists(), f"deletion command ran for rejected target {bad}")
+            self.assertEqual(rb.returncode, 1, f"bad path cleanup spec accepted: {bad}")
+            self.assertFalse(order.exists(), f"terminate command ran for rejected spec {bad}")
+            self.assertTrue(sentinel.exists(), f"sentinel deleted for rejected spec {bad}")
+            self.assertTrue(cleanup_outside.exists())
             status = self.read_json(self.run_dir / "rollback-status.json")
             self.assertFalse(status["success"])
-            self.assertTrue(any("test_path_cleanup_commands" in e for e in status["errors"]), status["errors"])
+            self.assertTrue(any("test_path_cleanup" in e for e in status["errors"]), status["errors"])
+
+    def test_rollback_fixed_path_cleanup_removes_exact_paths_after_daemons(self):
+        order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
+        cfg, _ = self.make_hook_config(
+            rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), order, "cleanup-container"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 0, self.read_json(self.run_dir / "rollback-status.json"))
+        for rel in TEST_PATH_CLEANUP_EXACT_PATHS:
+            self.assertFalse((cleanup_root / rel.lstrip("/")).exists(), f"test path not removed: {rel}")
+        self.assertTrue(cleanup_outside.exists(), "outside sentinel deleted")
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertTrue(status["success"])
+        phase = next(p for p in status["phases"] if p["name"] == "test_path_cleanup")
+        self.assertEqual(phase["operation"], "fixed_exact_paths")
+        self.assertTrue(phase["success"])
+        self.assertEqual(sorted(phase["report"]["removed"]), sorted(TEST_PATH_CLEANUP_EXACT_PATHS))
+        names = [p["name"] for p in status["phases"]]
+        self.assertLess(names.index("harnessportd"), names.index("test_path_cleanup"))
+        self.assertLess(names.index("test_path_cleanup"), names.index("terminate_daemon_and_distro_last"))
+        self.assertEqual(self.order_lines(), ["preserve", "cleanup-container", "harnessportd", "terminate"])
+
+    def test_fixed_path_cleanup_refuses_symlinks_without_traversal(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t3_hooks_path_cleanup_test", HOOKS)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        # Case 1: target root itself is a symlink to an outside directory.
+        actual = self.base / "outside-actual"
+        actual.mkdir()
+        (actual / "victim.txt").write_text("keep", encoding="utf-8")
+        root1, _ = self.make_cleanup_root("guest-root-link")
+        target1 = root1 / "var/lib/harnessport/t3"
+        import shutil
+        shutil.rmtree(target1)
+        target1.symlink_to(actual, target_is_directory=True)
+        report1 = mod.cleanup_exact_test_paths(root1, list(TEST_PATH_CLEANUP_EXACT_PATHS))
+        self.assertFalse(report1["success"])
+        self.assertTrue(any("symlink_refused" in e for e in report1["errors"]), report1["errors"])
+        self.assertTrue((actual / "victim.txt").exists(), "symlink target traversed/deleted")
+        # Case 2: a symlink entry inside a target directory is refused (no traversal).
+        root2, outside2 = self.make_cleanup_root("guest-root-entry-link")
+        link2 = root2 / "var/lib/harnessport/t3/evil-link"
+        outside_dir = self.base / "outside-dir2"
+        outside_dir.mkdir()
+        (outside_dir / "victim2.txt").write_text("keep", encoding="utf-8")
+        link2.symlink_to(outside_dir, target_is_directory=True)
+        report2 = mod.cleanup_exact_test_paths(root2, list(TEST_PATH_CLEANUP_EXACT_PATHS))
+        self.assertFalse(report2["success"])
+        self.assertTrue(any("symlink_refused" in e for e in report2["errors"]), report2["errors"])
+        self.assertTrue((outside_dir / "victim2.txt").exists(), "symlink entry target deleted")
+        self.assertTrue(outside2.exists())
+
+    def test_rollback_symlink_path_cleanup_fails_closed_and_terminate_runs(self):
+        order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
+        outside_dir = self.base / "symlink-outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "victim.txt").write_text("keep", encoding="utf-8")
+        target = cleanup_root / "var/lib/harnessport/t3"
+        (target / "evil-link").symlink_to(outside_dir, target_is_directory=True)
+        cfg, _ = self.make_hook_config(
+            path_cleanup=self.cleanup_spec(cleanup_root),
+            rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
+                              "commands": [[sys.executable, str(self.helpers / "order_helper.py"), order, "harnessportd"]]}],
+            rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), order, "terminate"]],
+        )
+        self.assertEqual(self.run_hook(cfg, "stop").returncode, 0)
+        rb = self.run_hook(cfg, "rollback")
+        self.assertEqual(rb.returncode, 1)
+        self.assertTrue((outside_dir / "victim.txt").exists(), "symlink target deleted")
+        self.assertTrue(cleanup_outside.exists())
+        self.assertIn("terminate", self.order_lines())
+        status = self.read_json(self.run_dir / "rollback-status.json")
+        self.assertFalse(status["success"])
+        self.assertIn("test_path_cleanup_failed", status["residuals"])
+        phase = next(p for p in status["phases"] if p["name"] == "test_path_cleanup")
+        self.assertFalse(phase["success"])
+        self.assertTrue(any("symlink_refused" in e for e in phase["report"]["errors"]), phase["report"])
 
     def test_rollback_path_cleanup_requires_stop_confirmation(self):
         order = str(self.run_dir / "order.log")
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         cfg, _ = self.make_hook_config(
             stop_api=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "stop-api-fail", "9"]],
             rollback_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-MUST-NOT-RUN"]],
-            rollback_path_cleanup=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "path-cleanup-MUST-NOT-RUN", f"/var/lib/harnessport/t3/{self.base.name}"]],
+            path_cleanup=self.cleanup_spec(cleanup_root),
             rollback_stages=[{"name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                               "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]]}],
             rollback_terminate=[[sys.executable, str(self.helpers / "order_helper.py"), str(order), "terminate"]],
@@ -1573,9 +1694,10 @@ class HooksClosure1Tests(ClosureBase):
         lines = self.order_lines()
         self.assertIn("stop-api-fail", lines)
         self.assertNotIn("cleanup-MUST-NOT-RUN", lines)
-        self.assertNotIn("path-cleanup-MUST-NOT-RUN", lines)
         self.assertIn("harnessportd", lines)
         self.assertIn("terminate", lines)
+        self.assertTrue((cleanup_root / "var/lib/harnessport/t3/owned-file.txt").exists())
+        self.assertTrue(cleanup_outside.exists())
         status = self.read_json(self.run_dir / "rollback-status.json")
         self.assertEqual(status["cleanup_skipped_reason"], "stop_not_confirmed")
         self.assertTrue(any(r.startswith("test_path_cleanup_skipped:") for r in status["residuals"]))
@@ -1736,6 +1858,7 @@ class Closure2SupervisorTests(ClosureBase):
         order = str(self.base / "order.log")
         wd_hooks = str(self.base / "watchdog-hooks.log")
         emergency = self.base / "emergency.log"
+        cleanup_root, cleanup_outside = self.make_cleanup_root()
         run_id = self.base.name
         write_json(state_file, {"ready": True, "guest_free_bytes": 8 * 1024 ** 3, "guest_run_bytes": 1000})
         write_json(manifest, {
@@ -1762,7 +1885,7 @@ class Closure2SupervisorTests(ClosureBase):
             "rollback": {
                 "preserve_evidence_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "preserve"]],
                 "cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-container"]],
-                "test_path_cleanup_commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "cleanup-test-path", f"/var/lib/harnessport/t3/{self.base.name}"]],
+                "test_path_cleanup": self.cleanup_spec(cleanup_root),
                 "stop_stages": [{
                     "name": "harnessportd", "owned_processes": [], "verify_ownership_command": ["/bin/true"],
                     "commands": [[sys.executable, str(self.helpers / "order_helper.py"), str(order), "harnessportd"]],
@@ -1838,12 +1961,19 @@ class Closure2SupervisorTests(ClosureBase):
         hook_rollback = self.read_json(run_dir / "rollback-status.json")
         self.assertTrue(hook_rollback["success"])
         self.assertFalse(hook_rollback["residuals"])
+        for rel in TEST_PATH_CLEANUP_EXACT_PATHS:
+            self.assertFalse((cleanup_root / rel.lstrip("/")).exists(), f"E2E test path not removed: {rel}")
+        self.assertTrue(cleanup_outside.exists(), "E2E outside sentinel deleted")
+        cleanup_phase = next(p for p in hook_rollback["phases"] if p["name"] == "test_path_cleanup")
+        self.assertEqual(cleanup_phase["operation"], "fixed_exact_paths")
+        self.assertTrue(cleanup_phase["success"])
+        self.assertEqual(sorted(cleanup_phase["report"]["removed"]), sorted(TEST_PATH_CLEANUP_EXACT_PATHS))
         hist = history.read_text(encoding="utf-8").splitlines()
         self.assertEqual(hist, ["r2-stopped", "r2-ready", "r5-stopped"])
-        # Exact hook order: stop, preserve, container cleanup, path cleanup,
-        # daemon stage, terminate.  No watchdog emergency/repeat teardown.
+        # Exact hook order: stop, preserve, container cleanup, daemon stage;
+        # fixed path cleanup executes in-process afterward with no external argv.
         self.assertEqual(Path(order).read_text(encoding="utf-8").splitlines(), [
-            "stop-api", "preserve", "cleanup-container", "harnessportd", "cleanup-test-path",
+            "stop-api", "preserve", "cleanup-container", "harnessportd",
         ])
 
 
