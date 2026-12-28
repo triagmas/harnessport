@@ -1650,6 +1650,46 @@ class HooksClosure1Tests(ClosureBase):
         self.assertTrue((outside_dir / "victim2.txt").exists(), "symlink entry target deleted")
         self.assertTrue(outside2.exists())
 
+    def test_fixed_path_cleanup_refuses_mount_crossings(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("t3_hooks_mount_test", HOOKS)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        root, outside = self.make_cleanup_root()
+        sentinel = root / "var/lib/harnessport/t3/owned-file.txt"
+        mounted = root / "var/lib/harnessport/t3/docker data"
+        mounted.mkdir()
+        encoded = str(mounted).replace(" ", "\\040")
+        mountinfo = self.base / "synthetic-mountinfo"
+        mountinfo.write_text(
+            "1 0 0:1 / / rw - ext4 none rw\n"
+            f"2 1 0:2 / {encoded} rw - tmpfs none rw\n",
+            encoding="utf-8",
+        )
+        report = mod.cleanup_exact_test_paths(root, list(TEST_PATH_CLEANUP_EXACT_PATHS), mountinfo_path=mountinfo)
+        self.assertFalse(report["success"])
+        self.assertTrue(any("mount_refused" in e for e in report["errors"]), report["errors"])
+        self.assertIn(str(mounted), report["mount_crossings"])
+        self.assertTrue(sentinel.exists(), "cleanup deleted target despite mount below it")
+        self.assertTrue(outside.exists())
+        # Exact target itself as a mountpoint and unavailable mountinfo both fail closed.
+        exact_info = self.base / "synthetic-mountinfo-exact"
+        exact_info.write_text(
+            f"1 0 0:1 / / rw - ext4 none rw\n2 1 0:2 / {root / 'run/harnessport-t3'} rw - tmpfs none rw\n",
+            encoding="utf-8",
+        )
+        report2 = mod.cleanup_exact_test_paths(root, list(TEST_PATH_CLEANUP_EXACT_PATHS), mountinfo_path=exact_info)
+        self.assertFalse(report2["success"])
+        self.assertTrue(any("mount_refused" in e for e in report2["errors"]), report2["errors"])
+        self.assertTrue(sentinel.exists())
+        report3 = mod.cleanup_exact_test_paths(
+            root, list(TEST_PATH_CLEANUP_EXACT_PATHS), mountinfo_path=self.base / "missing-mountinfo"
+        )
+        self.assertFalse(report3["success"])
+        self.assertTrue(any("mountinfo_unavailable" in e for e in report3["errors"]), report3["errors"])
+        self.assertTrue(sentinel.exists())
+
     def test_rollback_symlink_path_cleanup_fails_closed_and_terminate_runs(self):
         order = str(self.run_dir / "order.log")
         cleanup_root, cleanup_outside = self.make_cleanup_root()

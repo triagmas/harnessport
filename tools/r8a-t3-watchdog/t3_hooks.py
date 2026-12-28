@@ -13,9 +13,9 @@ Contract:
 - ``rollback`` runs strictly in order: preserve evidence, verify exact
   ownership/stop confirmation, clean owned container/image while daemon is
   alive, stop test-owned daemon stages in listed order (harnessportd, dockerd,
-  containerd), run the built-in fixed symlink-safe cleanup for the exact three
-  test-owned paths, then terminate the daemon/distro last.  Path cleanup never
-  executes external argv.  If stop/ownership is uncertain, destructive cleanup
+  containerd), run the built-in fixed symlink/mount-safe cleanup for the exact three
+  test-owned paths (O_NOFOLLOW/lstat, mountinfo and fd mount-id refusal), then
+  terminate the daemon/distro last.  Path cleanup never executes external argv.  If stop/ownership is uncertain, destructive cleanup
   is skipped (fail closed), later non-destructive stop/terminate steps still
   run, residuals are reported and exit is nonzero.
 - Local process ownership requires PID + /proc starttime + run marker in
@@ -277,6 +277,58 @@ def validate_test_path_cleanup_config(spec: Any, f_root: Path) -> dict[str, Any]
     return {"root": root_path, "paths": list(TEST_PATH_CLEANUP_EXACT_PATHS)}
 
 
+_MOUNTINFO_ESCAPES = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+
+
+def _unescape_mountinfo_field(field: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        return _MOUNTINFO_ESCAPES.get(match.group(1), match.group(0))
+    return re.sub(r"\\([0-7]{3})", repl, field)
+
+
+def read_mountpoints(mountinfo_path: Path = Path("/proc/self/mountinfo")) -> list[str]:
+    try:
+        text = Path(mountinfo_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HookError(f"mountinfo_unavailable:{exc}") from exc
+    mountpoints: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            raise HookError("mountinfo_malformed")
+        mountpoint = _unescape_mountinfo_field(parts[4])
+        if not mountpoint.startswith("/"):
+            raise HookError(f"mountinfo_invalid_mountpoint:{mountpoint!r}")
+        mountpoints.append(posixpath.normpath(mountpoint))
+    if not mountpoints:
+        raise HookError("mountinfo_empty")
+    return mountpoints
+
+
+def find_mount_crossings(root: Path, mountpoints: list[str]) -> list[str]:
+    root_norm = posixpath.normpath(str(root))
+    targets = [posixpath.normpath(posixpath.join(root_norm, rel.lstrip("/"))) for rel in TEST_PATH_CLEANUP_EXACT_PATHS]
+    crossings: set[str] = set()
+    for mp in mountpoints:
+        mp_norm = posixpath.normpath(mp)
+        for target in targets:
+            if _same_or_under_path(mp_norm, target):
+                crossings.add(mp_norm)
+                break
+    return sorted(crossings)
+
+
+def _fd_mount_id(fd: int) -> int:
+    try:
+        text = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HookError(f"fdinfo_unavailable:{exc}") from exc
+    match = re.search(r"(?m)^mnt_id:\s*(\d+)\s*$", text)
+    if not match:
+        raise HookError("mount_id_unavailable")
+    return int(match.group(1))
+
+
 def _open_dir_nofollow(name: str, *, dir_fd: Optional[int] = None) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     if dir_fd is None:
@@ -284,7 +336,7 @@ def _open_dir_nofollow(name: str, *, dir_fd: Optional[int] = None) -> int:
     return os.open(name, flags, dir_fd=dir_fd)
 
 
-def _open_parent_nofollow(root: Path, parts: list[str]) -> Optional[int]:
+def _open_parent_nofollow(root: Path, parts: list[str], mount_id: int) -> Optional[int]:
     try:
         fd = _open_dir_nofollow(str(root))
     except FileNotFoundError:
@@ -292,6 +344,8 @@ def _open_parent_nofollow(root: Path, parts: list[str]) -> Optional[int]:
     except OSError as exc:
         raise HookError(f"path_cleanup_root_open_failed:{exc}") from exc
     try:
+        if _fd_mount_id(fd) != mount_id:
+            raise HookError("mount_crossing_refused:root")
         for comp in parts:
             if not comp or comp == "." or comp == "..":
                 raise HookError(f"invalid path component: {comp!r}")
@@ -301,6 +355,12 @@ def _open_parent_nofollow(root: Path, parts: list[str]) -> Optional[int]:
                 return None
             except OSError as exc:
                 raise HookError(f"path_cleanup_parent_refused:{comp}:{exc}") from exc
+            try:
+                if _fd_mount_id(nxt) != mount_id:
+                    raise HookError(f"mount_crossing_refused:{comp}")
+            except Exception:
+                os.close(nxt)
+                raise
             os.close(fd)
             fd = nxt
         return fd
@@ -312,7 +372,7 @@ def _open_parent_nofollow(root: Path, parts: list[str]) -> Optional[int]:
         raise
 
 
-def _remove_entry_nofollow(parent_fd: int, name: str, rel: str) -> bool:
+def _remove_entry_nofollow(parent_fd: int, name: str, rel: str, mount_id: int) -> bool:
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
@@ -326,9 +386,11 @@ def _remove_entry_nofollow(parent_fd: int, name: str, rel: str) -> bool:
         except OSError as exc:
             raise HookError(f"directory_open_refused:{rel}:{exc}") from exc
         try:
+            if _fd_mount_id(child_fd) != mount_id:
+                raise HookError(f"mount_crossing_refused:{rel}")
             names = sorted(os.listdir(child_fd))
             for child in names:
-                _remove_entry_nofollow(child_fd, child, f"{rel}/{child}")
+                _remove_entry_nofollow(child_fd, child, f"{rel}/{child}", mount_id)
         finally:
             os.close(child_fd)
         os.rmdir(name, dir_fd=parent_fd)
@@ -339,22 +401,64 @@ def _remove_entry_nofollow(parent_fd: int, name: str, rel: str) -> bool:
     raise HookError(f"unsupported_file_type:{rel}")
 
 
-def cleanup_exact_test_paths(root: Path, paths: list[str]) -> dict[str, Any]:
-    """Fixed symlink-safe removal of the exact approved test-owned paths.
 
-    Every component is opened with O_NOFOLLOW and every entry is lstat-checked;
-    any symlink anywhere under a target raises symlink_refused without
-    traversing or deleting its target.  Only the three exact approved paths are
-    accepted; the operation never runs external commands.
+def cleanup_exact_test_paths(
+    root: Path,
+    paths: list[str],
+    *,
+    mountinfo_path: Path = Path("/proc/self/mountinfo"),
+) -> dict[str, Any]:
+    """Fixed symlink/mount-safe removal of the exact approved test-owned paths.
+
+    Before deleting anything, `/proc/self/mountinfo` is scanned and the whole
+    operation is refused if any mount point is at or beneath any target (or
+    if mountinfo is unavailable/malformed).
+    During traversal every opened directory's fdinfo mount id must equal the
+    root mount id (defence in depth against a mount crossing/race), every
+    component is opened with O_NOFOLLOW, every entry is lstat-checked and any
+    symlink anywhere under a target raises symlink_refused without traversing
+    or deleting its target.  Only the three exact paths are accepted; no
+    external command is executed.
     """
+    report: dict[str, Any] = {
+        "root": str(root), "paths": [], "removed": [], "absent": [], "errors": [],
+        "mount_crossings": [],
+    }
     if set(paths) != set(TEST_PATH_CLEANUP_EXACT_PATHS) or len(paths) != len(TEST_PATH_CLEANUP_EXACT_PATHS):
-        raise HookError("fixed cleanup requires exactly the approved test-owned paths")
-    report: dict[str, Any] = {"root": str(root), "paths": [], "removed": [], "absent": [], "errors": []}
+        report["errors"].append("fixed cleanup requires exactly the approved test-owned paths")
+        report["success"] = False
+        return report
+    try:
+        mountpoints = read_mountpoints(mountinfo_path)
+        crossings = find_mount_crossings(root, mountpoints)
+    except Exception as exc:
+        report["errors"].append(f"{type(exc).__name__}: {exc}")
+        report["success"] = False
+        return report
+    if crossings:
+        report["mount_crossings"] = crossings
+        report["errors"].extend(f"mount_refused:{mp}" for mp in crossings)
+        report["success"] = False
+        return report
+    try:
+        root_fd = _open_dir_nofollow(str(root))
+    except OSError as exc:
+        report["errors"].append(f"path_cleanup_root_open_failed:{exc}")
+        report["success"] = False
+        return report
+    try:
+        root_mount_id = _fd_mount_id(root_fd)
+    except Exception as exc:
+        report["errors"].append(f"{type(exc).__name__}: {exc}")
+        report["success"] = False
+        return report
+    finally:
+        os.close(root_fd)
     for path in TEST_PATH_CLEANUP_EXACT_PATHS:
         parts = [x for x in path.split("/") if x]
         rec: dict[str, Any] = {"path": path, "success": False, "state": None}
         try:
-            parent_fd = _open_parent_nofollow(root, parts[:-1])
+            parent_fd = _open_parent_nofollow(root, parts[:-1], root_mount_id)
             if parent_fd is None:
                 rec["success"] = True
                 rec["state"] = "absent"
@@ -362,7 +466,7 @@ def cleanup_exact_test_paths(root: Path, paths: list[str]) -> dict[str, Any]:
                 report["paths"].append(rec)
                 continue
             try:
-                removed = _remove_entry_nofollow(parent_fd, parts[-1], path)
+                removed = _remove_entry_nofollow(parent_fd, parts[-1], path, root_mount_id)
             finally:
                 os.close(parent_fd)
             rec["success"] = True
