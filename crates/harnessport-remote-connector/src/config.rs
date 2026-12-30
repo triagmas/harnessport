@@ -101,7 +101,10 @@ impl ConnectorConfig {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if unix_mode_enforced(path) && metadata.permissions().mode() & 0o022 != 0 {
+            // Fail closed on POSIX permission bits: if the filesystem does not
+            // enforce them, owner/group/world checks below cannot prove safety
+            // and must reject rather than waive enforcement.
+            if metadata.permissions().mode() & 0o022 != 0 {
                 return Err(PortError::new(
                     ErrorCode::PermissionRequired,
                     "remote config не должен быть group/world-writable",
@@ -181,26 +184,6 @@ impl ConnectorConfig {
     pub fn adapter(&self, id: &str) -> Option<&AdapterConfig> {
         self.adapters.iter().find(|adapter| adapter.id == id)
     }
-}
-
-/// Probes whether POSIX mode bits are enforced (drvfs reports 0777); on such
-/// filesystems ACL enforcement is NOT VERIFIED here.
-#[cfg(unix)]
-fn unix_mode_enforced(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Some(parent) = path.parent() else {
-        return true;
-    };
-    let probe = parent.join(format!(".r8b-mode-probe-{}", std::process::id()));
-    if std::fs::write(&probe, b"x").is_err() {
-        return true;
-    }
-    let enforced = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600)).is_ok()
-        && std::fs::metadata(&probe)
-            .map(|meta| meta.permissions().mode() & 0o777 == 0o600)
-            .unwrap_or(true);
-    let _ = std::fs::remove_file(&probe);
-    enforced
 }
 
 pub fn validate_token(name: &str, value: &str) -> Result<(), PortError> {

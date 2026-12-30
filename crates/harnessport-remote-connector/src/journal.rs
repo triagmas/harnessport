@@ -492,6 +492,8 @@ fn prepare_state_dir(path: &Path) -> Result<(), PortError> {
     Ok(())
 }
 
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
     let parent = path
         .parent()
@@ -500,35 +502,88 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| journal_error("journal filename"))?;
-    let temp = parent.join(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        now_nanos()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let mut opened = None;
+    for _ in 0..32 {
+        let sequence = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{name}.tmp-{}-{}-{}",
+            std::process::id(),
+            now_nanos(),
+            sequence
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => {
+                opened = Some((temp, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(journal_error(&error.to_string())),
+        }
     }
-    let mut file = options
-        .open(&temp)
-        .map_err(|error| journal_error(&error.to_string()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+    let Some((temp, mut file)) = opened else {
+        return Err(journal_error("не удалось выделить временный файл журнала"));
+    };
+    let write_result: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        inject_fault(1)?;
+        file.write_all(bytes)?;
+        inject_fault(2)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
         let _ = std::fs::remove_file(&temp);
         return Err(journal_error(&error.to_string()));
     }
-    drop(file);
+    inject_fault(3).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        journal_error(&error.to_string())
+    })?;
     if let Err(error) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
         return Err(journal_error(&error.to_string()));
     }
-    #[cfg(unix)]
-    if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
-    }
+    // Parent open/sync errors are not ignorable: without the directory fsync
+    // the rename may not be durable after a crash.
+    inject_fault(4).map_err(|error| journal_error(&error.to_string()))?;
+    let directory =
+        std::fs::File::open(parent).map_err(|error| journal_error(&error.to_string()))?;
+    directory
+        .sync_all()
+        .map_err(|error| journal_error(&error.to_string()))?;
     Ok(())
+}
+
+/// Test-only deterministic fault injection for atomic_write stages:
+/// 1 before write, 2 before file fsync, 3 before rename, 4 before parent open/sync.
+fn inject_fault(point: u8) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if FAULT_POINT.with(|cell| cell.get()) == point {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected journal write fault",
+            ));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAULT_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 fn with_lock<T>(
@@ -600,4 +655,57 @@ fn journal_error(message: &str) -> PortError {
         ErrorCode::JournalUnavailable,
         format!("durable journal: {message}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_fault(point: u8) {
+        FAULT_POINT.with(|cell| cell.set(point));
+    }
+
+    #[test]
+    fn atomic_write_propagates_faults_cleans_own_temp_and_keeps_previous_on_pre_rename_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "harnessport-journal-atomic-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let target = root.join("journal.json");
+        std::fs::write(&target, b"OLD").expect("old");
+        for point in 1..=3u8 {
+            set_fault(point);
+            let result = atomic_write(&target, b"NEW");
+            set_fault(0);
+            assert!(result.is_err(), "fault point {point} must propagate");
+            assert_eq!(
+                std::fs::read(&target).expect("target"),
+                b"OLD",
+                "point {point}"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(&root)
+                .expect("read dir")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            assert_eq!(leftovers, vec![std::ffi::OsString::from("journal.json")]);
+        }
+        // Rename already committed; parent open/sync failure must still be
+        // propagated even though the target file now contains the new bytes.
+        set_fault(4);
+        let result = atomic_write(&target, b"NEW");
+        set_fault(0);
+        assert!(result.is_err(), "parent open/sync fault must propagate");
+        assert_eq!(std::fs::read(&target).expect("target"), b"NEW");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("journal.json")]);
+
+        atomic_write(&target, b"FINAL").expect("normal write");
+        assert_eq!(std::fs::read(&target).expect("target"), b"FINAL");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

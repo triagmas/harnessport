@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -282,6 +284,7 @@ pub fn load_r8b_config(path: &FsPath) -> Result<R8bConfig, PortError> {
             "r8b-config должен быть обычным файлом",
         ));
     }
+    validate_local_path(path, "r8b-config")?;
     check_not_group_world_writable(path, "r8b-config")?;
     let bytes = std::fs::read(path)
         .map_err(|error| PortError::new(ErrorCode::EngineError, format!("r8b-config: {error}")))?;
@@ -435,42 +438,12 @@ fn validate_host(raw: &RemoteHostFile) -> Result<RemoteHostConfig, PortError> {
     {
         return Err(PortError::invalid_input("reconnect limits невалидны"));
     }
-    let ssh_program = absolute_regular_file(&raw.ssh_program, "ssh_program")?;
-    let identity_file = absolute_regular_file(&raw.identity_file, "identity_file")?;
-    let known_hosts = absolute_regular_file(&raw.known_hosts, "known_hosts")?;
-    #[cfg(unix)]
-    {
-        if unix_mode_enforced(&ssh_program) {
-            use std::os::unix::fs::PermissionsExt;
-            let exec = std::fs::metadata(&ssh_program)
-                .map_err(|error| PortError::invalid_input(error.to_string()))?
-                .permissions()
-                .mode();
-            if exec & 0o111 == 0 {
-                return Err(PortError::invalid_input(
-                    "ssh_program должен быть исполняемым",
-                ));
-            }
-        }
-        if unix_mode_enforced(&identity_file) {
-            use std::os::unix::fs::PermissionsExt;
-            let key_mode = std::fs::metadata(&identity_file)
-                .map_err(|error| PortError::invalid_input(error.to_string()))?
-                .permissions()
-                .mode();
-            if key_mode & 0o077 != 0 {
-                return Err(PortError::new(
-                    ErrorCode::PermissionRequired,
-                    "identity_file должен быть доступен только владельцу (0600)",
-                ));
-            }
-        }
-    }
-    check_not_group_world_writable(&known_hosts, "known_hosts")?;
+    let ssh_program = validate_local_ssh_program(&raw.ssh_program)?;
+    let identity_file = validate_local_identity(&raw.identity_file)?;
+    let known_hosts = validate_local_known_hosts(&raw.known_hosts)?;
     let ssh_config = match &raw.ssh_config {
         Some(path) => {
-            let path = absolute_regular_file(path, "ssh_config")?;
-            check_not_group_world_writable(&path, "ssh_config")?;
+            let path = validate_local_untrusted_file(path, "ssh_config")?;
             let text = std::fs::read_to_string(&path)
                 .map_err(|error| PortError::invalid_input(format!("ssh_config: {error}")))?;
             if text
@@ -517,10 +490,19 @@ fn validate_host(raw: &RemoteHostFile) -> Result<RemoteHostConfig, PortError> {
     })
 }
 
-fn absolute_regular_file(path: &FsPath, name: &str) -> Result<PathBuf, PortError> {
-    if !path.is_absolute() {
+/// Rejects local paths whose textual form could be reinterpreted by OpenSSH:
+/// whitespace, OpenSSH `%` tokens, shell/variable metacharacters and ambiguous
+/// path components are all invalid. The effective argv always uses the exact
+/// validated `Path` value for `-i` and `UserKnownHostsFile=`.
+fn validate_local_path(path: &FsPath, name: &str) -> Result<(), PortError> {
+    let Some(text) = path.to_str() else {
         return Err(PortError::invalid_input(format!(
-            "{name} должен быть абсолютным"
+            "{name}: путь должен быть UTF-8"
+        )));
+    };
+    if text.is_empty() || text.len() > 4096 || text.ends_with('/') || text.contains("//") {
+        return Err(PortError::invalid_input(format!(
+            "{name}: недопустимый локальный путь"
         )));
     }
     if path
@@ -529,6 +511,43 @@ fn absolute_regular_file(path: &FsPath, name: &str) -> Result<PathBuf, PortError
     {
         return Err(PortError::invalid_input(format!(
             "{name} не должен содержать . или .."
+        )));
+    }
+    #[cfg(unix)]
+    {
+        if !text.starts_with('/')
+            || !text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || "/._@+-".contains(ch))
+        {
+            return Err(PortError::invalid_input(format!(
+                "{name}: недопустимые символы в локальном пути (пробелы, кавычки, \
+                 escape-последовательности, %, ~, $ и т.п.)"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !path.is_absolute()
+            || text.chars().any(|ch| {
+                ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, '%' | '$' | '"' | '\'' | '~' | '`' | ';' | ',' | '=')
+            })
+        {
+            return Err(PortError::invalid_input(format!(
+                "{name}: недопустимые символы в локальном пути"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn absolute_regular_file(path: &FsPath, name: &str) -> Result<PathBuf, PortError> {
+    validate_local_path(path, name)?;
+    if !path.is_absolute() {
+        return Err(PortError::invalid_input(format!(
+            "{name} должен быть абсолютным"
         )));
     }
     let meta = std::fs::symlink_metadata(path)
@@ -541,48 +560,78 @@ fn absolute_regular_file(path: &FsPath, name: &str) -> Result<PathBuf, PortError
     Ok(path.to_path_buf())
 }
 
-/// Probes whether POSIX mode bits are actually enforced on this filesystem
-/// (drvfs on `/mnt/f` reports 0777 for everything). On such mounts the mode
-/// check cannot distinguish safe files; ACL enforcement is NOT VERIFIED by
-/// hermetic tests, matching the approved plan.
 #[cfg(unix)]
-fn unix_mode_enforced(path: &FsPath) -> bool {
+fn unix_mode(path: &FsPath, name: &str) -> Result<u32, PortError> {
     use std::os::unix::fs::PermissionsExt;
-    let Some(parent) = path.parent() else {
-        return true;
-    };
-    let probe = parent.join(format!(".r8b-mode-probe-{}", std::process::id()));
-    if std::fs::write(&probe, b"x").is_err() {
-        return true;
-    }
-    let enforced = std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600)).is_ok()
-        && std::fs::metadata(&probe)
-            .map(|meta| meta.permissions().mode() & 0o777 == 0o600)
-            .unwrap_or(true);
-    let _ = std::fs::remove_file(&probe);
-    enforced
+    Ok(std::fs::symlink_metadata(path)
+        .map_err(|error| PortError::invalid_input(format!("{name}: {error}")))?
+        .permissions()
+        .mode())
 }
 
+/// POSIX mode checks are unconditional on Unix. If the filesystem cannot
+/// enforce/represent the required bits (for example drvfs reporting 0777 for
+/// every file), validation fails closed instead of guessing that modes are
+/// "not enforced" and silently skipping the check.
 fn check_not_group_world_writable(path: &FsPath, name: &str) -> Result<(), PortError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if unix_mode_enforced(path) {
-            let mode = std::fs::metadata(path)
-                .map_err(|error| PortError::invalid_input(format!("{name}: {error}")))?
-                .permissions()
-                .mode();
-            if mode & 0o022 != 0 {
-                return Err(PortError::new(
-                    ErrorCode::PermissionRequired,
-                    format!("{name} не должен быть group/world-writable"),
-                ));
-            }
+        if unix_mode(path, name)? & 0o022 != 0 {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                format!("{name} не должен быть group/world-writable"),
+            ));
         }
     }
     #[cfg(not(unix))]
     let _ = (path, name);
     Ok(())
+}
+
+fn validate_local_ssh_program(path: &FsPath) -> Result<PathBuf, PortError> {
+    let path = absolute_regular_file(path, "ssh_program")?;
+    #[cfg(unix)]
+    {
+        let mode = unix_mode(&path, "ssh_program")?;
+        if mode & 0o100 == 0 {
+            return Err(PortError::invalid_input(
+                "ssh_program должен быть исполняемым владельцем",
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "ssh_program не должен быть group/world-writable",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn validate_local_identity(path: &FsPath) -> Result<PathBuf, PortError> {
+    let path = absolute_regular_file(path, "identity_file")?;
+    #[cfg(unix)]
+    {
+        if unix_mode(&path, "identity_file")? & 0o077 != 0 {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "identity_file должен быть доступен только владельцу (0600)",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn validate_local_known_hosts(path: &FsPath) -> Result<PathBuf, PortError> {
+    let path = absolute_regular_file(path, "known_hosts")?;
+    check_not_group_world_writable(&path, "known_hosts")?;
+    Ok(path)
+}
+
+fn validate_local_untrusted_file(path: &FsPath, name: &str) -> Result<PathBuf, PortError> {
+    let path = absolute_regular_file(path, name)?;
+    check_not_group_world_writable(&path, name)?;
+    Ok(path)
 }
 
 fn validate_token(name: &str, value: &str) -> Result<(), PortError> {
@@ -806,29 +855,25 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, PortError> {
 
 /// Validates that host values cannot smuggle ssh options or escape pinning.
 pub fn validate_ssh_host(host: &RemoteHostConfig) -> Result<(), PortError> {
-    if !host.ssh_program.is_absolute() || !host.ssh_program.is_file() {
-        return Err(PortError::invalid_input("ssh_program недоступен"));
-    }
     validate_hostname(&host.hostname)?;
     validate_user(&host.user)?;
     validate_remote_path(&host.remote_connector, "remote_connector")?;
     validate_remote_path(&host.remote_config, "remote_config")?;
+    validate_local_ssh_program(&host.ssh_program)?;
+    validate_local_identity(&host.identity_file)?;
+    validate_local_known_hosts(&host.known_hosts)?;
+    if let Some(ssh_config) = &host.ssh_config {
+        validate_local_untrusted_file(ssh_config, "ssh_config")?;
+    }
+    if host.port == 0 {
+        return Err(PortError::invalid_input("ssh port вне границ"));
+    }
     validate_known_hosts(
         &host.known_hosts,
         &host.hostname,
         host.port,
         &host.host_key_fingerprint,
     )?;
-    if host
-        .identity_file
-        .components()
-        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-        || !host.identity_file.is_absolute()
-    {
-        return Err(PortError::invalid_input(
-            "identity_file должен быть абсолютным без . и ..",
-        ));
-    }
     Ok(())
 }
 
@@ -984,27 +1029,55 @@ impl SshChannel {
 impl SshInner {
     async fn read_line(&mut self) -> Result<String, PortError> {
         let mut line = Vec::new();
-        self.stdout
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|_| {
+        loop {
+            let buffer = self.stdout.fill_buf().await.map_err(|_| {
+                self.closed = true;
                 PortError::new(ErrorCode::Disconnected, "ssh transport чтение не удалось")
             })?;
-        if line.is_empty() {
-            return Err(PortError::new(
-                ErrorCode::Disconnected,
-                "ssh transport закрыт",
-            ));
-        }
-        if line.len() > MAX_FRAME_BYTES {
-            return Err(PortError::new(
-                ErrorCode::EngineError,
-                "ssh frame превышает лимит",
-            ));
+            if buffer.is_empty() {
+                self.closed = true;
+                return if line.is_empty() {
+                    Err(PortError::new(
+                        ErrorCode::Disconnected,
+                        "ssh transport закрыт",
+                    ))
+                } else {
+                    Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "ssh frame оборван без перевода строки",
+                    ))
+                };
+            }
+            if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                let take = newline + 1;
+                if line.len().saturating_add(take) > MAX_FRAME_BYTES {
+                    self.closed = true;
+                    return Err(PortError::new(
+                        ErrorCode::EngineError,
+                        "ssh frame превышает лимит",
+                    ));
+                }
+                line.extend_from_slice(&buffer[..take]);
+                self.stdout.consume(take);
+                break;
+            }
+            let available = buffer.len();
+            if line.len().saturating_add(available) > MAX_FRAME_BYTES {
+                self.closed = true;
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "ssh frame превышает лимит (нет перевода строки)",
+                ));
+            }
+            line.extend_from_slice(buffer);
+            self.stdout.consume(available);
         }
         String::from_utf8(line)
             .map(|line| line.trim_end_matches(['\r', '\n']).to_string())
-            .map_err(|_| PortError::new(ErrorCode::EngineError, "ssh frame не UTF-8"))
+            .map_err(|_| {
+                self.closed = true;
+                PortError::new(ErrorCode::EngineError, "ssh frame не UTF-8")
+            })
     }
 
     async fn call(
@@ -1312,32 +1385,81 @@ impl R8bState {
 
     pub fn save(&self, directory: &FsPath) -> Result<(), PortError> {
         let path = directory.join(STATE_FILE);
-        let temporary = directory.join(format!("{STATE_FILE}.tmp"));
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| {
             PortError::new(
                 ErrorCode::JournalUnavailable,
                 format!("r8b-state.json: {error}"),
             )
         })?;
-        std::fs::write(&temporary, bytes).map_err(|error| {
-            PortError::new(
-                ErrorCode::JournalUnavailable,
-                format!("r8b-state.json: {error}"),
-            )
-        })?;
+        atomic_write_state(directory, &path, &bytes)
+    }
+}
+
+static STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn state_error(message: impl std::fmt::Display) -> PortError {
+    PortError::new(
+        ErrorCode::JournalUnavailable,
+        format!("r8b-state.json: {message}"),
+    )
+}
+
+/// Writes state via a unique `create_new` temp file, fsyncs the file, atomically
+/// renames it, then fsyncs the parent directory. No predictable temp path is
+/// ever followed or reused, and every open/write/permission/rename/sync error is
+/// propagated. Only the temp file created by this call is removed on failure.
+fn atomic_write_state(directory: &FsPath, path: &FsPath, bytes: &[u8]) -> Result<(), PortError> {
+    let mut chosen = None;
+    for _ in 0..32 {
+        let sequence = STATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = directory.join(format!(
+            ".{STATE_FILE}.tmp-{}-{}",
+            std::process::id(),
+            sequence
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                chosen = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(state_error(error)),
+        }
+    }
+    let Some((temporary, mut file)) = chosen else {
+        return Err(state_error("не удалось выделить временный файл"));
+    };
+    let write_result = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        std::fs::rename(&temporary, &path).map_err(|error| {
-            PortError::new(
-                ErrorCode::JournalUnavailable,
-                format!("r8b-state.json: {error}"),
-            )
-        })?;
-        Ok(())
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(state_error(error));
     }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(state_error(error));
+    }
+    #[cfg(unix)]
+    {
+        let directory_file = std::fs::File::open(directory).map_err(state_error)?;
+        directory_file.sync_all().map_err(state_error)?;
+    }
+    Ok(())
 }
 
 fn attachment_key(
@@ -1383,6 +1505,13 @@ struct HostRuntime {
     desired_online: bool,
     connect_seq: u64,
     monitor_started: bool,
+}
+
+#[derive(Clone)]
+struct ChannelBinding {
+    generation: u64,
+    connect_seq: u64,
+    channel: Arc<dyn RemoteChannel>,
 }
 
 /// Owns R8b configuration, live host sessions, durable metadata and grants.
@@ -1435,14 +1564,10 @@ impl R8bManager {
 
     /// Replaces config, drops stale sessions and resets runtime states.
     pub fn set_config(&self, mut config: R8bConfig) {
-        let generation = self
-            .config
-            .lock()
-            .expect("r8b config")
-            .generation
-            .wrapping_add(1);
-        config.generation = generation;
         let mut hosts = self.hosts.lock().expect("r8b hosts");
+        let mut current_config = self.config.lock().expect("r8b config");
+        let generation = current_config.generation.wrapping_add(1);
+        config.generation = generation;
         // Close channels for hosts whose config changed or disappeared.
         let existing: Vec<(String, Option<Arc<dyn RemoteChannel>>)> = hosts
             .iter_mut()
@@ -1452,7 +1577,7 @@ impl R8bManager {
                 (id.clone(), channel)
             })
             .collect();
-        *self.config.lock().expect("r8b config") = config.clone();
+        *current_config = config.clone();
         hosts.clear();
         for host in &config.hosts {
             hosts.insert(
@@ -1478,6 +1603,7 @@ impl R8bManager {
                 },
             );
         }
+        drop(current_config);
         drop(hosts);
         for (_, channel) in existing {
             if let Some(channel) = channel {
@@ -1493,9 +1619,62 @@ impl R8bManager {
         state.save(&self.state_dir)
     }
 
-    pub fn statuses(&self) -> Vec<RemoteHostStatus> {
+    fn env_grant_scope(environment: &EnvironmentId) -> GrantScope {
+        GrantScope {
+            environment_id: environment.clone(),
+            installation_id: None,
+            engine_id: None,
+            session_ref: None,
+            task_id: None,
+        }
+    }
+
+    fn check_env_grants_in(
+        config: &R8bConfig,
+        permissions: &[&str],
+        environment: &EnvironmentId,
+    ) -> Result<(), PortError> {
+        let now = SystemTime::now();
+        let scope = Self::env_grant_scope(environment);
+        for permission in permissions {
+            if config.grants.expiry_for(permission, &scope, now).is_none() {
+                return Err(PortError::permission_required(format!(
+                    "нет действующего R8b grant {permission} для environment"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_env_grants(
+        &self,
+        permissions: &[&str],
+        environment: &EnvironmentId,
+    ) -> Result<u64, PortError> {
         let config = self.config.lock().expect("r8b config");
+        Self::check_env_grants_in(&config, permissions, environment)?;
+        Ok(config.generation)
+    }
+
+    fn require_env_grants_at(
+        &self,
+        permissions: &[&str],
+        environment: &EnvironmentId,
+        expected_generation: u64,
+    ) -> Result<u64, PortError> {
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != expected_generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время вызова",
+            ));
+        }
+        Self::check_env_grants_in(&config, permissions, environment)?;
+        Ok(expected_generation)
+    }
+
+    pub fn statuses(&self) -> Vec<RemoteHostStatus> {
         let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
         config
             .hosts
             .iter()
@@ -1722,14 +1901,112 @@ impl R8bManager {
         }
     }
 
-    fn channel(&self, host_id: &str) -> Result<Arc<dyn RemoteChannel>, PortError> {
-        self.ensure_online(host_id)?;
-        self.hosts
-            .lock()
-            .expect("r8b hosts")
-            .get(host_id)
-            .and_then(|runtime| runtime.channel.clone())
-            .ok_or_else(|| PortError::new(ErrorCode::RemoteUnavailable, "remote host не online"))
+    fn current_channel_binding(&self, host_id: &str) -> Result<ChannelBinding, PortError> {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let runtime = hosts.get(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::RemoteUnavailable,
+                "remote host не сконфигурирован",
+            )
+        })?;
+        if !runtime.desired_online || runtime.status.state != RemoteHostState::Online {
+            return Err(PortError::new(
+                ErrorCode::RemoteUnavailable,
+                "remote host не online",
+            ));
+        }
+        let channel = runtime
+            .channel
+            .clone()
+            .ok_or_else(|| PortError::new(ErrorCode::RemoteUnavailable, "remote host не online"))?;
+        let generation = self.config.lock().expect("r8b config").generation;
+        if runtime.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b сессия устарела после смены конфигурации",
+            ));
+        }
+        Ok(ChannelBinding {
+            generation,
+            connect_seq: runtime.connect_seq,
+            channel,
+        })
+    }
+
+    fn binding_error(&self, host_id: &str, binding: &ChannelBinding) -> Option<PortError> {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config_generation = self.config.lock().expect("r8b config").generation;
+        if config_generation != binding.generation {
+            return Some(PortError::permission_required(
+                "R8b конфигурация изменилась во время вызова",
+            ));
+        }
+        let Some(runtime) = hosts.get(host_id) else {
+            return Some(PortError::new(
+                ErrorCode::Disconnected,
+                "remote host удалён во время вызова",
+            ));
+        };
+        if runtime.generation != binding.generation
+            || runtime.connect_seq != binding.connect_seq
+            || !runtime.desired_online
+            || runtime.status.state != RemoteHostState::Online
+            || runtime
+                .channel
+                .as_ref()
+                .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+                != Some(true)
+        {
+            return Some(PortError::new(
+                ErrorCode::Disconnected,
+                "канал remote host заменён/закрыт во время вызова",
+            ));
+        }
+        None
+    }
+
+    async fn call_on_binding(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+    ) -> Result<Value, PortError> {
+        if let Some(binding_error) = self.binding_error(host_id, binding) {
+            return Err(binding_error);
+        }
+        let result = binding.channel.call(method, params, scope).await;
+        if let Some(binding_error) = self.binding_error(host_id, binding) {
+            return Err(binding_error);
+        }
+        if let Err(error) = &result {
+            if matches!(
+                error.code,
+                ErrorCode::Disconnected | ErrorCode::RemoteUnavailable | ErrorCode::Timeout
+            ) || binding.channel.is_closed()
+            {
+                self.mark_reconnecting(host_id, Some(binding));
+            }
+        }
+        result
+    }
+
+    async fn channel_call_expected(
+        &self,
+        host_id: &str,
+        expected_generation: u64,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+    ) -> Result<Value, PortError> {
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != expected_generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время вызова",
+            ));
+        }
+        self.call_on_binding(host_id, &binding, method, params, scope)
+            .await
     }
 
     /// Performs a scoped channel call and tracks transport loss.
@@ -1740,26 +2017,29 @@ impl R8bManager {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        let channel = self.channel(host_id)?;
-        let result = channel.call(method, params, scope).await;
-        if let Err(error) = &result {
-            if matches!(
-                error.code,
-                ErrorCode::Disconnected | ErrorCode::RemoteUnavailable | ErrorCode::Timeout
-            ) || channel.is_closed()
-            {
-                self.mark_reconnecting(host_id);
-            }
-        }
-        result
+        let generation = self.config_generation();
+        self.channel_call_expected(host_id, generation, method, params, scope)
+            .await
     }
 
     /// Synchronously marks an online host as reconnecting. The per-host
     /// monitor task drives bounded backoff, keeping async future types
     /// acyclic across the reconnect/refresh path.
-    fn mark_reconnecting(&self, host_id: &str) {
+    fn mark_reconnecting(&self, host_id: &str, binding: Option<&ChannelBinding>) {
         let mut hosts = self.hosts.lock().expect("r8b hosts");
         if let Some(runtime) = hosts.get_mut(host_id) {
+            if let Some(binding) = binding {
+                if runtime.generation != binding.generation
+                    || runtime.connect_seq != binding.connect_seq
+                    || runtime
+                        .channel
+                        .as_ref()
+                        .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+                        != Some(true)
+                {
+                    return;
+                }
+            }
             if runtime.status.state == RemoteHostState::Online {
                 runtime.status.state = RemoteHostState::Reconnecting;
                 runtime.status.connected_since = None;
@@ -1913,7 +2193,7 @@ impl R8bManager {
                 match state {
                     RemoteHostState::Online => {
                         if channel.map(|channel| channel.is_closed()).unwrap_or(true) {
-                            manager.mark_reconnecting(&host_id);
+                            manager.mark_reconnecting(&host_id, None);
                         }
                     }
                     RemoteHostState::Reconnecting => {
@@ -2015,37 +2295,186 @@ impl R8bManager {
         self: &Arc<Self>,
         host_id: &str,
     ) -> Result<RuntimeInventory, PortError> {
+        self.refresh_inventory_at(host_id, None).await
+    }
+
+    async fn refresh_inventory_at(
+        self: &Arc<Self>,
+        host_id: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<RuntimeInventory, PortError> {
         let host = self
             .host_config(host_id)
             .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
+        let generation = match expected_generation {
+            Some(generation) => self.require_env_grants_at(
+                &["remote.inventory.read"],
+                &host.environment_id,
+                generation,
+            )?,
+            None => self.require_env_grants(&["remote.inventory.read"], &host.environment_id)?,
+        };
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до refresh inventory",
+            ));
+        }
         let value = self
-            .channel_call(host_id, "runtime.inventory", json!({}), None)
+            .call_on_binding(host_id, &binding, "runtime.inventory", json!({}), None)
             .await?;
+        // Re-check authorization/generation/binding before parsing or exposing
+        // any part of the peer response.
+        self.require_env_grants_at(&["remote.inventory.read"], &host.environment_id, generation)?;
+        if let Some(error) = self.binding_error(host_id, &binding) {
+            return Err(error);
+        }
         let inventory: RuntimeInventory =
             serde_json::from_value(value.get("inventory").cloned().unwrap_or(Value::Null))
                 .map_err(|_| {
                     PortError::new(ErrorCode::NotVerified, "remote inventory shape невалиден")
                 })?;
         validate_remote_inventory(&host, &inventory)?;
-        let mut hosts = self.hosts.lock().expect("r8b hosts");
-        if let Some(runtime) = hosts.get_mut(host_id) {
-            runtime.inventory = Some(inventory.clone());
-            runtime.status.last_seen_at = Some(now_rfc3339());
+        self.invalidate_stale_attachments(host_id, &host.environment_id, &inventory, generation)?;
+        self.require_env_grants_at(&["remote.inventory.read"], &host.environment_id, generation)?;
+        if let Some(error) = self.binding_error(host_id, &binding) {
+            return Err(error);
         }
+        let mut hosts = self.hosts.lock().expect("r8b hosts");
+        let runtime = hosts.get_mut(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::RemoteUnavailable,
+                "remote host удалён во время refresh",
+            )
+        })?;
+        if runtime.generation != generation
+            || runtime.connect_seq != binding.connect_seq
+            || !runtime.desired_online
+            || runtime.status.state != RemoteHostState::Online
+            || runtime
+                .channel
+                .as_ref()
+                .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+                != Some(true)
+        {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "канал/сессия remote host изменились во время refresh inventory",
+            ));
+        }
+        runtime.inventory = Some(inventory.clone());
+        runtime.status.last_seen_at = Some(now_rfc3339());
         Ok(inventory)
     }
 
+    /// Marks observe attachments interrupted when a fresh inventory no longer
+    /// proves the recorded daemon/container identity. Persists durably before
+    /// returning; a failed save rolls back the in-memory change.
+    fn invalidate_stale_attachments(
+        &self,
+        host_id: &str,
+        environment: &EnvironmentId,
+        inventory: &RuntimeInventory,
+        generation: u64,
+    ) -> Result<(), PortError> {
+        let mut state = self.state.lock().expect("r8b state");
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время refresh inventory",
+            ));
+        }
+        let mut changed = false;
+        for attachment in state.attachments.values_mut() {
+            if attachment.host_id != host_id
+                || &attachment.environment_id != environment
+                || attachment.detached_at.is_some()
+                || attachment.interrupted
+            {
+                continue;
+            }
+            let Ok(kind) = parse_runtime_kind(&attachment.runtime) else {
+                attachment.interrupted = true;
+                changed = true;
+                continue;
+            };
+            let prefix = format!("local:{}:", runtime_label(kind));
+            let expected_endpoint = format!("{prefix}{}", attachment.daemon_id);
+            let daemon_present = inventory.runtimes.iter().any(|runtime| {
+                runtime.kind == kind
+                    && runtime.environment_id == *environment
+                    && runtime.endpoint == expected_endpoint
+            });
+            let container_present = inventory.containers.iter().any(|container| {
+                container.runtime_kind == kind
+                    && container.id == attachment.container_id
+                    && container.endpoint == expected_endpoint
+            });
+            if !daemon_present || !container_present {
+                attachment.interrupted = true;
+                changed = true;
+            }
+        }
+        if changed {
+            let backup = state.attachments.clone();
+            if let Err(error) = state.save(&self.state_dir) {
+                state.attachments = backup;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn inventory(self: &Arc<Self>, host_id: &str) -> Result<RuntimeInventory, PortError> {
-        self.ensure_online(host_id)?;
-        let cached = self
-            .hosts
-            .lock()
-            .expect("r8b hosts")
-            .get(host_id)
-            .and_then(|runtime| runtime.inventory.clone());
+        let host = self
+            .host_config(host_id)
+            .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
+        let generation =
+            self.require_env_grants(&["remote.inventory.read"], &host.environment_id)?;
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до чтения inventory",
+            ));
+        }
+        let cached = {
+            let hosts = self.hosts.lock().expect("r8b hosts");
+            let runtime = hosts.get(host_id).ok_or_else(|| {
+                PortError::new(
+                    ErrorCode::RemoteUnavailable,
+                    "remote host не сконфигурирован",
+                )
+            })?;
+            if runtime.generation != generation
+                || runtime.connect_seq != binding.connect_seq
+                || !runtime.desired_online
+                || runtime.status.state != RemoteHostState::Online
+                || runtime
+                    .channel
+                    .as_ref()
+                    .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+                    != Some(true)
+            {
+                return Err(PortError::new(
+                    ErrorCode::Disconnected,
+                    "канал/сессия remote host изменились",
+                ));
+            }
+            runtime.inventory.clone()
+        };
         match cached {
-            Some(inventory) => Ok(inventory),
-            None => self.refresh_inventory(host_id).await,
+            Some(inventory) => {
+                self.require_env_grants_at(
+                    &["remote.inventory.read"],
+                    &host.environment_id,
+                    generation,
+                )?;
+                if let Some(error) = self.binding_error(host_id, &binding) {
+                    return Err(error);
+                }
+                Ok(inventory)
+            }
+            None => self.refresh_inventory_at(host_id, Some(generation)).await,
         }
     }
 
@@ -2059,18 +2488,8 @@ impl R8bManager {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        if self.config_generation() != expected_generation {
-            return Err(PortError::permission_required(
-                "R8b конфигурация изменилась во время вызова",
-            ));
-        }
-        let result = self.channel_call(host_id, method, params, scope).await?;
-        if self.config_generation() != expected_generation {
-            return Err(PortError::permission_required(
-                "R8b grant отозван во время вызова",
-            ));
-        }
-        Ok(result)
+        self.channel_call_expected(host_id, expected_generation, method, params, scope)
+            .await
     }
 
     async fn reconcile_dispatches(self: &Arc<Self>, host_id: &str) {
@@ -2086,10 +2505,12 @@ impl R8bManager {
                 .map(|record| (record.dispatch_id.clone(), record.adapter_id.clone()))
                 .collect()
         };
+        let generation = self.config_generation();
         for (dispatch_id, adapter_id) in pending {
             let result = self
-                .channel_call(
+                .channel_call_expected(
                     host_id,
+                    generation,
                     "adapter.dispatch_status",
                     json!({"adapter_id": adapter_id, "dispatch_id": dispatch_id}),
                     None,
@@ -2105,30 +2526,30 @@ impl R8bManager {
                 .get("state")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let mut state = self.state.lock().expect("r8b state");
-            let Some(record) = state.dispatches.get_mut(&dispatch_id) else {
+            if self.config_generation() != generation {
                 continue;
-            };
+            }
             match status {
                 "completed" => {
-                    record.status = "completed".to_string();
-                    record.result = entry.get("response").cloned();
+                    let _ = self.update_dispatch(
+                        &dispatch_id,
+                        "completed",
+                        entry.get("response").cloned(),
+                        None,
+                    );
                 }
                 "failed" => {
-                    record.status = "failed".to_string();
-                    record.error = entry
+                    let error = entry
                         .get("error")
                         .and_then(|value| serde_json::from_value::<PortError>(value.clone()).ok())
                         .map(|error| RemoteError {
                             code: error.code,
                             message: sanitize_error(error.code),
                         });
+                    let _ = self.update_dispatch(&dispatch_id, "failed", None, error);
                 }
                 _ => {}
             }
-            record.updated_at = now_rfc3339();
-            drop(state);
-            let _ = self.persist_state();
         }
     }
 
@@ -2139,6 +2560,7 @@ impl R8bManager {
     async fn inspect_container(
         self: &Arc<Self>,
         host_id: &str,
+        expected_generation: u64,
         kind: RuntimeKind,
         container_id: &str,
     ) -> Result<(ContainerCandidate, String), PortError> {
@@ -2146,8 +2568,9 @@ impl R8bManager {
             .host_config(host_id)
             .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
         let value = self
-            .channel_call(
+            .channel_call_expected(
                 host_id,
+                expected_generation,
                 "container.inspect",
                 json!({"runtime": runtime_label(kind), "container_id": container_id}),
                 None,
@@ -2189,7 +2612,7 @@ impl R8bManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn find_container_grant(
+    fn find_container_grant_at(
         &self,
         permission: &str,
         host_id: &str,
@@ -2198,14 +2621,19 @@ impl R8bManager {
         daemon_id: Option<&str>,
         container_id: &str,
         task_id: Option<&str>,
-    ) -> Result<RemoteContainerGrant, PortError> {
-        let generation = self.config_generation();
+        expected_generation: Option<u64>,
+    ) -> Result<(RemoteContainerGrant, u64), PortError> {
         let config = self.config.lock().expect("r8b config");
-        if config.generation != generation {
-            return Err(PortError::permission_required("R8b config изменился"));
+        if let Some(expected) = expected_generation {
+            if config.generation != expected {
+                return Err(PortError::permission_required(
+                    "R8b конфигурация изменилась во время вызова",
+                ));
+            }
         }
+        let generation = config.generation;
         let now = SystemTime::now();
-        config
+        let grant = config
             .container_grants
             .iter()
             .find(|grant| {
@@ -2225,7 +2653,63 @@ impl R8bManager {
                 PortError::permission_required(format!(
                     "нет действующего container grant {permission} для точной identity"
                 ))
-            })
+            })?;
+        Ok((grant, generation))
+    }
+
+    /// Requires the inspected candidate to be present with the same identity in
+    /// the latest cached inventory of the current session/config generation.
+    fn ensure_candidate_in_latest_inventory(
+        &self,
+        host_id: &str,
+        generation: u64,
+        kind: RuntimeKind,
+        daemon_id: &str,
+        candidate: &ContainerCandidate,
+    ) -> Result<(), PortError> {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let runtime = hosts.get(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::RemoteUnavailable,
+                "remote host не сконфигурирован",
+            )
+        })?;
+        if runtime.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b сессия изменилась после inspect",
+            ));
+        }
+        if !runtime.desired_online || runtime.status.state != RemoteHostState::Online {
+            return Err(PortError::new(
+                ErrorCode::RemoteUnavailable,
+                "remote host не online",
+            ));
+        }
+        let endpoint = format!("local:{}:{daemon_id}", runtime_label(kind));
+        let inventory = runtime.inventory.as_ref().ok_or_else(|| {
+            PortError::new(
+                ErrorCode::NotVerified,
+                "последний remote inventory отсутствует: выполните refresh",
+            )
+        })?;
+        let daemon_present = inventory
+            .runtimes
+            .iter()
+            .any(|runtime| runtime.kind == kind && runtime.endpoint == endpoint);
+        let container_present = inventory.containers.iter().any(|container| {
+            container.runtime_kind == kind
+                && container.id == candidate.id
+                && container.endpoint == endpoint
+                && container.name == candidate.name
+                && container.image == candidate.image
+        });
+        if !daemon_present || !container_present {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "container отсутствует в последнем inventory по точной identity",
+            ));
+        }
+        Ok(())
     }
 
     /// Observe-only attach: stores a local record only.
@@ -2246,7 +2730,7 @@ impl R8bManager {
             ));
         }
         // Precheck before any remote RPC (daemon id not known yet; exact id checked).
-        self.find_container_grant(
+        let (_, generation) = self.find_container_grant_at(
             "container.attach",
             host_id,
             environment,
@@ -2254,16 +2738,13 @@ impl R8bManager {
             None,
             container_id,
             task_id,
+            None,
         )?;
-        let generation = self.config_generation();
-        let (candidate, daemon_id) = self.inspect_container(host_id, kind, container_id).await?;
+        let (candidate, daemon_id) = self
+            .inspect_container(host_id, generation, kind, container_id)
+            .await?;
         // Recheck after await and with full identity before local mutation.
-        if self.config_generation() != generation {
-            return Err(PortError::permission_required(
-                "R8b config изменился во время inspect",
-            ));
-        }
-        self.find_container_grant(
+        self.find_container_grant_at(
             "container.attach",
             host_id,
             environment,
@@ -2271,6 +2752,10 @@ impl R8bManager {
             Some(&daemon_id),
             &candidate.id,
             task_id,
+            Some(generation),
+        )?;
+        self.ensure_candidate_in_latest_inventory(
+            host_id, generation, kind, &daemon_id, &candidate,
         )?;
         let key = attachment_key(host_id, environment, kind, &daemon_id, &candidate.id);
         let now = now_rfc3339();
@@ -2278,7 +2763,7 @@ impl R8bManager {
             host_id: host_id.to_string(),
             environment_id: environment.clone(),
             runtime: runtime_label(kind).to_string(),
-            daemon_id,
+            daemon_id: daemon_id.clone(),
             container_id: candidate.id.clone(),
             container_name: candidate.name.clone(),
             image: candidate.image.clone(),
@@ -2291,9 +2776,42 @@ impl R8bManager {
         };
         {
             let mut state = self.state.lock().expect("r8b state");
-            state.attachments.insert(key, record.clone());
+            let config = self.config.lock().expect("r8b config");
+            if config.generation != generation {
+                return Err(PortError::permission_required(
+                    "R8b конфигурация изменилась во время attach",
+                ));
+            }
+            let still_allowed = config.container_grants.iter().any(|grant| {
+                grant.permission == "container.attach"
+                    && grant.matches(
+                        host_id,
+                        environment,
+                        kind,
+                        Some(&daemon_id),
+                        &candidate.id,
+                        task_id,
+                        SystemTime::now(),
+                    )
+            });
+            if !still_allowed {
+                return Err(PortError::permission_required(
+                    "container.attach grant отозван во время attach",
+                ));
+            }
+            let previous = state.attachments.insert(key.clone(), record.clone());
+            if let Err(error) = state.save(&self.state_dir) {
+                match previous {
+                    Some(previous) => {
+                        state.attachments.insert(key, previous);
+                    }
+                    None => {
+                        state.attachments.remove(&key);
+                    }
+                }
+                return Err(error);
+            }
         }
-        self.persist_state()?;
         Ok(record)
     }
 
@@ -2306,6 +2824,20 @@ impl R8bManager {
         kind: RuntimeKind,
         container_id: &str,
     ) -> Result<RemoteContainerAttachment, PortError> {
+        self.detach_container_with_daemon(host_id, environment, kind, container_id, None)
+    }
+
+    /// Detach is local-only. When multiple active observations match, the
+    /// caller must disambiguate with `daemon_id`; ambiguity fails closed and
+    /// mutates no record.
+    pub fn detach_container_with_daemon(
+        &self,
+        host_id: &str,
+        environment: &EnvironmentId,
+        kind: RuntimeKind,
+        container_id: &str,
+        daemon_id: Option<&str>,
+    ) -> Result<RemoteContainerAttachment, PortError> {
         let host = self
             .host_config(host_id)
             .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
@@ -2314,22 +2846,40 @@ impl R8bManager {
                 "host/environment не совпадает с remote конфигурацией",
             ));
         }
+        if let Some(daemon_id) = daemon_id {
+            validate_token("daemon_id", daemon_id)?;
+        }
         let mut state = self.state.lock().expect("r8b state");
-        let key = state
+        let matching: Vec<String> = state
             .attachments
             .iter()
-            .find(|(_, record)| {
+            .filter(|(_, record)| {
                 record.host_id == host_id
                     && &record.environment_id == environment
                     && record.runtime == runtime_label(kind)
                     && record.container_id == container_id
                     && record.detached_at.is_none()
+                    && daemon_id
+                        .map(|daemon| record.daemon_id == daemon)
+                        .unwrap_or(true)
             })
             .map(|(key, _)| key.clone())
-            .ok_or_else(|| PortError::new(ErrorCode::NotFound, "attachment не найден"))?;
-        let record = state.attachments.get_mut(&key).expect("attachment");
-        // Grant must still match the stored daemon/full id.
-        let grant = self.find_container_grant(
+            .collect();
+        let key = match matching.len() {
+            0 => return Err(PortError::new(ErrorCode::NotFound, "attachment не найден")),
+            1 => matching[0].clone(),
+            _ => {
+                return Err(PortError::new(
+                    ErrorCode::Conflict,
+                    "несколько active observation с разными daemon_id: укажите daemon_id",
+                ));
+            }
+        };
+        let record = state.attachments.get(&key).expect("attachment").clone();
+        // Grant must still match the stored daemon/full id; config generation
+        // is checked while state is locked so a concurrent revocation cannot
+        // slip between authorization and local mutation.
+        let (_, generation) = self.find_container_grant_at(
             "container.attach",
             host_id,
             environment,
@@ -2337,13 +2887,38 @@ impl R8bManager {
             Some(&record.daemon_id),
             &record.container_id,
             record.task_id.as_deref(),
+            None,
         )?;
-        let _ = grant;
-        record.detached_at = Some(now_rfc3339());
-        let removed = record.clone();
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время detach",
+            ));
+        }
+        let still_allowed = config.container_grants.iter().any(|grant| {
+            grant.permission == "container.attach"
+                && grant.matches(
+                    host_id,
+                    environment,
+                    kind,
+                    Some(&record.daemon_id),
+                    &record.container_id,
+                    record.task_id.as_deref(),
+                    SystemTime::now(),
+                )
+        });
+        if !still_allowed {
+            return Err(PortError::permission_required(
+                "container.attach grant отозван во время detach",
+            ));
+        }
+        let mut removed = record.clone();
+        removed.detached_at = Some(now_rfc3339());
         state.attachments.remove(&key);
-        drop(state);
-        self.persist_state()?;
+        if let Err(error) = state.save(&self.state_dir) {
+            state.attachments.insert(key, record);
+            return Err(error);
+        }
         Ok(removed)
     }
 
@@ -2367,9 +2942,32 @@ impl R8bManager {
         host_id: &str,
         stream: &str,
     ) -> Result<(u64, u64), PortError> {
+        let host = self
+            .host_config(host_id)
+            .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
+        let permissions = ["remote.host.read", "remote.events.read"];
+        let generation = self.require_env_grants(&permissions, &host.environment_id)?;
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до subscribe events",
+            ));
+        }
         let value = self
-            .channel_call(host_id, "events.subscribe", json!({"stream": stream}), None)
+            .call_on_binding(
+                host_id,
+                &binding,
+                "events.subscribe",
+                json!({"stream": stream}),
+                None,
+            )
             .await?;
+        // Re-check authorization/expiry/generation/binding after await before
+        // parsing the response or persisting a cursor.
+        self.require_env_grants_at(&permissions, &host.environment_id, generation)?;
+        if let Some(error) = self.binding_error(host_id, &binding) {
+            return Err(error);
+        }
         let cursor = value
             .get("cursor")
             .and_then(Value::as_u64)
@@ -2379,7 +2977,8 @@ impl R8bManager {
             .and_then(Value::as_u64)
             .unwrap_or_default();
         let epoch = self.verify_epoch(host_id, epoch)?;
-        let _ = self.subscribe_events_bind_cursor(host_id, stream, cursor, epoch);
+        self.subscribe_events_bind_cursor(host_id, stream, cursor, epoch, generation)?;
+        self.require_env_grants_at(&permissions, &host.environment_id, generation)?;
         Ok((cursor, epoch))
     }
 
@@ -2389,14 +2988,31 @@ impl R8bManager {
         stream: &str,
         cursor: u64,
         epoch: u64,
+        generation: u64,
     ) -> Result<(), PortError> {
         let mut state = self.state.lock().expect("r8b state");
-        state.streams.insert(
-            format!("{host_id}|{stream}"),
-            StreamCursor { cursor, epoch },
-        );
-        drop(state);
-        self.persist_state()
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время subscribe",
+            ));
+        }
+        let key = format!("{host_id}|{stream}");
+        let previous = state
+            .streams
+            .insert(key.clone(), StreamCursor { cursor, epoch });
+        if let Err(error) = state.save(&self.state_dir) {
+            match previous {
+                Some(previous) => {
+                    state.streams.insert(key, previous);
+                }
+                None => {
+                    state.streams.remove(&key);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn verify_epoch(&self, host_id: &str, epoch: u64) -> Result<u64, PortError> {
@@ -2423,7 +3039,14 @@ impl R8bManager {
         let host = self
             .host_config(host_id)
             .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
-        self.ensure_online(host_id)?;
+        let permissions = ["remote.host.read", "remote.events.read"];
+        let generation = self.require_env_grants(&permissions, &host.environment_id)?;
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до poll events",
+            ));
+        }
         let stored = self
             .state
             .lock()
@@ -2450,8 +3073,9 @@ impl R8bManager {
         };
         let expected_epoch = self.verify_epoch(host_id, epoch)?;
         let value = self
-            .channel_call(
+            .call_on_binding(
                 host_id,
+                &binding,
                 "events.poll",
                 json!({
                     "stream": stream,
@@ -2462,6 +3086,13 @@ impl R8bManager {
                 None,
             )
             .await?;
+        // Re-check authorization/expiry/generation/binding after await, before
+        // parsing any peer data, returning events or mutating cursor/seen state.
+        self.require_env_grants_at(&permissions, &host.environment_id, generation)?;
+        if let Some(error) = self.binding_error(host_id, &binding) {
+            return Err(error);
+        }
+        let _ = self.verify_epoch(host_id, expected_epoch)?;
         let mut events: Vec<RemoteEvent> = serde_json::from_value(
             value.get("events").cloned().unwrap_or(Value::Null),
         )
@@ -2489,6 +3120,16 @@ impl R8bManager {
         let mut delivered = Vec::new();
         {
             let mut state = self.state.lock().expect("r8b state");
+            let config = self.config.lock().expect("r8b config");
+            if config.generation != generation {
+                return Err(PortError::permission_required(
+                    "R8b конфигурация изменилась во время poll events",
+                ));
+            }
+            Self::check_env_grants_in(&config, &permissions, &host.environment_id)?;
+            let previous_seen = state.seen_events.clone();
+            let key = format!("{host_id}|{stream}");
+            let previous_stream = state.streams.get(&key).cloned();
             for event in events {
                 if state.seen_events.iter().any(|seen| seen == &event.event_id) {
                     continue;
@@ -2505,14 +3146,24 @@ impl R8bManager {
                 });
             }
             state.streams.insert(
-                format!("{host_id}|{stream}"),
+                key.clone(),
                 StreamCursor {
                     cursor: next_cursor,
                     epoch: journal_epoch,
                 },
             );
-            drop(state);
-            self.persist_state()?;
+            if let Err(error) = state.save(&self.state_dir) {
+                state.seen_events = previous_seen;
+                match previous_stream {
+                    Some(previous) => {
+                        state.streams.insert(key, previous);
+                    }
+                    None => {
+                        state.streams.remove(&key);
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok((delivered, next_cursor, journal_epoch))
     }
@@ -2524,7 +3175,7 @@ impl R8bManager {
         adapter_id: &str,
     ) -> Result<crate::remote_adapter::RemoteAdapterTransport, PortError> {
         self.ensure_online(host_id)?;
-        let (host, binding) = {
+        let (host, binding, generation) = {
             let config = self.config.lock().expect("r8b config");
             let host = config.host(host_id).cloned().ok_or_else(|| {
                 PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован")
@@ -2535,18 +3186,40 @@ impl R8bManager {
                 .ok_or_else(|| {
                     PortError::new(ErrorCode::NotFound, "adapter binding не сконфигурирован")
                 })?;
-            (host, binding)
+            (host, binding, config.generation)
         };
-        Ok(crate::remote_adapter::RemoteAdapterTransport::new(
-            Arc::clone(self),
-            host,
-            binding,
-        ))
+        Ok(
+            crate::remote_adapter::RemoteAdapterTransport::new_at_generation(
+                Arc::clone(self),
+                host,
+                binding,
+                generation,
+            ),
+        )
     }
 
-    /// Binds or checks dispatch metadata in durable Core state.
-    pub(crate) fn record_dispatch(&self, record: DispatchRecord) -> Result<(), PortError> {
+    /// Binds or checks dispatch metadata in durable Core state. The claim is
+    /// persisted while holding both state and config locks, so a concurrent
+    /// revocation/grant expiry cannot race the commit; on a failed save the
+    /// in-memory map is rolled back and zero adapter calls are made.
+    pub(crate) fn record_dispatch(
+        &self,
+        record: DispatchRecord,
+        expected_generation: u64,
+        grant_scope: &GrantScope,
+    ) -> Result<(), PortError> {
         let mut state = self.state.lock().expect("r8b state");
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != expected_generation
+            || config
+                .grants
+                .expiry_for("session.send", grant_scope, SystemTime::now())
+                .is_none()
+        {
+            return Err(PortError::permission_required(
+                "dispatch grant/конфигурация изменились до durable claim",
+            ));
+        }
         if let Some(existing) = state.dispatches.get(&record.dispatch_id) {
             if existing.fingerprint != record.fingerprint {
                 return Err(PortError::new(
@@ -2561,6 +3234,7 @@ impl R8bManager {
                 ));
             }
         }
+        let backup = state.dispatches.clone();
         state.dispatches.insert(record.dispatch_id.clone(), record);
         if state.dispatches.len() > 4096 {
             if let Some(oldest) = state
@@ -2580,8 +3254,11 @@ impl R8bManager {
                 }
             }
         }
-        drop(state);
-        self.persist_state()
+        if let Err(error) = state.save(&self.state_dir) {
+            state.dispatches = backup;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn update_dispatch(
@@ -2590,21 +3267,96 @@ impl R8bManager {
         status: &str,
         result: Option<Value>,
         error: Option<RemoteError>,
-    ) {
-        {
-            let mut state = self.state.lock().expect("r8b state");
-            if let Some(record) = state.dispatches.get_mut(dispatch_id) {
-                record.status = status.to_string();
-                if result.is_some() {
-                    record.result = result;
+    ) -> Result<(), PortError> {
+        self.write_dispatch_update(dispatch_id, status, result, error, None)
+    }
+
+    /// Terminal update re-checks config generation AND grant expiry atomically
+    /// with the durable save. Any failure leaves the record `unknown` with no
+    /// stored result and returns an error, so callers never observe a false
+    /// completed outcome.
+    pub(crate) fn update_dispatch_authorized(
+        &self,
+        dispatch_id: &str,
+        status: &str,
+        result: Option<Value>,
+        error: Option<RemoteError>,
+        expected_generation: u64,
+        grant_scope: &GrantScope,
+    ) -> Result<(), PortError> {
+        self.write_dispatch_update(
+            dispatch_id,
+            status,
+            result,
+            error,
+            Some((expected_generation, grant_scope)),
+        )
+    }
+
+    fn write_dispatch_update(
+        &self,
+        dispatch_id: &str,
+        status: &str,
+        result: Option<Value>,
+        error: Option<RemoteError>,
+        authorization: Option<(u64, &GrantScope)>,
+    ) -> Result<(), PortError> {
+        let mut state = self.state.lock().expect("r8b state");
+        let config_guard = if authorization.is_some() {
+            Some(self.config.lock().expect("r8b config"))
+        } else {
+            None
+        };
+        if let Some((expected_generation, grant_scope)) = authorization {
+            let config = config_guard.as_ref().expect("config guard");
+            let authorized = config.generation == expected_generation
+                && config
+                    .grants
+                    .expiry_for("session.send", grant_scope, SystemTime::now())
+                    .is_some();
+            if !authorized {
+                if let Some(record) = state.dispatches.get_mut(dispatch_id) {
+                    record.status = "unknown".to_string();
+                    record.result = None;
+                    record.error = Some(RemoteError {
+                        code: ErrorCode::PermissionRequired,
+                        message: sanitize_error(ErrorCode::PermissionRequired),
+                    });
+                    record.updated_at = now_rfc3339();
                 }
-                if error.is_some() {
-                    record.error = error;
-                }
-                record.updated_at = now_rfc3339();
+                let _ = state.save(&self.state_dir);
+                return Err(PortError::permission_required(
+                    "dispatch grant/конфигурация изменились до сохранения результата",
+                ));
             }
         }
-        let _ = self.persist_state();
+        let Some(record) = state.dispatches.get_mut(dispatch_id) else {
+            return Err(PortError::new(
+                ErrorCode::JournalUnavailable,
+                "dispatch record отсутствует в durable state",
+            ));
+        };
+        record.status = status.to_string();
+        if result.is_some() {
+            record.result = result;
+        }
+        if error.is_some() {
+            record.error = error;
+        }
+        record.updated_at = now_rfc3339();
+        if let Err(error) = state.save(&self.state_dir) {
+            if let Some(record) = state.dispatches.get_mut(dispatch_id) {
+                record.status = "unknown".to_string();
+                record.result = None;
+                record.error = Some(RemoteError {
+                    code: ErrorCode::JournalUnavailable,
+                    message: sanitize_error(ErrorCode::JournalUnavailable),
+                });
+                record.updated_at = now_rfc3339();
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn dispatch_record(&self, dispatch_id: &str) -> Option<DispatchRecord> {
@@ -2830,12 +3582,7 @@ fn auth(state: &CoreState, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-fn require_grant(
-    state: &CoreState,
-    permission: &str,
-    env: &EnvironmentId,
-) -> Result<(), PortError> {
-    let config = state.r8b.config_snapshot();
+fn grant_allows(config: &R8bConfig, permission: &str, env: &EnvironmentId) -> bool {
     let now = SystemTime::now();
     let scope = GrantScope {
         environment_id: env.clone(),
@@ -2844,7 +3591,16 @@ fn require_grant(
         session_ref: None,
         task_id: None,
     };
-    if config.grants.expiry_for(permission, &scope, now).is_some() {
+    config.grants.expiry_for(permission, &scope, now).is_some()
+}
+
+fn require_grant(
+    state: &CoreState,
+    permission: &str,
+    env: &EnvironmentId,
+) -> Result<(), PortError> {
+    let config = state.r8b.config_snapshot();
+    if grant_allows(&config, permission, env) {
         Ok(())
     } else {
         // Session/task scoped grants do not authorize host-level routes.
@@ -2852,6 +3608,52 @@ fn require_grant(
             "нет действующего R8b grant {permission} для environment"
         )))
     }
+}
+
+fn require_grant_at(
+    state: &CoreState,
+    permission: &str,
+    env: &EnvironmentId,
+    generation: u64,
+) -> Result<(), PortError> {
+    let config = state.r8b.config_snapshot();
+    if config.generation != generation {
+        return Err(PortError::permission_required(
+            "R8b конфигурация изменилась во время вызова",
+        ));
+    }
+    if grant_allows(&config, permission, env) {
+        Ok(())
+    } else {
+        Err(PortError::permission_required(format!(
+            "нет действующего R8b grant {permission} для environment"
+        )))
+    }
+}
+
+fn require_grants_capture(
+    state: &CoreState,
+    permissions: &[&str],
+    env: &EnvironmentId,
+) -> Result<u64, PortError> {
+    let config = state.r8b.config_snapshot();
+    for permission in permissions {
+        if !grant_allows(&config, permission, env) {
+            return Err(PortError::permission_required(format!(
+                "нет действующего R8b grant {permission} для environment"
+            )));
+        }
+    }
+    Ok(config.generation)
+}
+
+fn ensure_r8b_generation(state: &CoreState, generation: u64) -> Result<(), PortError> {
+    if state.r8b.config_generation() != generation {
+        return Err(PortError::permission_required(
+            "R8b конфигурация изменилась во время вызова",
+        ));
+    }
+    Ok(())
 }
 
 pub fn routes() -> Router<CoreState> {
@@ -2962,11 +3764,20 @@ async fn connect_host(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.connect", &host.environment_id) {
-        return fail(error);
-    }
+    let permissions = ["remote.connect"];
+    let generation = match require_grants_capture(&state, &permissions, &host.environment_id) {
+        Ok(generation) => generation,
+        Err(error) => return fail(error),
+    };
     match state.r8b.connect(&host_id).await {
-        Ok(status) => Json(json!({"host": status})).into_response(),
+        Ok(status) => {
+            if let Err(error) =
+                require_grant_at(&state, permissions[0], &host.environment_id, generation)
+            {
+                return fail(error);
+            }
+            Json(json!({"host": status})).into_response()
+        }
         Err(error) => fail(error),
     }
 }
@@ -2983,11 +3794,20 @@ async fn disconnect_host(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.connect", &host.environment_id) {
-        return fail(error);
-    }
+    let generation = match require_grants_capture(&state, &["remote.connect"], &host.environment_id)
+    {
+        Ok(generation) => generation,
+        Err(error) => return fail(error),
+    };
     match state.r8b.disconnect(&host_id).await {
-        Ok(status) => Json(json!({"host": status})).into_response(),
+        Ok(status) => {
+            if let Err(error) =
+                require_grant_at(&state, "remote.connect", &host.environment_id, generation)
+            {
+                return fail(error);
+            }
+            Json(json!({"host": status})).into_response()
+        }
         Err(error) => fail(error),
     }
 }
@@ -3004,19 +3824,31 @@ async fn host_runtimes(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.inventory.read", &host.environment_id) {
-        return fail(error);
-    }
+    let generation =
+        match require_grants_capture(&state, &["remote.inventory.read"], &host.environment_id) {
+            Ok(generation) => generation,
+            Err(error) => return fail(error),
+        };
     match state.r8b.inventory(&host_id).await {
-        Ok(inventory) => Json(json!({
-            "host_id": host_id,
-            "environment_id": host.environment_id,
-            "runtimes": inventory.runtimes,
-            "containers": inventory.containers.len(),
-            "origin": "external",
-            "control": "observe",
-        }))
-        .into_response(),
+        Ok(inventory) => {
+            if let Err(error) = require_grant_at(
+                &state,
+                "remote.inventory.read",
+                &host.environment_id,
+                generation,
+            ) {
+                return fail(error);
+            }
+            Json(json!({
+                "host_id": host_id,
+                "environment_id": host.environment_id,
+                "runtimes": inventory.runtimes,
+                "containers": inventory.containers.len(),
+                "origin": "external",
+                "control": "observe",
+            }))
+            .into_response()
+        }
         Err(error) => fail(error),
     }
 }
@@ -3033,19 +3865,35 @@ async fn refresh_runtimes(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.inventory.read", &host.environment_id) {
-        return fail(error);
-    }
-    match state.r8b.refresh_inventory(&host_id).await {
-        Ok(inventory) => Json(json!({
-            "host_id": host_id,
-            "environment_id": host.environment_id,
-            "runtimes": inventory.runtimes,
-            "containers": inventory.containers,
-            "origin": "external",
-            "control": "observe",
-        }))
-        .into_response(),
+    let generation =
+        match require_grants_capture(&state, &["remote.inventory.read"], &host.environment_id) {
+            Ok(generation) => generation,
+            Err(error) => return fail(error),
+        };
+    match state
+        .r8b
+        .refresh_inventory_at(&host_id, Some(generation))
+        .await
+    {
+        Ok(inventory) => {
+            if let Err(error) = require_grant_at(
+                &state,
+                "remote.inventory.read",
+                &host.environment_id,
+                generation,
+            ) {
+                return fail(error);
+            }
+            Json(json!({
+                "host_id": host_id,
+                "environment_id": host.environment_id,
+                "runtimes": inventory.runtimes,
+                "containers": inventory.containers,
+                "origin": "external",
+                "control": "observe",
+            }))
+            .into_response()
+        }
         Err(error) => fail(error),
     }
 }
@@ -3066,15 +3914,25 @@ async fn host_containers(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.inventory.read", &host.environment_id) {
-        return fail(error);
-    }
+    let generation =
+        match require_grants_capture(&state, &["remote.inventory.read"], &host.environment_id) {
+            Ok(generation) => generation,
+            Err(error) => return fail(error),
+        };
     let kind = match parse_kind(&kind) {
         Ok(kind) => kind,
         Err(error) => return fail(error),
     };
     match state.r8b.inventory(&host_id).await {
         Ok(inventory) => {
+            if let Err(error) = require_grant_at(
+                &state,
+                "remote.inventory.read",
+                &host.environment_id,
+                generation,
+            ) {
+                return fail(error);
+            }
             let containers: Vec<_> = inventory
                 .containers
                 .into_iter()
@@ -3120,8 +3978,9 @@ async fn container_detail(
     if let Err(error) = validate_container_identity(&container_id) {
         return fail(error);
     }
-    // Grant is checked before any remote RPC.
-    let grant = match state.r8b.find_container_grant(
+    // Grant is checked before any remote RPC; config generation is captured
+    // from the same snapshot and rechecked after the await.
+    let (grant, generation) = match state.r8b.find_container_grant_at(
         "container.inspect",
         &host_id,
         &host.environment_id,
@@ -3129,35 +3988,34 @@ async fn container_detail(
         None,
         &container_id,
         query.task_id.as_deref(),
+        None,
     ) {
-        Ok(grant) => grant,
+        Ok(value) => value,
         Err(error) => return fail(error),
     };
-    let generation = state.r8b.config_generation();
     match state
         .r8b
-        .inspect_container(&host_id, kind, &container_id)
+        .inspect_container(&host_id, generation, kind, &container_id)
         .await
     {
         Ok((candidate, daemon_id)) => {
             // Full identity is rechecked after await.
-            if state.r8b.config_generation() != generation
-                || state
-                    .r8b
-                    .find_container_grant(
-                        "container.inspect",
-                        &host_id,
-                        &host.environment_id,
-                        kind,
-                        Some(&daemon_id),
-                        &candidate.id,
-                        query.task_id.as_deref(),
-                    )
-                    .is_err()
-            {
-                return fail(PortError::permission_required(
-                    "container grant/config изменился во время inspect",
-                ));
+            if let Err(error) = state.r8b.find_container_grant_at(
+                "container.inspect",
+                &host_id,
+                &host.environment_id,
+                kind,
+                Some(&daemon_id),
+                &candidate.id,
+                query.task_id.as_deref(),
+                Some(generation),
+            ) {
+                return fail(error);
+            }
+            if let Err(error) = state.r8b.ensure_candidate_in_latest_inventory(
+                &host_id, generation, kind, &daemon_id, &candidate,
+            ) {
+                return fail(error);
             }
             Json(json!({
                 "host_id": host_id,
@@ -3193,6 +4051,10 @@ async fn attach_container(
         Ok(kind) => kind,
         Err(error) => return fail(error),
     };
+    if let Err(error) = validate_container_identity(&container_id) {
+        return fail(error);
+    }
+    let generation = state.r8b.config_generation();
     match state
         .r8b
         .attach_container(
@@ -3204,22 +4066,34 @@ async fn attach_container(
         )
         .await
     {
-        Ok(record) => Json(json!({
-            "attached": true,
-            "observation": record,
-            "lifecycle_untouched": true,
-            "origin": "external",
-            "control": "observe",
-        }))
-        .into_response(),
+        Ok(record) => {
+            if let Err(error) = ensure_r8b_generation(&state, generation) {
+                return fail(error);
+            }
+            Json(json!({
+                "attached": true,
+                "observation": record,
+                "lifecycle_untouched": true,
+                "origin": "external",
+                "control": "observe",
+            }))
+            .into_response()
+        }
         Err(error) => fail(error),
     }
+}
+
+#[derive(Deserialize)]
+struct DetachQuery {
+    #[serde(default)]
+    daemon_id: Option<String>,
 }
 
 async fn detach_container(
     State(state): State<CoreState>,
     headers: HeaderMap,
     Path((host_id, kind, container_id)): Path<(String, String, String)>,
+    Query(query): Query<DetachQuery>,
 ) -> Response {
     if let Err(response) = auth(&state, &headers) {
         return response;
@@ -3228,24 +4102,39 @@ async fn detach_container(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "container.attach", &host.environment_id) {
-        return fail(error);
-    }
+    let generation =
+        match require_grants_capture(&state, &["container.attach"], &host.environment_id) {
+            Ok(generation) => generation,
+            Err(error) => return fail(error),
+        };
     let kind = match parse_kind(&kind) {
         Ok(kind) => kind,
         Err(error) => return fail(error),
     };
-    match state
-        .r8b
-        .detach_container(&host_id, &host.environment_id, kind, &container_id)
-    {
-        Ok(record) => Json(json!({
-            "detached": true,
-            "observation": record,
-            "lifecycle_untouched": true,
-            "remote_mutation": false,
-        }))
-        .into_response(),
+    if let Err(error) = validate_container_identity(&container_id) {
+        return fail(error);
+    }
+    match state.r8b.detach_container_with_daemon(
+        &host_id,
+        &host.environment_id,
+        kind,
+        &container_id,
+        query.daemon_id.as_deref(),
+    ) {
+        Ok(record) => {
+            if let Err(error) =
+                require_grant_at(&state, "container.attach", &host.environment_id, generation)
+            {
+                return fail(error);
+            }
+            Json(json!({
+                "detached": true,
+                "observation": record,
+                "lifecycle_untouched": true,
+                "remote_mutation": false,
+            }))
+            .into_response()
+        }
         Err(error) => fail(error),
     }
 }
@@ -3262,9 +4151,10 @@ async fn host_engines(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "session.read", &host.environment_id) {
-        return fail(error);
-    }
+    let generation = match require_grants_capture(&state, &["session.read"], &host.environment_id) {
+        Ok(generation) => generation,
+        Err(error) => return fail(error),
+    };
     if let Err(error) = state.r8b.ensure_online(&host_id) {
         return fail(error);
     }
@@ -3272,6 +4162,9 @@ async fn host_engines(
         Ok(value) => value,
         Err(error) => return fail(error),
     };
+    if let Err(error) = require_grant_at(&state, "session.read", &host.environment_id, generation) {
+        return fail(error);
+    }
     Json(value).into_response()
 }
 
@@ -3304,12 +4197,14 @@ async fn host_events(
         Some(host) => host,
         None => return fail(PortError::new(ErrorCode::NotFound, "remote host не найден")),
     };
-    if let Err(error) = require_grant(&state, "remote.host.read", &host.environment_id) {
-        return fail(error);
-    }
-    if let Err(error) = require_grant(&state, "remote.events.read", &host.environment_id) {
-        return fail(error);
-    }
+    let generation = match require_grants_capture(
+        &state,
+        &["remote.host.read", "remote.events.read"],
+        &host.environment_id,
+    ) {
+        Ok(generation) => generation,
+        Err(error) => return fail(error),
+    };
     if query.stream.is_empty()
         || query.stream.len() > 128
         || !query
@@ -3331,6 +4226,19 @@ async fn host_events(
         .await
     {
         Ok((events, next_cursor, journal_epoch)) => {
+            if let Err(error) =
+                require_grant_at(&state, "remote.host.read", &host.environment_id, generation)
+            {
+                return fail(error);
+            }
+            if let Err(error) = require_grant_at(
+                &state,
+                "remote.events.read",
+                &host.environment_id,
+                generation,
+            ) {
+                return fail(error);
+            }
             let stream_id = format!("r8b:{}:{}", host_id, query.stream);
             let registry = state.registry_handle();
             let _ = registry
@@ -3477,6 +4385,11 @@ impl CoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grants::Grant;
+    use crate::remote_adapter::RemoteAdapterTransport;
+    use harnessport_adapter_host::AdapterTransport;
+    use harnessport_protocol::identity::{EngineInstallationRef, SessionRef};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct Fixture {
         root: PathBuf,
@@ -3679,5 +4592,1061 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&text).expect("json")).expect("write");
         let error = load_r8b_config(&path).expect_err("unknown field");
         assert_eq!(error.code, ErrorCode::InvalidInput);
+    }
+
+    // ------------------------------------------------------------------
+    // Rework regression tests (hermetic, no real SSH/network)
+    // ------------------------------------------------------------------
+
+    fn test_fingerprint() -> String {
+        format!(
+            "SHA256:{}",
+            base64_no_pad(&Sha256::digest(base64_decode("AAAA").expect("blob")))
+        )
+    }
+
+    fn known_hosts_text() -> &'static str {
+        "[host.example]:2222 ssh-ed25519 AAAA\n"
+    }
+
+    fn write_test_file(root: &FsPath, name: &str, content: &[u8]) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, content).expect("write test file");
+        path
+    }
+
+    fn remote_host_with_paths(
+        env: &str,
+        ssh_program: PathBuf,
+        identity_file: PathBuf,
+        known_hosts: PathBuf,
+    ) -> RemoteHostConfig {
+        RemoteHostConfig {
+            id: "prod".to_string(),
+            environment_id: EnvironmentId::new(env).expect("env"),
+            host_os: HostOs::Linux,
+            ssh_program,
+            ssh_config: None,
+            known_hosts,
+            host_key_fingerprint: test_fingerprint(),
+            hostname: "host.example".to_string(),
+            port: 2222,
+            user: "deploy".to_string(),
+            identity_file,
+            remote_connector: "/opt/harnessport/bin/harnessport-remote-connector".to_string(),
+            remote_config: "/etc/harnessport/r8b-remote.json".to_string(),
+            expected_connector_id: "connector-1".to_string(),
+            auto_connect: false,
+            reconnect: ReconnectFile::default(),
+            connect_timeout_ms: 1000,
+        }
+    }
+
+    fn remote_host_config(root: &FsPath, env: &str) -> RemoteHostConfig {
+        let ssh = write_test_file(root, "ssh-test", b"#!/bin/sh\nexit 17\n");
+        let identity = write_test_file(root, "id-test", b"key-canary");
+        let known = write_test_file(root, "known-hosts-test", known_hosts_text().as_bytes());
+        remote_host_with_paths(env, ssh, identity, known)
+    }
+
+    fn session_ref(env: &EnvironmentId) -> SessionRef {
+        SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: env.clone(),
+                engine_id: "dsh".to_string(),
+                installation_id: "install-1".to_string(),
+            },
+            native_session_id: "native-1".to_string(),
+            project_id: None,
+        }
+    }
+
+    fn test_binding(host: &RemoteHostConfig, env: &EnvironmentId) -> RemoteAdapterBinding {
+        RemoteAdapterBinding {
+            host_id: host.id.clone(),
+            adapter_id: "dsh-1".to_string(),
+            installation_id: "install-1".to_string(),
+            engine_id: "dsh".to_string(),
+            environment_id: env.clone(),
+            watch_binding: crate::api::WatchBinding {
+                manifest: PathBuf::from(format!("r8b://{}/dsh-1", host.id)),
+                environment_id: env.clone(),
+                installation_id: "install-1".to_string(),
+                engine_id: "dsh".to_string(),
+            },
+        }
+    }
+
+    fn env_grant(env: &EnvironmentId, permission: &str, ttl_ms: u64) -> Grant {
+        Grant {
+            id: format!("g-{permission}"),
+            permission: permission.to_string(),
+            scope: GrantScope {
+                environment_id: env.clone(),
+                installation_id: None,
+                engine_id: None,
+                session_ref: None,
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_millis(ttl_ms),
+        }
+    }
+
+    fn send_grant(env: &EnvironmentId, session: &SessionRef, ttl_ms: u64) -> Grant {
+        Grant {
+            id: "g-send".to_string(),
+            permission: "session.send".to_string(),
+            scope: GrantScope {
+                environment_id: env.clone(),
+                installation_id: Some("install-1".to_string()),
+                engine_id: Some("dsh".to_string()),
+                session_ref: Some(session.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_millis(ttl_ms),
+        }
+    }
+
+    fn test_container_grant(
+        env: &EnvironmentId,
+        permission: &str,
+        daemon: &str,
+        container: &str,
+        ttl_ms: u64,
+    ) -> RemoteContainerGrant {
+        RemoteContainerGrant {
+            id: format!("cg-{permission}-{daemon}"),
+            permission: permission.to_string(),
+            expires_at: SystemTime::now() + Duration::from_millis(ttl_ms),
+            host_id: "prod".to_string(),
+            environment_id: env.clone(),
+            runtime: RuntimeKind::Docker,
+            daemon_id: daemon.to_string(),
+            container_id: container.to_string(),
+            task_id: None,
+        }
+    }
+
+    fn test_config(
+        host: RemoteHostConfig,
+        grants: Vec<Grant>,
+        container_grants: Vec<RemoteContainerGrant>,
+        bindings: Vec<RemoteAdapterBinding>,
+    ) -> R8bConfig {
+        R8bConfig {
+            generation: 0,
+            hosts: vec![host],
+            bindings,
+            grants: GrantStore::from(grants),
+            container_grants,
+        }
+    }
+
+    fn manager_with(fixture: &Fixture, config: R8bConfig) -> Arc<R8bManager> {
+        let state_dir = fixture.root.join("state-dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let manager = Arc::new(R8bManager::new(&state_dir).expect("manager"));
+        manager.set_config(config);
+        manager
+    }
+
+    fn install_online(
+        manager: &Arc<R8bManager>,
+        host_id: &str,
+        epoch: u64,
+        channel: Arc<dyn RemoteChannel>,
+        seq: u64,
+    ) {
+        manager
+            .state
+            .lock()
+            .expect("state")
+            .epochs
+            .insert(host_id.to_string(), epoch);
+        let generation = manager.config_generation();
+        {
+            let mut hosts = manager.hosts.lock().expect("hosts");
+            let runtime = hosts.get_mut(host_id).expect("host runtime");
+            runtime.status.state = RemoteHostState::Online;
+            runtime.channel = Some(channel);
+            runtime.journal_epoch = Some(epoch);
+            runtime.generation = generation;
+            runtime.connect_seq = seq;
+            runtime.desired_online = true;
+            runtime.inventory = None;
+        }
+        manager.persist_state().expect("persist state");
+    }
+
+    fn replace_online_channel(
+        manager: &Arc<R8bManager>,
+        host_id: &str,
+        channel: Arc<dyn RemoteChannel>,
+        seq: u64,
+    ) {
+        let generation = manager.config_generation();
+        let mut hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get_mut(host_id).expect("host runtime");
+        runtime.status.state = RemoteHostState::Online;
+        runtime.channel = Some(channel);
+        runtime.generation = generation;
+        runtime.connect_seq = seq;
+    }
+
+    struct GatedChannel {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        response: Mutex<Result<Value, PortError>>,
+        calls: AtomicUsize,
+        closed: AtomicBool,
+    }
+
+    impl GatedChannel {
+        fn new(response: Result<Value, PortError>) -> Self {
+            Self {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                response: Mutex::new(response),
+                calls: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteChannel for GatedChannel {
+        async fn call(
+            &self,
+            _method: &str,
+            _params: Value,
+            _scope: Option<RequestScope>,
+        ) -> Result<Value, PortError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            self.response.lock().expect("response").clone()
+        }
+
+        async fn close(&self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.notify_waiters();
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct ScriptedChannel {
+        responses: Mutex<HashMap<String, Value>>,
+        calls: Mutex<Vec<String>>,
+        closed: AtomicBool,
+    }
+
+    impl ScriptedChannel {
+        fn new() -> Self {
+            Self {
+                responses: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn with(self, method: &str, response: Value) -> Self {
+            self.responses
+                .lock()
+                .expect("responses")
+                .insert(method.to_string(), response);
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteChannel for ScriptedChannel {
+        async fn call(
+            &self,
+            method: &str,
+            _params: Value,
+            _scope: Option<RequestScope>,
+        ) -> Result<Value, PortError> {
+            self.calls.lock().expect("calls").push(method.to_string());
+            self.responses
+                .lock()
+                .expect("responses")
+                .get(method)
+                .cloned()
+                .ok_or_else(|| {
+                    PortError::new(
+                        ErrorCode::EngineError,
+                        format!("unexpected scripted call {method}"),
+                    )
+                })
+        }
+
+        async fn close(&self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn remote_event_json(
+        event_id: &str,
+        stream: &str,
+        cursor: u64,
+        epoch: u64,
+        env: &str,
+    ) -> Value {
+        serde_json::to_value(RemoteEvent {
+            protocol_version: "r8b/1".to_string(),
+            event_id: event_id.to_string(),
+            stream: stream.to_string(),
+            cursor,
+            journal_epoch: epoch,
+            environment_id: EnvironmentId::new(env).expect("env"),
+            host_id: "peer-poison".to_string(),
+            kind: "runtime_changed".to_string(),
+            data: json!({"cursor": cursor}),
+        })
+        .expect("event json")
+    }
+
+    fn inventory_json(env: &str, daemon: &str, container_id: &str) -> Value {
+        json!({
+            "runtimes": [{
+                "environment_id": env,
+                "kind": "docker",
+                "endpoint": format!("local:docker:{daemon}")
+            }],
+            "containers": [{
+                "id": container_id,
+                "name": "remote-container",
+                "image": "example/agent:1",
+                "state": "running",
+                "runtime_kind": "docker",
+                "endpoint": format!("local:docker:{daemon}"),
+                "origin": "external",
+                "control": "observe",
+                "engine_candidates": ["dsh"],
+                "labels": {"harnessport.engine": "dsh"}
+            }]
+        })
+    }
+
+    fn attachment_record(
+        env: &EnvironmentId,
+        daemon: &str,
+        container_id: &str,
+    ) -> RemoteContainerAttachment {
+        RemoteContainerAttachment {
+            host_id: "prod".to_string(),
+            environment_id: env.clone(),
+            runtime: "docker".to_string(),
+            daemon_id: daemon.to_string(),
+            container_id: container_id.to_string(),
+            container_name: "remote-container".to_string(),
+            image: "example/agent:1".to_string(),
+            observed_state: "running".to_string(),
+            task_id: None,
+            lifecycle_untouched: true,
+            interrupted: false,
+            attached_at: "2026-12-30T00:00:00Z".to_string(),
+            detached_at: None,
+        }
+    }
+
+    #[test]
+    fn unix_mode_probe_never_clobbers_preexisting_canary_or_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("probe-canary");
+        let canary = fixture
+            .root
+            .join(format!(".r8b-mode-probe-{}", std::process::id()));
+        std::fs::write(&canary, b"CANARY-KEEP").expect("canary");
+        let _ = validate_host(&fixture.host(None));
+        assert_eq!(
+            std::fs::read(&canary).expect("canary still exists"),
+            b"CANARY-KEEP",
+            "mode probe must never overwrite a pre-existing predictable path"
+        );
+
+        let fixture = Fixture::new("probe-symlink");
+        let target = fixture.root.join("canary-target");
+        std::fs::write(&target, b"SYMLINK-TARGET-KEEP").expect("target");
+        let probe = fixture
+            .root
+            .join(format!(".r8b-mode-probe-{}", std::process::id()));
+        symlink(&target, &probe).expect("symlink probe");
+        let _ = validate_host(&fixture.host(None));
+        assert_eq!(
+            std::fs::read(&target).expect("target still exists"),
+            b"SYMLINK-TARGET-KEEP",
+            "mode probe must never follow a pre-existing symlink"
+        );
+        assert!(
+            std::fs::symlink_metadata(&probe).is_ok(),
+            "mode probe must never remove a pre-existing symlink"
+        );
+    }
+
+    #[test]
+    fn ssh_argv_rejects_ambiguous_spaces_escapes_and_open_ssh_tokens() {
+        let fixture = Fixture::new("argv-ambiguous");
+
+        // Space in known_hosts path: OpenSSH option values split on whitespace.
+        let known_space =
+            write_test_file(&fixture.root, "known hosts", known_hosts_text().as_bytes());
+        let host = remote_host_with_paths(
+            "remote-env",
+            write_test_file(&fixture.root, "ssh-ok", b"#!/bin/sh\n"),
+            write_test_file(&fixture.root, "id-ok", b"key"),
+            known_space,
+        );
+        assert!(
+            ssh_argv(&host).is_err(),
+            "known_hosts with a space must fail closed"
+        );
+
+        // Percent tokens are expanded by OpenSSH in config values; `%h` can
+        // silently redirect the path to a different file than the verified one.
+        let known_token = write_test_file(&fixture.root, "known_%h", known_hosts_text().as_bytes());
+        let host = remote_host_with_paths(
+            "remote-env",
+            write_test_file(&fixture.root, "ssh-ok2", b"#!/bin/sh\n"),
+            write_test_file(&fixture.root, "id-ok2", b"key"),
+            known_token,
+        );
+        assert!(
+            ssh_argv(&host).is_err(),
+            "known_hosts with OpenSSH % token must fail closed"
+        );
+
+        // Variable-like and quote characters in the identity path.
+        for name in ["id_$HOME", "id_'quoted'", "id-~tilde"] {
+            let identity = write_test_file(&fixture.root, name, b"key");
+            let host = remote_host_with_paths(
+                "remote-env",
+                write_test_file(&fixture.root, &format!("ssh-{name}"), b"#!/bin/sh\n"),
+                identity,
+                write_test_file(
+                    &fixture.root,
+                    &format!("known-{name}"),
+                    known_hosts_text().as_bytes(),
+                ),
+            );
+            assert!(
+                ssh_argv(&host).is_err(),
+                "identity path `{name}` must fail closed"
+            );
+        }
+
+        // Space in ssh_program path is also rejected; argv must be unambiguous.
+        let ssh_space = write_test_file(&fixture.root, "ssh program", b"#!/bin/sh\n");
+        let host = remote_host_with_paths(
+            "remote-env",
+            ssh_space,
+            write_test_file(&fixture.root, "id-ok3", b"key"),
+            write_test_file(&fixture.root, "known-ok3", known_hosts_text().as_bytes()),
+        );
+        assert!(
+            ssh_argv(&host).is_err(),
+            "ssh_program with a space must fail closed"
+        );
+    }
+
+    #[test]
+    fn ssh_argv_has_exactly_one_effective_identity_and_known_hosts_path() {
+        let fixture = Fixture::new("argv-exact");
+        let host = remote_host_config(&fixture.root, "remote-env");
+        let argv = ssh_argv(&host).expect("safe paths argv");
+
+        let identity_args: Vec<_> = argv
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| *item == "-i")
+            .collect();
+        assert_eq!(identity_args.len(), 1, "exactly one -i option");
+        let identity_index = identity_args[0].0;
+        assert_eq!(
+            argv[identity_index + 1],
+            host.identity_file.display().to_string()
+        );
+
+        let known_args: Vec<_> = argv
+            .iter()
+            .filter(|item| item.starts_with("UserKnownHostsFile="))
+            .collect();
+        assert_eq!(known_args.len(), 1, "exactly one UserKnownHostsFile");
+        assert_eq!(
+            known_args[0],
+            &format!("UserKnownHostsFile={}", host.known_hosts.display())
+        );
+        assert_eq!(argv.iter().filter(|item| item.as_str() == "-F").count(), 1);
+        assert_eq!(argv[1], "-F");
+        assert_eq!(argv[2], null_device());
+        assert!(!argv.iter().any(|item| {
+            item.starts_with("IdentityFile=")
+                || item.starts_with("IdentityAgent=") && item != "IdentityAgent=none"
+        }));
+        assert!(
+            !argv.iter().any(
+                |item| item.contains(&format!("IdentityFile={}", host.identity_file.display()))
+            )
+        );
+    }
+
+    #[test]
+    fn state_save_ignores_fixed_tmp_symlink_and_never_clobbers_canary() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("state-tmp-symlink");
+        let dir = fixture.root.join("state");
+        std::fs::create_dir_all(&dir).expect("state dir");
+        let canary = fixture.root.join("state-canary");
+        std::fs::write(&canary, b"STATE-CANARY-KEEP").expect("canary");
+        let fixed_tmp = dir.join("r8b-state.json.tmp");
+        symlink(&canary, &fixed_tmp).expect("fixed tmp symlink");
+
+        let state = R8bState {
+            version: "r8b/1".to_string(),
+            epochs: BTreeMap::from([("prod".to_string(), 7)]),
+            ..R8bState::default()
+        };
+        state
+            .save(&dir)
+            .expect("durable save with pre-existing .tmp symlink");
+        assert_eq!(
+            std::fs::read(&canary).expect("canary exists"),
+            b"STATE-CANARY-KEEP",
+            "state save must not write through a pre-existing fixed .tmp symlink"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fixed_tmp).is_ok(),
+            "state save must not remove/rename a pre-existing fixed .tmp object"
+        );
+        let saved: R8bState =
+            serde_json::from_slice(&std::fs::read(dir.join("r8b-state.json")).expect("state file"))
+                .expect("state json");
+        assert_eq!(saved.epochs.get("prod"), Some(&7));
+    }
+
+    #[test]
+    fn state_save_failure_cleans_only_its_own_temp_file() {
+        let fixture = Fixture::new("state-tmp-cleanup");
+        let dir = fixture.root.join("state");
+        std::fs::create_dir_all(dir.join("r8b-state.json")).expect("blocking directory");
+        let state = R8bState {
+            version: "r8b/1".to_string(),
+            ..R8bState::default()
+        };
+        assert!(
+            state.save(&dir).is_err(),
+            "save must fail when the final target is a directory"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read state dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name != "r8b-state.json")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed save must clean its own unique temp file, leftovers: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_inner_read_line_bounds_oversized_frame_without_newline_and_keeps_normal_frame() {
+        let fixture = Fixture::new("bounded-core-line");
+        let max = MAX_FRAME_BYTES;
+        let script = format!(
+            "import sys, time\n\
+             line = sys.stdin.readline()\n\
+             if not line: sys.exit(3)\n\
+             sys.stdout.write('{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"ok\":true}}}}\\n')\n\
+             sys.stdout.flush()\n\
+             line = sys.stdin.readline()\n\
+             if not line: sys.exit(4)\n\
+             sys.stdout.write('x' * {})\n\
+             sys.stdout.flush()\n\
+             time.sleep(30)\n",
+            max + 1
+        );
+        let mut child = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn synthetic peer");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = stdout_from_child(&mut child).expect("stdout");
+        let mut inner = SshInner {
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            closed: false,
+        };
+        let normal = inner
+            .call("ping", json!({}), None)
+            .await
+            .expect("normal frame");
+        assert_eq!(normal["ok"], true);
+
+        let bounded =
+            tokio::time::timeout(Duration::from_secs(2), inner.call("ping", json!({}), None))
+                .await
+                .expect("oversized/no-newline frame must not wait for EOF or timeout");
+        let error = bounded.expect_err("oversized frame must be rejected");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        assert!(
+            inner.closed,
+            "oversized frame must close/invalidate the channel"
+        );
+        let _ = child.kill().await;
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn poll_events_revocation_during_await_returns_no_events_and_does_not_advance() {
+        let fixture = Fixture::new("poll-revoke");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![
+                env_grant(&env, "remote.host.read", 60_000),
+                env_grant(&env, "remote.events.read", 60_000),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config.clone());
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "events": [remote_event_json("e1", "host", 6, 7, "env-a")],
+            "next_cursor": 6,
+            "journal_epoch": 7
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        manager.state.lock().expect("state").streams.insert(
+            "prod|host".to_string(),
+            StreamCursor {
+                cursor: 5,
+                epoch: 7,
+            },
+        );
+        manager.persist_state().expect("persist initial cursor");
+
+        let task_manager = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            task_manager
+                .poll_events("prod", "host", None, None, 10)
+                .await
+        });
+        channel.started.notified().await;
+        let mut revoked = config.clone();
+        revoked.grants = GrantStore::from(vec![env_grant(&env, "remote.host.read", 60_000)]);
+        manager.set_config(revoked);
+        channel.release.notify_one();
+
+        let result = task.await.expect("poll task");
+        assert!(
+            result.is_err(),
+            "poll must fail when events grant is revoked during await"
+        );
+        {
+            let state = manager.state.lock().expect("state");
+            assert_eq!(state.streams.get("prod|host").expect("cursor").cursor, 5);
+            assert!(state.seen_events.is_empty());
+        }
+        let on_disk: R8bState = serde_json::from_slice(
+            &std::fs::read(fixture.root.join("state-dir").join("r8b-state.json"))
+                .expect("state file"),
+        )
+        .expect("state json");
+        assert_eq!(on_disk.streams.get("prod|host").expect("cursor").cursor, 5);
+        assert!(on_disk.seen_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_events_expiry_during_await_returns_no_events_and_does_not_advance() {
+        let fixture = Fixture::new("poll-expiry");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![
+                env_grant(&env, "remote.host.read", 60_000),
+                env_grant(&env, "remote.events.read", 60_000),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "events": [remote_event_json("e1", "host", 6, 7, "env-a")],
+            "next_cursor": 6,
+            "journal_epoch": 7
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        manager.state.lock().expect("state").streams.insert(
+            "prod|host".to_string(),
+            StreamCursor {
+                cursor: 5,
+                epoch: 7,
+            },
+        );
+        manager.persist_state().expect("persist initial cursor");
+
+        let task_manager = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            task_manager
+                .poll_events("prod", "host", None, None, 10)
+                .await
+        });
+        channel.started.notified().await;
+        // Expire the grant while the remote poll is in flight, without
+        // changing config generation.
+        manager
+            .config
+            .lock()
+            .expect("config")
+            .grants
+            .expire_all_for_test();
+        channel.release.notify_one();
+        let result = task.await.expect("poll task");
+        assert!(
+            result.is_err(),
+            "poll must fail when events grant expires during await"
+        );
+        let state = manager.state.lock().expect("state");
+        assert_eq!(state.streams.get("prod|host").expect("cursor").cursor, 5);
+        assert!(state.seen_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_events_reconnect_during_await_does_not_advance_cursor() {
+        let fixture = Fixture::new("poll-reconnect");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![
+                env_grant(&env, "remote.host.read", 60_000),
+                env_grant(&env, "remote.events.read", 60_000),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "events": [remote_event_json("e1", "host", 6, 7, "env-a")],
+            "next_cursor": 6,
+            "journal_epoch": 7
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        manager.state.lock().expect("state").streams.insert(
+            "prod|host".to_string(),
+            StreamCursor {
+                cursor: 5,
+                epoch: 7,
+            },
+        );
+        manager.persist_state().expect("persist initial cursor");
+
+        let task_manager = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            task_manager
+                .poll_events("prod", "host", None, None, 10)
+                .await
+        });
+        channel.started.notified().await;
+        replace_online_channel(&manager, "prod", Arc::new(ScriptedChannel::new()), 2);
+        channel.release.notify_one();
+        let result = task.await.expect("poll task");
+        assert!(
+            result.is_err(),
+            "poll must fail when the channel is replaced during await"
+        );
+        assert_eq!(
+            channel.calls(),
+            1,
+            "poll must issue exactly one channel call"
+        );
+        let state = manager.state.lock().expect("state");
+        assert_eq!(state.streams.get("prod|host").expect("cursor").cursor, 5);
+        assert!(state.seen_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_inventory_fails_closed_on_config_change_and_does_not_cache_stale_data() {
+        let fixture = Fixture::new("refresh-revoke");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![env_grant(&env, "remote.inventory.read", 60_000)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config.clone());
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "inventory": inventory_json("env-a", "daemon-2", "container-x")
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let task_manager = Arc::clone(&manager);
+        let task = tokio::spawn(async move { task_manager.refresh_inventory("prod").await });
+        channel.started.notified().await;
+        let revoked = test_config(host.clone(), Vec::new(), Vec::new(), Vec::new());
+        manager.set_config(revoked);
+        channel.release.notify_one();
+        let result = task.await.expect("refresh task");
+        assert!(
+            result.is_err(),
+            "refresh must fail when config changes during await"
+        );
+        let cached = manager
+            .hosts
+            .lock()
+            .expect("hosts")
+            .get("prod")
+            .and_then(|runtime| runtime.inventory.clone());
+        assert!(
+            cached.is_none(),
+            "stale inventory from the old generation must not be cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_adapter_transport_fails_closed_after_config_change_before_send() {
+        let fixture = Fixture::new("stale-transport");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config.clone());
+        let mut transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host.clone(), binding.clone());
+        // Any operator config replacement invalidates transports opened under
+        // the old config/generation, even if the new config shape is similar.
+        manager.set_config(config);
+        let channel = Arc::new(ScriptedChannel::new().with(
+            "adapter.dispatch",
+            json!({"accepted": true, "requestId": "req-1", "status": "completed", "sendCount": 1}),
+        ));
+        install_online(&manager, "prod", 7, channel.clone(), 2);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "hello",
+            "requestId": "req-1"
+        });
+        let result = transport
+            .call_scoped("sendMessage", params, Some(scope))
+            .await;
+        assert!(
+            result.is_err(),
+            "transport opened before config replacement must not dispatch"
+        );
+        assert!(
+            channel.calls().is_empty(),
+            "stale transport must not send through the replaced channel: {:?}",
+            channel.calls()
+        );
+        assert!(
+            manager.state.lock().expect("state").dispatches.is_empty(),
+            "rejected stale transport must not create a dispatch claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_config_change_during_await_is_unknown_and_returns_no_result() {
+        let fixture = Fixture::new("dispatch-revoke");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config.clone());
+        let mut transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host.clone(), binding.clone());
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "accepted": true,
+            "requestId": "req-1",
+            "status": "completed",
+            "sendCount": 1
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "hello",
+            "requestId": "req-1"
+        });
+        let task = tokio::spawn(async move {
+            transport
+                .call_scoped("sendMessage", params, Some(scope))
+                .await
+        });
+        channel.started.notified().await;
+        let mut revoked = config.clone();
+        revoked.grants = GrantStore::new();
+        manager.set_config(revoked);
+        channel.release.notify_one();
+        let result = task.await.expect("dispatch task");
+        assert!(
+            result.is_err(),
+            "dispatch must not return success after config/grant change during await"
+        );
+        let state = manager.state.lock().expect("state");
+        let record = state.dispatches.values().next().expect("dispatch record");
+        assert_ne!(record.status, "completed");
+        assert!(
+            record.result.is_none(),
+            "unauthorized/ambiguous response must not be stored as completed result"
+        );
+    }
+
+    #[test]
+    fn detach_without_daemon_id_fails_closed_when_multiple_daemons_match() {
+        let fixture = Fixture::new("detach-ambiguous");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let grants = vec![
+            test_container_grant(&env, "container.attach", "daemon-1", "container-x", 60_000),
+            test_container_grant(&env, "container.attach", "daemon-2", "container-x", 60_000),
+        ];
+        let manager = manager_with(&fixture, test_config(host, Vec::new(), grants, Vec::new()));
+        {
+            let mut state = manager.state.lock().expect("state");
+            for daemon in ["daemon-1", "daemon-2"] {
+                let key = attachment_key("prod", &env, RuntimeKind::Docker, daemon, "container-x");
+                state
+                    .attachments
+                    .insert(key, attachment_record(&env, daemon, "container-x"));
+            }
+        }
+        let result = manager.detach_container("prod", &env, RuntimeKind::Docker, "container-x");
+        assert!(
+            result.is_err(),
+            "ambiguous detach without daemon_id must fail closed"
+        );
+        let state = manager.state.lock().expect("state");
+        assert_eq!(state.attachments.len(), 2);
+        assert!(
+            state
+                .attachments
+                .values()
+                .all(|record| record.detached_at.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_inventory_invalidates_observe_attachments_on_daemon_change() {
+        let fixture = Fixture::new("refresh-daemon");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let grants = vec![env_grant(&env, "remote.inventory.read", 60_000)];
+        let manager = manager_with(&fixture, test_config(host, grants, Vec::new(), Vec::new()));
+        let key = attachment_key("prod", &env, RuntimeKind::Docker, "daemon-1", "container-x");
+        manager.state.lock().expect("state").attachments.insert(
+            key.clone(),
+            attachment_record(&env, "daemon-1", "container-x"),
+        );
+        manager.persist_state().expect("persist attachment");
+        let channel = Arc::new(ScriptedChannel::new().with(
+            "runtime.inventory",
+            json!({"inventory": inventory_json("env-a", "daemon-2", "container-x")}),
+        ));
+        install_online(&manager, "prod", 7, channel, 1);
+        manager
+            .refresh_inventory("prod")
+            .await
+            .expect("refresh inventory");
+        let state = manager.state.lock().expect("state");
+        assert!(
+            state.attachments.get(&key).expect("attachment").interrupted,
+            "observe attachment from the old daemon epoch must become inactive/interrupted"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_candidate_absent_from_latest_inventory() {
+        let fixture = Fixture::new("attach-stale-inventory");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let grants = vec![test_container_grant(
+            &env,
+            "container.attach",
+            "daemon-2",
+            "container-x",
+            60_000,
+        )];
+        let manager = manager_with(&fixture, test_config(host, Vec::new(), grants, Vec::new()));
+        let candidate = inventory_json("env-a", "daemon-2", "container-x")["containers"][0].clone();
+        let channel = Arc::new(ScriptedChannel::new().with(
+            "container.inspect",
+            json!({"item": candidate, "runtime": {"kind": "docker", "daemon_id": "daemon-2"}}),
+        ));
+        install_online(&manager, "prod", 7, channel, 1);
+        // Cached inventory still belongs to daemon-1, so a fresh inspect
+        // reporting daemon-2 is not in the latest inventory snapshot.
+        let stale_inventory: RuntimeInventory =
+            serde_json::from_value(inventory_json("env-a", "daemon-1", "container-x"))
+                .expect("inventory");
+        manager
+            .hosts
+            .lock()
+            .expect("hosts")
+            .get_mut("prod")
+            .expect("runtime")
+            .inventory = Some(stale_inventory);
+        let result = manager
+            .attach_container("prod", &env, RuntimeKind::Docker, "container-x", None)
+            .await;
+        assert!(
+            result.is_err(),
+            "attach must reject a candidate that is absent from the latest inventory"
+        );
+        assert!(manager.state.lock().expect("state").attachments.is_empty());
+    }
+
+    fn stdout_from_child(child: &mut Child) -> Option<ChildStdout> {
+        child.stdout.take()
     }
 }

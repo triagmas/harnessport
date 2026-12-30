@@ -21,10 +21,18 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   session/task scope. `container.inspect`/`container.attach` require a
   separate container grant bound to host, environment, runtime, daemon id,
   full container id and optional Task id.
-- **Check before and after awaits:** container grants are checked before any
-  remote RPC and again after the inspect result with the exact daemon id and
-  returned container id. Config generation is rechecked after awaits; a
-  revoked/expired grant or changed config fails closed.
+- **Check before and after awaits:** grants and config generation are checked
+  before any remote RPC and again after each awaited call, before parsing or
+  exposing peer data, returning a response or persisting cursor/seen/attachment
+  state. Channel calls capture config generation, `connect_seq` and the exact
+  channel; a replaced/closed channel or changed generation fails closed and
+  never returns stale data. Container detail/attach require the exact daemon
+  and full container id to still be present in the latest inventory. A config
+  replacement also invalidates already-open remote adapter transports.
+- **Detach identity:** observe detach is local-only with zero remote RPCs.
+  DELETE without `daemon_id` fails with `409 CONFLICT` when multiple active
+  observations match the same host/runtime/container id; no record is mutated.
+  Supplying `daemon_id` selects exactly that observation.
 - **Pinned peer:** host key fingerprint, known_hosts entry, SSH handshake
   environment/connector id/host OS and connector protocol version are verified
   before inventory or any other remote call. Identity, version and epoch
@@ -35,9 +43,13 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   create/start/stop/remove/exec route exists in R8b.
 - **At-most-once dispatch:** remote `sendMessage` uses a deterministic
   `dispatch_id`, durable Core metadata in `r8b-state.json`, and the connector
-  journal claim before the adapter call. Duplicate Task POST / same request id
-  / reconnect / Core restart never resend; ambiguous outcomes are returned as
-  `outcome_unknown`/`unknown`, never as success.
+  journal claim before the adapter call. A failed claim persists nothing and
+  makes zero adapter calls. Duplicate Task POST / same request id / reconnect /
+  Core restart never resend; ambiguous outcomes, terminal save failures and
+  grant/config invalidation at save time are returned as
+  `outcome_unknown`/`unknown` or an error, never as success. The connector
+  returns `JOURNAL_UNAVAILABLE` and shuts the adapter if its terminal journal
+  save fails; corrupt/partial journals fail closed.
 - **Scoped events:** Core verifies the connector journal epoch, filters foreign
   environment/epoch/stream events, overwrites `host_id` from Core config,
   deduplicates by `event_id`, and persists cursor/epoch across restarts. A
@@ -52,9 +64,11 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
 ## Configuration
 
 `harnessportd --r8b-config <absolute.json>` loads an operator-only strict file
-(`deny_unknown_fields`, mode must not be group/world writable on filesystems
-that enforce POSIX modes; on drvfs ACL enforcement is **NOT VERIFIED**).
-Missing config keeps R8b disabled. Full field semantics are in
+(`deny_unknown_fields`; Unix mode check for not group/world writable is
+unconditional and fails closed on F: drvfs). Local SSH program/identity/
+known_hosts/config/ssh_config files and the remote connector config get the
+same fail-closed POSIX mode treatment; no mode probe file is created. Missing
+config keeps R8b disabled. Full field semantics are in
 [R8B_REMOTE.md](R8B_REMOTE.md).
 
 ## Routes
@@ -70,12 +84,12 @@ id from `--r8b-config`.
 | POST | `/v1/remote-hosts/{host_id}/connect` | `remote.connect` | Explicit connect: pinned SSH launch + handshake; returns `{host: status}`. Identity/version failures are non-retryable. |
 | POST | `/v1/remote-hosts/{host_id}/disconnect` | `remote.connect` | Immediate offline transition, closes channel, no retry. |
 | GET | `/v1/remote-hosts/{host_id}/runtimes` | `remote.inventory.read` | Cached sanitized runtime inventory + container count, `origin: external`, `control: observe`. Refreshes when no cache. |
-| POST | `/v1/remote-hosts/{host_id}/runtimes/refresh` | `remote.inventory.read` | Bounded read-only `runtime.inventory` refresh; validates returned identity against host/environment/runtime/daemon id. |
+| POST | `/v1/remote-hosts/{host_id}/runtimes/refresh` | `remote.inventory.read` | Bounded read-only `runtime.inventory` refresh; validates returned identity against host/environment/runtime/daemon id, rechecks grant/generation/channel after await, and marks stale observe attachments `interrupted`. |
 | GET | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers` | `remote.inventory.read` | Sanitized containers filtered by runtime; `origin: external`, `control: observe`. |
-| GET | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}` | `container.inspect` container grant (optional `?task_id=`) | Exact `runtime.inspect`, rechecks full daemon/container identity and grant after await; returns candidate + daemon id, `lifecycle_untouched: true`, grant id. |
-| POST | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` container grant (optional `?task_id=`) | Inspects exact container read-only, then stores a local observation record; `lifecycle_untouched: true`. |
-| DELETE | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` grant for the stored full identity | Removes only the local observation record; works offline, zero remote RPCs, `remote_mutation: false`. |
-| GET | `/v1/remote-hosts/{host_id}/engines` | `session.read` | Requires online host; returns R7 discovery-shaped engines for the remote environment only. Local `/v1/engines` filters these out. |
+| GET | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}` | `container.inspect` container grant (optional `?task_id=`) | Exact `runtime.inspect`, rechecks full daemon/container identity and grant after await and requires the candidate in the latest inventory; returns candidate + daemon id, `lifecycle_untouched: true`, grant id. |
+| POST | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` container grant (optional `?task_id=`) | Inspects exact container read-only, requires the candidate in the latest inventory, rechecks grant/generation under state lock, then stores a local observation record; `lifecycle_untouched: true`. |
+| DELETE | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` grant for the stored full identity | Removes only the local observation record; works offline, zero remote RPCs, `remote_mutation: false`. Optional `?daemon_id=` disambiguates multiple active observations; ambiguity without it is `409 CONFLICT` and mutates nothing. |
+| GET | `/v1/remote-hosts/{host_id}/engines` | `session.read` | Requires online host; returns R7 discovery-shaped engines for the remote environment only; grant/generation rechecked before response. Local `/v1/engines` filters these out. |
 | GET | `/v1/remote-hosts/{host_id}/events?stream=host&cursor=…&epoch=…&limit=…` | `remote.host.read` + `remote.events.read` | Finite scoped replay; default stream `host`, limit clamped 1..64; returns `events`, `next_cursor`, `journal_epoch`. Persists Core cursor and dedupe. |
 
 ### Existing R7 routes over remote bindings
@@ -111,17 +125,22 @@ sanitized and never include stderr, key material or prompt/history.
 
 ## State and restart behavior
 
-- Durable Core metadata lives in `<state>/r8b-state.json` (0600 on enforcing
-  POSIX filesystems): pinned journal epochs, observation attachments, stream
-  cursors, bounded seen-event dedupe list (512 ids) and bounded dispatch
-  metadata. Corrupt state fails Core startup closed (`JOURNAL_UNAVAILABLE`).
+- Durable Core metadata lives in `<state>/r8b-state.json` and is saved via a
+  unique `create_new` temp file, requested mode `0600`, file `fsync`, atomic
+  rename and parent-directory `fsync` (all errors propagated; previous target
+  preserved on pre-rename failure). It holds pinned journal epochs,
+  observation attachments, stream cursors, bounded seen-event dedupe list (512
+  ids) and bounded dispatch metadata. Corrupt state fails Core startup closed
+  (`JOURNAL_UNAVAILABLE`).
 - On state load, undetached observation records are marked `interrupted`
   (never adopted as live) and the state is re-saved.
 - Dispatch metadata survives Core restart: a `completed` record replays its
   stored result, `failed` replays its error, `dispatching`/`unknown` returns
   `{accepted:false, deduplicated:true, duplicate:true, status:"outcome_unknown"}`,
   a changed payload fingerprint returns `409 CONFLICT`, and a new `request_id`
-  is a separate dispatch. Reconciliation on connect/reconnect only reads
+  is a separate dispatch. Terminal save failure or grant/config invalidation
+  at commit leaves `unknown` with no result and returns an error, never
+  `completed`. Reconciliation on connect/reconnect only reads
   `adapter.dispatch_status`; it never resends.
 
 ## Known limits (not implemented / not verified)
@@ -137,9 +156,13 @@ sanitized and never include stderr, key material or prompt/history.
   Linux/WSL2 environment.
 - `ssh_config` files with directives are rejected; only comment/blank files
   are tolerated and the file is never passed to `ssh` (explicit argv only).
-- ACL/drvfs POSIX-mode enforcement on F: is **NOT VERIFIED**; hermetic Core
-  tests use ephemeral `/tmp` state for the 0700 state-dir requirement and an
-  explicit drvfs probe skips mode assertions only where POSIX modes are not
-  enforced.
+- ACL/drvfs POSIX-mode enforcement on F: is **NOT VERIFIED**. Rework was
+  verified F:-only without a C: fallback or mode-check waivers: F: reports
+  `0777` for every file/dir and does not enforce executable/private bits, so
+  mode-dependent suites and the positive SSH/config/connector-binary fixtures
+  are **BLOCKED** on F: (exact suite counts in the evidence doc). Connector
+  direct unit/dispatch tests bypass file-mode fixtures by constructing the
+  config structure in memory, while production `ConnectorConfig::load` still
+  rejects unsafe/unenforced modes.
 - R8b does not certify R8a runtime execution or close Issue #18; R9/UI was not
   started.

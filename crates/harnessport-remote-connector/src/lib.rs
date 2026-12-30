@@ -627,12 +627,24 @@ impl Connector {
                         .call_scoped("sendMessage", params.params, Some(scope))
                         .await
                 };
-                let outcome = match call {
-                    Ok(value) => {
-                        let safe = sanitize_dispatch_result(&value);
-                        let _ = self
-                            .journal
-                            .finish(epoch, &params.dispatch_id, Ok(safe.clone()));
+                let result = match call {
+                    Ok(value) => Ok(sanitize_dispatch_result(&value)),
+                    Err(error) => Err(error),
+                };
+                // The terminal journal save is part of the response contract:
+                // if it fails, the outcome is unknown and must never be
+                // reported as success or blindly resent.
+                let finish_result = self
+                    .journal
+                    .finish(epoch, &params.dispatch_id, result.clone());
+                match (finish_result, result) {
+                    (Err(finish_error), _) => {
+                        if let Some(adapter) = self.adapters.remove(&params.adapter_id) {
+                            adapter.process.shutdown().await;
+                        }
+                        Err(finish_error)
+                    }
+                    (Ok(()), Ok(safe)) => {
                         let _ = self.journal.append_event(
                             epoch,
                             &self.config.environment_id,
@@ -642,19 +654,13 @@ impl Connector {
                         );
                         Ok(safe)
                     }
-                    Err(error) => {
-                        let _ = self
-                            .journal
-                            .finish(epoch, &params.dispatch_id, Err(error.clone()));
+                    (Ok(()), Err(error)) => {
+                        if let Some(adapter) = self.adapters.remove(&params.adapter_id) {
+                            adapter.process.shutdown().await;
+                        }
                         Err(error)
                     }
-                };
-                if outcome.is_err() {
-                    if let Some(adapter) = self.adapters.remove(&params.adapter_id) {
-                        adapter.process.shutdown().await;
-                    }
                 }
-                outcome
             }
         }
     }
@@ -918,30 +924,95 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+enum FrameLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+    Partial,
+}
+
+/// Reads one newline-terminated frame without ever accumulating more than
+/// `MAX_FRAME_BYTES` bytes. If the peer sends an oversized frame without a
+/// newline, or closes mid-frame, the connection is terminated by the caller.
+async fn read_frame_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<FrameLine> {
+    let mut line = Vec::new();
+    loop {
+        let buffer = reader.fill_buf().await?;
+        if buffer.is_empty() {
+            return if line.is_empty() {
+                Ok(FrameLine::Eof)
+            } else {
+                Ok(FrameLine::Partial)
+            };
+        }
+        if let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            let take = newline + 1;
+            if line.len().saturating_add(take) > MAX_FRAME_BYTES {
+                return Ok(FrameLine::TooLarge);
+            }
+            line.extend_from_slice(&buffer[..take]);
+            reader.consume(take);
+            return Ok(FrameLine::Line(line));
+        }
+        let available = buffer.len();
+        if line.len().saturating_add(available) > MAX_FRAME_BYTES {
+            return Ok(FrameLine::TooLarge);
+        }
+        line.extend_from_slice(buffer);
+        reader.consume(available);
+    }
+}
+
 /// Runs the line-delimited JSON-RPC loop on stdin/stdout.
 pub async fn serve_stdio(config_path: &std::path::Path) -> Result<(), PortError> {
     let config = ConnectorConfig::load(config_path)?;
-    let mut connector = Connector::load(config)?;
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
+    let connector = Connector::load(config)?;
+    let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
+    serve_io(connector, &mut reader, &mut stdout).await
+}
+
+async fn serve_io<R, W>(
+    mut connector: Connector,
+    reader: &mut R,
+    stdout: &mut W,
+) -> Result<(), PortError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     loop {
-        let mut line = String::new();
-        let read =
-            tokio::time::timeout(Duration::from_secs(300), reader.read_line(&mut line)).await;
-        let count = match read {
-            Ok(Ok(count)) => count,
+        let read = tokio::time::timeout(Duration::from_secs(300), read_frame_line(reader)).await;
+        let frame = match read {
+            Ok(Ok(frame)) => frame,
             Ok(Err(_)) | Err(_) => break,
         };
-        if count == 0 {
-            break;
-        }
-        if line.len() > MAX_FRAME_BYTES {
-            let response = error_response(0, PortError::invalid_input("frame превышает лимит"));
-            write_response(&mut stdout, &response).await?;
-            break;
-        }
-        let trimmed = line.trim();
+        let line = match frame {
+            FrameLine::Eof => break,
+            FrameLine::TooLarge => {
+                let response = error_response(0, PortError::invalid_input("frame превышает лимит"));
+                write_response(stdout, &response).await?;
+                break;
+            }
+            FrameLine::Partial => {
+                let response = error_response(
+                    0,
+                    PortError::invalid_input("frame оборван без перевода строки"),
+                );
+                write_response(stdout, &response).await?;
+                break;
+            }
+            FrameLine::Line(line) => line,
+        };
+        let Ok(text) = String::from_utf8(line) else {
+            let response =
+                error_response(0, PortError::invalid_input("malformed JSON-RPC request"));
+            write_response(stdout, &response).await?;
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -969,7 +1040,7 @@ pub async fn serve_stdio(config_path: &std::path::Path) -> Result<(), PortError>
             }
             Err(_) => error_response(0, PortError::invalid_input("malformed JSON-RPC request")),
         };
-        write_response(&mut stdout, &response).await?;
+        write_response(stdout, &response).await?;
     }
     Ok(())
 }
@@ -986,8 +1057,8 @@ fn error_response(id: u64, error: PortError) -> Response {
     }
 }
 
-async fn write_response(
-    stdout: &mut tokio::io::Stdout,
+async fn write_response<W: tokio::io::AsyncWrite + Unpin>(
+    stdout: &mut W,
     response: &Response,
 ) -> Result<(), PortError> {
     let mut line = serde_json::to_string(response)
@@ -1032,5 +1103,143 @@ mod tests {
         assert!(safe.get("text").is_none());
         assert_eq!(safe.get("accepted"), Some(&Value::Bool(true)));
         assert!(safe.get("session_ref").is_some());
+    }
+
+    fn test_config(state_dir: std::path::PathBuf) -> ConnectorConfig {
+        ConnectorConfig {
+            version: R8B_PROTOCOL_VERSION.to_string(),
+            environment_id: "env-a".to_string(),
+            connector_id: "connector-1".to_string(),
+            host_os: harnessport_protocol::identity::HostOs::Linux,
+            state_dir,
+            adapters: Vec::new(),
+            runtimes: config::RuntimesConfig::default(),
+            limits: config::LimitsConfig::default(),
+        }
+    }
+
+    fn temp_state_dir(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "harnessport-connector-framing-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("temp state dir");
+        root
+    }
+
+    async fn read_response_line<R: tokio::io::AsyncBufRead + Unpin>(
+        reader: &mut R,
+    ) -> serde_json::Value {
+        let mut line = String::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::io::AsyncBufReadExt::read_line(reader, &mut line),
+        )
+        .await
+        .expect("response must not wait for EOF/timeout")
+        .expect("read response");
+        assert!(read > 0, "server closed before sending a response");
+        serde_json::from_str(line.trim()).expect("response JSON")
+    }
+
+    async fn initialize_over_duplex(
+        name: &str,
+    ) -> (
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::task::JoinHandle<Result<(), PortError>>,
+        std::path::PathBuf,
+    ) {
+        let root = temp_state_dir(name);
+        let (client, server) = tokio::io::duplex(MAX_FRAME_BYTES * 2 + 4096);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(server_read);
+        let mut writer = server_write;
+        let connector = Connector::load(test_config(root.join("state"))).expect("connector");
+        let server_task =
+            tokio::spawn(async move { serve_io(connector, &mut reader, &mut writer).await });
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut client_reader = tokio::io::BufReader::new(client_read);
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocol_version": R8B_PROTOCOL_VERSION}
+        });
+        use tokio::io::AsyncWriteExt as _;
+        client_write
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .expect("write initialize");
+        client_write.flush().await.expect("flush initialize");
+        let response = read_response_line(&mut client_reader).await;
+        assert!(response.get("error").map(Value::is_null).unwrap_or(true));
+        assert!(response["result"]["journal_epoch"].as_u64().unwrap_or(0) > 0);
+        (client_write, client_reader, server_task, root)
+    }
+
+    #[tokio::test]
+    async fn serve_io_processes_normal_frame_then_bounds_just_above_limit_frame() {
+        let (mut client_write, mut client_reader, server_task, root) =
+            initialize_over_duplex("with-newline").await;
+        use tokio::io::AsyncWriteExt as _;
+        let mut payload = vec![b'x'; MAX_FRAME_BYTES + 1];
+        payload.push(b'\n');
+        client_write
+            .write_all(&payload)
+            .await
+            .expect("write oversized frame");
+        client_write.flush().await.expect("flush oversized");
+        let response = read_response_line(&mut client_reader).await;
+        let error = response
+            .get("error")
+            .expect("oversized frame error response");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("frame превышает лимит"),
+            "unexpected error: {response}"
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server must terminate channel after oversize")
+            .expect("join server");
+        assert!(result.is_ok(), "server loop result: {result:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn serve_io_bounds_oversized_payload_without_newline_and_terminates() {
+        let (mut client_write, mut client_reader, server_task, root) =
+            initialize_over_duplex("no-newline").await;
+        use tokio::io::AsyncWriteExt as _;
+        let payload = vec![b'x'; MAX_FRAME_BYTES + 1];
+        client_write
+            .write_all(&payload)
+            .await
+            .expect("write oversized no-newline frame");
+        client_write.flush().await.expect("flush oversized");
+        let response = read_response_line(&mut client_reader).await;
+        let error = response
+            .get("error")
+            .expect("oversized frame error response");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("frame превышает лимит"),
+            "unexpected error: {response}"
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server must terminate channel without waiting for newline/EOF")
+            .expect("join server");
+        assert!(result.is_ok(), "server loop result: {result:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

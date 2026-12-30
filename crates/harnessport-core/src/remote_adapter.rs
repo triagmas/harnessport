@@ -3,6 +3,7 @@
 
 use crate::api::WatchBinding;
 use crate::events::now_rfc3339;
+use crate::grants::GrantScope;
 use crate::remote::{
     DispatchRecord, R8bManager, RemoteAdapterBinding, RemoteHostConfig, sanitize_error,
 };
@@ -32,6 +33,9 @@ pub struct RemoteAdapterTransport {
     manager: Arc<R8bManager>,
     host: RemoteHostConfig,
     binding: RemoteAdapterBinding,
+    /// Config generation captured when this transport was opened. Any later
+    /// operator config replacement invalidates the transport.
+    generation: u64,
     opened: bool,
 }
 
@@ -41,12 +45,35 @@ impl RemoteAdapterTransport {
         host: RemoteHostConfig,
         binding: RemoteAdapterBinding,
     ) -> Self {
+        let generation = manager.config_generation();
+        Self::new_at_generation(manager, host, binding, generation)
+    }
+
+    /// Builds a transport whose host/binding were read under the exact config
+    /// generation snapshot, so a config swap cannot combine new generation
+    /// with a stale host/binding pair.
+    pub(crate) fn new_at_generation(
+        manager: Arc<R8bManager>,
+        host: RemoteHostConfig,
+        binding: RemoteAdapterBinding,
+        generation: u64,
+    ) -> Self {
         Self {
             manager,
             host,
             binding,
+            generation,
             opened: false,
         }
+    }
+
+    fn ensure_current_generation(&self) -> Result<(), PortError> {
+        if self.manager.config_generation() != self.generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась: transport устарел",
+            ));
+        }
+        Ok(())
     }
 
     /// Stable dispatch identity: host/env/installation/engine/session + request.
@@ -87,6 +114,7 @@ impl RemoteAdapterTransport {
     }
 
     async fn dispatch(&mut self, params: Value, scope: RequestScope) -> Result<Value, PortError> {
+        self.ensure_current_generation()?;
         let request_id = params
             .get("requestId")
             .and_then(Value::as_str)
@@ -127,10 +155,16 @@ impl RemoteAdapterTransport {
                 "dispatch sessionRef чужой environment/installation/engine",
             ));
         }
-        // R8b operator grant must still be live at dispatch time.
+        // R8b operator grant must still be live at dispatch time and belong to
+        // the exact config generation this transport was opened under.
         let config = self.manager.config_snapshot();
+        if config.generation != self.generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась: transport устарел",
+            ));
+        }
         let now = std::time::SystemTime::now();
-        let grant_scope = crate::grants::GrantScope {
+        let grant_scope = GrantScope {
             environment_id: environment.clone(),
             installation_id: Some(self.binding.installation_id.clone()),
             engine_id: Some(self.binding.engine_id.clone()),
@@ -193,26 +227,31 @@ impl RemoteAdapterTransport {
             }
         }
         let now_text = now_rfc3339();
-        self.manager.record_dispatch(DispatchRecord {
-            dispatch_id: dispatch_id.clone(),
-            fingerprint: fingerprint.clone(),
-            host_id: self.host.id.clone(),
-            adapter_id: self.binding.adapter_id.clone(),
-            environment_id: environment.as_str().to_string(),
-            installation_id: self.binding.installation_id.clone(),
-            engine_id: self.binding.engine_id.clone(),
-            session_key: session.identity_key(),
-            request_id: request_id.clone(),
-            status: "dispatching".to_string(),
-            result: None,
-            error: None,
-            created_at: now_text.clone(),
-            updated_at: now_text,
-        })?;
+        self.manager.record_dispatch(
+            DispatchRecord {
+                dispatch_id: dispatch_id.clone(),
+                fingerprint: fingerprint.clone(),
+                host_id: self.host.id.clone(),
+                adapter_id: self.binding.adapter_id.clone(),
+                environment_id: environment.as_str().to_string(),
+                installation_id: self.binding.installation_id.clone(),
+                engine_id: self.binding.engine_id.clone(),
+                session_key: session.identity_key(),
+                request_id: request_id.clone(),
+                status: "dispatching".to_string(),
+                result: None,
+                error: None,
+                created_at: now_text.clone(),
+                updated_at: now_text,
+            },
+            self.generation,
+            &grant_scope,
+        )?;
         let call = self
             .manager
-            .channel_call(
+            .guarded_call(
                 &self.host.id,
+                self.generation,
                 "adapter.dispatch",
                 json!({
                     "adapter_id": self.binding.adapter_id,
@@ -225,44 +264,36 @@ impl RemoteAdapterTransport {
             .await;
         match call {
             Ok(value) => {
-                if value.get("duplicate").and_then(Value::as_bool) == Some(true)
+                let status = if value.get("duplicate").and_then(Value::as_bool) == Some(true)
                     || value.get("status").and_then(Value::as_str) == Some("outcome_unknown")
                 {
-                    self.manager.update_dispatch(
-                        &dispatch_id,
-                        "unknown",
-                        Some(value.clone()),
-                        None,
-                    );
+                    "unknown"
                 } else {
-                    self.manager.update_dispatch(
-                        &dispatch_id,
-                        "completed",
-                        Some(value.clone()),
-                        None,
-                    );
-                }
+                    "completed"
+                };
+                // The terminal save re-checks generation and grant expiry
+                // atomically. Any failure leaves the record unknown without a
+                // result and is surfaced as an error, never as success.
+                self.manager.update_dispatch_authorized(
+                    &dispatch_id,
+                    status,
+                    Some(value.clone()),
+                    None,
+                    self.generation,
+                    &grant_scope,
+                )?;
                 Ok(value)
             }
             Err(error) => {
-                let ambiguous = matches!(
-                    error.code,
-                    ErrorCode::Disconnected
-                        | ErrorCode::RemoteUnavailable
-                        | ErrorCode::Timeout
-                        | ErrorCode::EngineError
-                        | ErrorCode::JournalUnavailable
-                );
+                // Once the durable claim exists, any failure is ambiguous:
+                // record unknown and never resend or report a terminal result.
                 let record = RemoteError {
                     code: error.code,
                     message: sanitize_error(error.code),
                 };
-                self.manager.update_dispatch(
-                    &dispatch_id,
-                    if ambiguous { "unknown" } else { "failed" },
-                    None,
-                    Some(record),
-                );
+                let _ = self
+                    .manager
+                    .update_dispatch(&dispatch_id, "unknown", None, Some(record));
                 Err(error)
             }
         }
@@ -285,7 +316,7 @@ impl AdapterTransport for RemoteAdapterTransport {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        let generation = self.manager.config_generation();
+        self.ensure_current_generation()?;
         match method {
             "initialize" => {
                 self.manager.ensure_online(&self.host.id)?;
@@ -294,7 +325,7 @@ impl AdapterTransport for RemoteAdapterTransport {
                         .manager
                         .guarded_call(
                             &self.host.id,
-                            generation,
+                            self.generation,
                             "adapter.open",
                             json!({"adapter_id": self.binding.adapter_id}),
                             None,
@@ -331,7 +362,7 @@ impl AdapterTransport for RemoteAdapterTransport {
                 self.manager
                     .guarded_call(
                         &self.host.id,
-                        generation,
+                        self.generation,
                         "adapter.rpc",
                         json!({
                             "adapter_id": self.binding.adapter_id,
@@ -350,17 +381,18 @@ impl AdapterTransport for RemoteAdapterTransport {
 
     async fn stop(&mut self) {
         if self.opened {
-            let generation = self.manager.config_generation();
-            let _ = self
-                .manager
-                .guarded_call(
-                    &self.host.id,
-                    generation,
-                    "adapter.close",
-                    json!({"adapter_id": self.binding.adapter_id}),
-                    None,
-                )
-                .await;
+            if self.ensure_current_generation().is_ok() {
+                let _ = self
+                    .manager
+                    .guarded_call(
+                        &self.host.id,
+                        self.generation,
+                        "adapter.close",
+                        json!({"adapter_id": self.binding.adapter_id}),
+                        None,
+                    )
+                    .await;
+            }
             self.opened = false;
         }
     }

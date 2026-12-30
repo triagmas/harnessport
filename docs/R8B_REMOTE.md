@@ -7,6 +7,12 @@ remote Docker/Podman call or remote engine adapter was executed. Those
 capabilities remain **BLOCKED / NOT VERIFIED** pending separate owner
 approval. R8a native runtime gate (Issue #18) stays OPEN; R9 was not started.
 
+Rework (2026-12-30) hardens local-path/file modes, durable writes, dispatch
+terminal outcomes, post-await authorization and channel-binding checks, detach
+ambiguity, and bounded stdio framing. Rework verification was run **F:-only**;
+POSIX-mode-dependent positive tests are **BLOCKED** on F: drvfs (details and
+exact suite counts in `docs/reviews/2026-12-30-r8b-evidence.md`).
+
 ## Architecture
 
 ```
@@ -35,7 +41,10 @@ Core (Rust, loopback API)
 (`deny_unknown_fields`), validates every host/grants/binding **before** any SSH
 spawn and exits nonzero on any error. Without the flag every remote operation
 is denied and no SSH is started. The file must be a regular non-symlink file
-and must not be group/world writable on filesystems that enforce POSIX modes.
+and must not be group/world writable. The mode check is unconditional on Unix
+and fails closed when the filesystem reports unsafe bits (for example F:
+drvfs across its whole mount); no probe file is created and no mode check is
+waived.
 
 Minimal shape:
 
@@ -109,9 +118,15 @@ Minimal shape:
 Validation rules (fail-closed):
 
 - `version` must be `r8b/1`; unknown fields rejected at every level.
-- `ssh_program`, `identity_file`, `known_hosts`, optional `ssh_config` must be
-  absolute regular non-symlink files. Identity mode must be `0600` on
-  mode-enforcing filesystems; `ssh_program` must be executable.
+- `ssh_program`, `identity_file`, `known_hosts`, optional `ssh_config` and the
+  `--r8b-config` file must be absolute regular non-symlink files with
+  conservative local-path syntax (no whitespace/control, quotes, backslash,
+  `~`, shell metacharacters or OpenSSH `%` tokens). `ssh_program` must be
+  owner-executable and not group/world writable; `identity_file` mode must be
+  exactly private (`mode & 0o077 == 0`); config/known_hosts/ssh_config must not
+  be group/world writable. These POSIX mode checks are unconditional on Unix,
+  propagate permission errors and fail closed when mode enforcement cannot be
+  confirmed; they are never skipped by a mode probe.
 - `ssh_config` may contain only comments/blank lines; any directive is
   rejected with `403 PERMISSION_REQUIRED`. The file is **never passed to ssh**.
 - `known_hosts` must contain exactly one active entry matching
@@ -174,7 +189,8 @@ harnessport-remote-connector --config /etc/harnessport/r8b-remote.json --stdio
 ```
 
 Remote config is strict (`deny_unknown_fields`, absolute regular non-symlink
-file, not group/world writable on enforcing filesystems):
+file, not group/world writable using an unconditional Unix mode check that
+fails closed on drvfs):
 
 ```json
 {
@@ -203,8 +219,11 @@ file, not group/world writable on enforcing filesystems):
 ```
 
 - `state_dir` must be absolute without `.`/`..`; on Unix the connector creates
-  it and sets mode `0700`. Journal/frame files are written temp+fsync+rename
-  with `0600` where POSIX modes are enforced.
+  it and requests mode `0700`. Journal writes use a unique `create_new` temp
+  file (never a fixed `.tmp`), request `0600`, `fsync` the file, atomically
+  rename and `fsync` the parent directory. File/dir open, permission, write,
+  rename and sync errors are propagated and only the temp file created by that
+  call is cleaned up on pre-rename failure; the previous target is preserved.
 - Adapter manifests are operator-pinned absolute files; manifest must be an
   `EngineAdapter`, its `engine` must equal the allowlist `engine_id`, and it
   is spawned with argv/env_clear/cwd manifest directory like local
@@ -218,9 +237,14 @@ file, not group/world writable on enforcing filesystems):
 ## Connector protocol (`r8b/1`)
 
 Line-delimited JSON-RPC 2.0 over stdin/stdout, bounded frame size
-(`MAX_FRAME_BYTES` = 1 MiB). `initialize` is mandatory exactly once before any
-other method. Unknown methods and malformed params are rejected; scope and
-identity are validated at the boundary.
+(`MAX_FRAME_BYTES` = 1 MiB). Both Core (`SshInner::read_line`) and the
+connector (`serve_stdio`) stream through `fill_buf`/`consume` and reject a
+frame as soon as it would exceed `MAX_FRAME_BYTES`, without accumulating the
+oversized body; an oversized frame (with or without a newline) or an
+unterminated partial frame returns an error and terminates/invalidates that
+channel. `initialize` is mandatory exactly once before any other method.
+Unknown methods and malformed params are rejected; scope and identity are
+validated at the boundary.
 
 | Method | Behavior |
 |---|---|
@@ -230,7 +254,7 @@ identity are validated at the boundary.
 | `container.inspect` | Sanitized detail for exact `runtime` + `container_id` from the latest inventory; daemon id derived from the runtime endpoint; no endpoint commands supplied by Core. |
 | `adapter.open` | Opens an allowlisted adapter (ref-counted share); returns `engine_id` for Core binding verification. |
 | `adapter.rpc` | Relays only the allowlisted deterministic R7 adapter methods (`detect`, `getCapabilities`, `listSessions`, `getHistory`, `attachSession`, `pollAttachment`, `detachAttachment`, `watchSession`, `sendCount`) with scope checks and bounded params; unknown methods rejected. |
-| `adapter.dispatch` | Validates `dispatch_id`/`fingerprint` (64 hex), scope, sessionRef environment/engine and requestId; **atomically claims** the durable journal entry before one adapter `sendMessage`, then stores sanitized result/error. Duplicate `dispatch_id`: same fingerprint returns stored status/result without adapter call; different fingerprint → `CONFLICT`. An ambiguous in-flight entry returns `outcome_unknown`/duplicate without blind resend. |
+| `adapter.dispatch` | Validates `dispatch_id`/`fingerprint` (64 hex), scope, sessionRef environment/engine and requestId; **atomically claims** the durable journal entry before one adapter `sendMessage`, then stores sanitized result/error. A failed claim makes zero adapter calls. Duplicate `dispatch_id`: same fingerprint returns stored status/result without adapter call; different fingerprint → `CONFLICT`. An ambiguous in-flight entry returns `outcome_unknown`/duplicate without blind resend. If the terminal journal save fails, the connector returns `JOURNAL_UNAVAILABLE`, shuts the adapter and never reports success; a corrupt/partial journal fails closed before any adapter call. |
 | `adapter.dispatch_status` | Read-only lookup by `dispatch_id`; absence of a record does not prove non-execution. |
 | `adapter.close` | Decrements handle reference; only closes/kills the adapter child when refcount reaches zero. |
 | `events.subscribe` | Validates stream name and returns the stream's current connector cursor and journal epoch (no mutation of Core cursor). |
@@ -276,12 +300,35 @@ retry goes `offline`. Non-retryable failures map to `identity_mismatch`,
 
 ## Durable Core state and event replay
 
-Core stores `r8b-state.json` inside its state directory (atomic temp+rename,
-mode `0600` on enforcing POSIX). It contains version, per-host journal epoch,
-observe attachments, per-stream cursor/epoch, bounded seen-event ids (512) and
-bounded dispatch records (4096). Corrupt state or wrong version fails Core
-startup closed. On load, undetached observation attachments are marked
-`interrupted` and persisted.
+Core stores `r8b-state.json` inside its state directory. Saves use a unique
+`create_new` temp file (never a fixed `.tmp` path), request mode `0600`,
+`fsync` the file, rename atomically and `fsync` the parent directory on Unix;
+open/write/permission/rename/sync errors are propagated, and only the temp file
+created by that save is removed on pre-rename failure. A failed save rolls back
+the in-memory mutation in the affected operation. The file contains version,
+per-host journal epoch, observe attachments, per-stream cursor/epoch, bounded
+seen-event ids (512) and bounded dispatch records (4096). Corrupt state or
+wrong version fails Core startup closed. On load, undetached observation
+attachments are marked `interrupted` and persisted.
+
+Dispatch outcomes are durable before/after the remote call: a failed claim
+save rolls back and makes zero adapter calls; a terminal save or
+grant/config-generation recheck failure leaves the record `unknown` with no
+result and returns an error, never `completed`; ambiguous in-flight entries are
+reconciled read-only and never resent. At-most-once holds for in-flight calls:
+Core never retries a dispatch after an ambiguous failure.
+
+Post-await authorization: every channel call is bound to a captured config
+generation, `connect_seq` and exact channel `Arc`; before using or exposing a
+result the operation rechecks generation, grant expiry/revocation and the exact
+still-current channel before parsing peer data, returning a response or
+persisting cursor/seen/attachment state. A transport error marks the host
+`reconnecting` only while that same binding/session is still current. Observe
+attach/detail require the inspected candidate to be present by exact identity
+in the latest inventory. Refreshing inventory marks observe attachments
+`interrupted` (durably, with rollback on save failure) when their daemon or
+container is no longer present. Detach is local-only and ambiguous matches
+(without `daemon_id`) fail closed without mutating any record.
 
 `GET /v1/remote-hosts/{host_id}/events` is finite scoped replay only (no live
 follow in R8b):
@@ -319,5 +366,9 @@ resend), and its journal remains.
   Task-in-container, remote MCP provisioning, multi-user auth, public
   listener/relay and automatic discovery are **OUT OF SCOPE / NOT IMPLEMENTED**.
 - Windows/macOS runs were **NOT RUN / BLOCKED** in this Linux/WSL2 environment.
-  POSIX ACL/drvfs enforcement is **NOT VERIFIED**; tests use ephemeral `/tmp`
-  for 0700 state dirs where F: drvfs reports 0777.
+  Rework verification was F:-only. F: drvfs reports `0777` for every file/dir
+  and does not enforce executable/private mode bits, so tests that create
+  0700 state dirs, 0600 config/identity files, executable-bit fixtures or
+  daemon sockets fail closed on F:; those positive gates remain **BLOCKED /
+  NOT VERIFIED** on a mode-enforcing filesystem. No checks were weakened and
+  no C: build/test fallback was used.
