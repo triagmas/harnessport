@@ -138,10 +138,16 @@ sanitized and never include stderr, key material or prompt/history.
   preserved on pre-rename failure). Terminal transitions add a two-phase
   `r8b-state.commit` marker listing affected dispatch ids; it is written and
   synced first, then state is written and parent-synced, then the marker is
-  removed and the directory synced again. On load, a pending marker downgrades
-  its listed terminal records to `unknown` with result/error cleared before
-  clearing the marker; a missing/corrupt marker or cleanup failure fails Core
-  startup closed (`JOURNAL_UNAVAILABLE`). State holds pinned journal epochs,
+  removed and the directory synced again. Failure to remove the marker leaves
+  the terminal commit unproven and fails closed; once the unlink succeeds the
+  terminal state is already durable (its directory fsync completed), so a
+  post-unlink directory-open/sync error does not turn that durable outcome
+  into an error. If the unlink itself does not survive a crash, the resurrected
+  marker conservatively downgrades the record to `unknown` on load. On load, a
+  pending marker downgrades its listed terminal records to `unknown` with
+  result/error cleared before clearing the marker; a missing/corrupt marker or
+  marker-removal failure fails Core startup closed (`JOURNAL_UNAVAILABLE`).
+  State holds pinned journal epochs,
   observation attachments, stream cursors, bounded seen-event dedupe list (512
   ids) and bounded dispatch metadata. Corrupt state fails Core startup closed.
 - On state load, undetached observation records are marked `interrupted`

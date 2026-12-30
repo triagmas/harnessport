@@ -1,15 +1,23 @@
 # R8b evidence — 2026-12-30
 
 Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Two rework passes (2026-12-30) were verified **F:-only** with no
-fallback outside F: or on C:, and no weakened mode checks. The second rework
-code commit `e176d2fde7022d2d10893e7fcd1a67285efc293c` hardens atomic dispatch
+yet**. Three narrow rework passes were verified **F:-only** with no fallback
+outside F: or on C:, and no weakened mode checks. The second rework code commit
+`e176d2fde7022d2d10893e7fcd1a67285efc293c` hardened atomic dispatch
 claims/retention, reconciliation authority, connect config snapshots and
-post-rename commit recovery in Core and the remote connector. **RED/GREEN
-status:** the first rework has a pre-fix RED run; the 14 second-rework tests
-were added together with their fixes, so **pre-fix RED for the second rework is
-OUTSTANDING / NOT PERFORMED** and those tests are GREEN-only. They must not be
-presented as satisfying both RED and GREEN. Fixture/direct
+post-rename commit recovery in Core and the remote connector. The third rework
+commit `0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d` closes the remaining connection lifecycle race: checked
+epoch+install under one `state`→`hosts`→`config` transition, exact captured
+binding across post-connect helpers and monitor lifecycle, no retarget/panic on
+replacement/removal, terminal dispatch updates that conflict instead of
+downgrading reconciliation, and post-unlink marker cleanup classification.
+**RED/GREEN status:** the first and third reworks have pre-fix RED runs; the 14
+second-rework tests were added together with their fixes, so **pre-fix RED for
+the second rework is OUTSTANDING / NOT PERFORMED** and those tests are
+GREEN-only. The third rework's 8 Core lifecycle tests have a recorded pre-fix
+RED (24 passed, 14 failed) and post-fix GREEN (32 passed, 6 failed; all 6
+remaining are pre-existing F: drvfs mode blocks); its one connector
+post-unlink cleanup test was added after the fix and is GREEN-only. Fixture/direct
 gaps: in-memory/direct unit suites pass, while mode-dependent fixtures and
 suites requiring 0700 state dirs or executable bits are **BLOCKED** on F:
 drvfs. **Real SSH/network/remote host, real remote Docker/Podman, real remote
@@ -42,8 +50,10 @@ This is not production certification and does not close the R8a runtime gate
   commit `552698a6ab8b475fce7ce0a2de00600cb09398f6` and docs diagnostics commit
   `7d430f13aaaac620665da20aaf9f23d9c3666d9e`; the second rework code commit is
   `e176d2fde7022d2d10893e7fcd1a67285efc293c`, followed by docs/evidence
-  updates. Commits are normal; no merge/force-push/Issue/PR changes beyond
-  updating the existing PR #24 and Issue #23 comment.
+  updates; the third rework code commit is
+  `0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d`. Commits are normal; no
+  merge/force-push/Issue/PR changes beyond updating the existing PR #24 and
+  Issue #23 comment.
 - Log directory for the rework runs is on the F: volume; log names in this
   document are relative to that directory. Earlier pre-rework logs are kept
   separately as historical only.
@@ -68,9 +78,18 @@ This is not production certification and does not close the R8a runtime gate
   tests, all GREEN. **Pre-fix RED for the second rework is OUTSTANDING / NOT
   PERFORMED**: the tests were written together with their fixes, so only the
   GREEN phase is evidenced and the second-pass RED/GREEN requirement is not
-  complete. Final focused results are Core `remote::tests` **24 passed, 6
-  failed**, connector `--lib` **9 passed, 0 failed** and direct dispatch **5
-  passed, 0 failed**.
+  complete. Second-rework focused results were Core `remote::tests` **24 passed,
+  6 failed**, connector `--lib` **9 passed, 0 failed** and direct dispatch **5
+  passed, 0 failed**. The third rework adds **8 Core lifecycle tests + 1
+  connector marker-cleanup test** = 9 tests. The 8 Core tests have a recorded
+  pre-fix RED run (`rework3-red-core-remote.log`: **24 passed, 14 failed**,
+  where the 14 failures are the 8 new tests plus the 6 pre-existing F: mode
+  blocks) and post-fix GREEN (`rework3-core-remote-final.log`: **32 passed, 6
+  failed**, all 6 failures the same pre-existing F: drvfs mode blocks). The
+  connector post-unlink dir-sync test was added after its fix and is
+  GREEN-only; connector `--lib` is **10 passed, 0 failed** and direct dispatch
+  remains **5 passed, 0 failed**. The full F: workspace gate was not rerun
+  after the third rework and remains **BLOCKED**.
 - SSH transport tests use fake `ssh` scripts or an in-process fake peer; the
   connector tests use fake adapter/runtime fixtures and temporary journals.
   No real host key, credential, prompt, history or user data was read or
@@ -152,6 +171,23 @@ gate result remains **270 passed, 151 failed, 0 ignored** (not a PASS).
 pre-fix RED run was performed for them, so the second-pass RED/GREEN gate is
 not complete.
 
+Third-rework focused runs (F:-only, code commit
+`0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d`):
+
+| Command | Exit | Result | Log |
+|---|---:|---|---|
+| `cargo fmt --all -- --check` | 0 | clean | `rework3-fmt-final.log` |
+| `cargo clippy -p harnessport-core -p harnessport-remote-connector --all-targets -- -D warnings` | 0 | clean | `rework3-clippy.log` |
+| `cargo test -p harnessport-core --lib remote::tests --no-fail-fast` | 101 | **32 passed, 6 failed, 0 ignored** (38 tests total; all 6 failures are the same F: drvfs mode blocks; the 8 third-rework tests pass) | `rework3-core-remote-final.log`; pre-fix RED `rework3-red-core-remote.log` (24 passed, 14 failed) |
+| `cargo test -p harnessport-remote-connector --lib --no-fail-fast` | 0 | **10 passed, 0 failed** (includes 1 third-rework post-unlink marker test, GREEN-only) | `rework3-connector-lib-final.log` |
+| `cargo test -p harnessport-remote-connector --test dispatch --no-fail-fast` | 0 | **5 passed, 0 failed** | `rework3-connector-dispatch-final.log` |
+
+The full F: workspace gate (last measured **270 passed, 151 failed** on the
+second rework) was not rerun after this narrow rework and remains **BLOCKED**.
+Node/catalog suites were not changed by this rework and were not rerun. The
+tracked-tree OCR run below remains the second-rework archive result; no new
+full-archive OCR claim is made for the third rework.
+
 Tracked-tree OCR method: `git archive HEAD` of the second-rework final tree
 was exported to an F: scratch directory (same method as prior R8a evidence;
 untracked nested worktrees/target are never scanned). The scanner's summary
@@ -200,7 +236,10 @@ unit/direct tests (journal atomic-write, 2 framing, 4 dispatch = 22 new;
 ignored**, 54 suites). The second rework adds 9 Core unit tests and 5
 connector tests = 14 new, so the fresh F: run enumerates **421 tests: 270
 passed, 151 failed, 0 ignored**, 54 suites. All 14 new tests pass; the 151
-failures are the same F: environment-blocked tests as the first run.
+failures are the same F: environment-blocked tests as the first run. The third
+rework adds 8 Core tests and 1 connector test = 9 new (a fresh full F: run
+would enumerate 430 tests, but it was not rerun; only the focused suites
+above were executed).
 
 Schema snapshot: generated/updated `sdk/schema/v1/remote-host-status.json`,
 `remote-capabilities.json`, `remote-event.json`; additive enum/field changes
@@ -380,6 +419,27 @@ blocked on F: drvfs, and catalog is 8/8.
   grouped reconcile entry fields, reduced a test helper's argument count and
   removed a needless `HostOs` clone; behavior is unchanged and workspace
   clippy is clean.
+- Third rework closed the connection lifecycle race. Connect and automatic
+  reconnect now commit the pinned epoch, durable state save and exact
+  runtime/channel install in one checked transition under
+  `state`→`hosts`→`config`; a stale authority (replace/remove/disconnect) or
+  failed save changes neither live epoch nor runtime/channel. Post-connect
+  resubscribe, dispatch reconciliation, inventory refresh and monitor spawn
+  carry the captured `(generation, connect_seq, channel Arc)` binding across
+  every await and never retarget a replacement/removed host; the connect
+  result no longer panics via `expect` if the host disappears. The monitor
+  starts only for the exact current generation/sequence/online-or-reconnecting
+  slot, and stale monitors cannot mark a replacement reconnecting or change its
+  retry flags/cursors/attachments. An authorized dispatch update that loses a
+  race to a terminal reconciliation now returns `CONFLICT` without mutating or
+  saving the terminal record. Commit-marker cleanup now fails closed only when
+  removal fails; after a successful unlink the terminal write is already durable
+  and a directory-sync failure is best effort, while a crash-resurrected marker
+  still downgrades conservatively to `unknown` on reload.
+- Third-rework clippy/cleanup: removed the now-unused `channel_call` helper,
+  scoped test-only `persist_state`/`reconcile_dispatches` wrappers with
+  `#[cfg(test)]`, allowed the single multi-argument private commit helper, and
+  avoided a needless `Ok(...?)`; targeted clippy is clean with `-D warnings`.
 
 ## Not verified / blockers unchanged
 

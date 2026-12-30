@@ -276,7 +276,11 @@ is written and synced first, then journal data is written/renamed and its
 parent synced, then the marker is removed and the directory synced again. On
 reopen/initialize, any pending marker downgrades its listed terminal entries to
 `unknown` with response/error cleared before normal serving; corrupt markers or
-marker cleanup failure fail closed. A duplicate after recovery returns
+marker-removal failure fail closed. Once the unlink succeeds the terminal
+journal write is already durable, so a post-unlink directory-sync failure is
+best effort and does not fail the outcome; if the unlink does not survive a
+crash, the resurrected marker conservatively downgrades the entry to `unknown`
+on reopen. A duplicate after recovery returns
 `outcome_unknown` and still performs no second adapter send. On connector
 restart the journal survives; an absent record still never authorizes
 automatic resend.
@@ -307,6 +311,16 @@ retry goes `offline`. Non-retryable failures map to `identity_mismatch`,
 - `disconnect` sets `offline` immediately, closes the channel and performs no
   retry. A later `connect` is explicit. Remote hosts that are offline are
   skipped by R7 discovery; R7 Task/attach paths require online state.
+- Every connect/reconnect lifecycle step carries the captured exact
+  `(generation, connect_seq, channel Arc)` binding. Connect commits the pinned
+  epoch, durable save and runtime/channel install atomically under
+  `state`→`hosts`→`config`; a stale authority or failed save changes neither
+  epoch nor live runtime/channel. Post-connect resubscribe, dispatch
+  reconciliation, inventory refresh and monitor spawn stay pinned to that
+  binding after every await, never retarget a replacement/removed host, and the
+  connect result is only returned while the same binding is still online. The
+  monitor starts only for the exact current generation/sequence and only its
+  own binding can mark the host `reconnecting` or update retry flags.
 
 ## Durable Core state and event replay
 
@@ -320,9 +334,12 @@ on pre-rename failure. Terminal state transitions add a two-phase marker
 fsynced first, then state is written, renamed and parent-synced, then the
 marker is removed and the directory synced again. On load, terminal records
 listed by a pending marker are downgraded to `unknown` with result/error
-cleared before the marker is cleared; a missing/corrupt marker or failed
-recovery fails Core startup closed. A failed plain save rolls back the
-in-memory mutation in the affected operation. The file contains version,
+cleared before the marker is cleared; a missing/corrupt marker or
+marker-removal failure fails Core startup closed. After a successful unlink
+the terminal state is already durable, so a post-unlink directory-sync error
+is not treated as an indeterminate outcome; a crash that resurrects the
+marker conservatively downgrades the record to `unknown`. A failed plain save
+rolls back the in-memory mutation in the affected operation. The file contains version,
 per-host journal epoch, observe attachments, per-stream cursor/epoch, bounded
 seen-event ids (512) and bounded dispatch records (4096). Corrupt state or
 wrong version fails Core startup closed. On load, undetached observation
@@ -343,9 +360,14 @@ record snapshot, config generation, runtime/connection sequence, online state,
 exact current channel, host/binding identity and stored plus live grant scope
 all still match, under `state`→`hosts`→`config`. Ambiguous in-flight entries
 are never resent: Core never retries a dispatch after an ambiguous failure. A
-connect attempt captures host/config generation/runtime sequence together and
-revalidates before launch and after handshake/install, so a config change
-during launch cannot install a stale channel or persist the launched epoch.
+stale authorized terminal update that loses a race against reconciliation
+returns `CONFLICT` without mutating or saving an already terminal record; only
+non-terminal records can be downgraded to `unknown` on authorization failure.
+A connect attempt captures host/config generation/runtime sequence together
+and commits the pinned epoch, durable save and runtime/channel install
+atomically under `state`→`hosts`→`config`, so a config change, removal or
+disconnect during launch cannot install a stale channel or persist the
+launched epoch; automatic reconnect uses the same checked transition.
 
 Post-await authorization: every channel call is bound to a captured config
 generation, `connect_seq` and exact channel `Arc`; before using or exposing a
