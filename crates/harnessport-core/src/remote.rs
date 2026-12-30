@@ -1531,20 +1531,26 @@ fn write_commit_marker(directory: &FsPath, dispatch_ids: &[String]) -> Result<()
 
 fn clear_commit_marker(directory: &FsPath) -> Result<(), PortError> {
     let path = commit_marker_path(directory);
+    // Failure to remove the marker leaves the terminal commit unproven, so it
+    // must fail closed. Once the unlink succeeds the terminal state written
+    // before it is already durable (its own directory fsync completed); a
+    // failure to open/sync the directory only affects whether the unlink
+    // itself survives a crash, where a resurrected marker conservatively
+    // downgrades the record to `unknown` on reload. Therefore directory
+    // sync errors after a successful unlink do not turn a durable outcome into
+    // an error.
     inject_state_fault(16).map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(labeled_state_error(COMMIT_MARKER_FILE, error)),
     }
-    inject_state_fault(17).map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+    let _ = inject_state_fault(17);
     #[cfg(unix)]
     {
-        let directory_file = std::fs::File::open(directory)
-            .map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
-        directory_file
-            .sync_all()
-            .map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+        if let Ok(directory_file) = std::fs::File::open(directory) {
+            let _ = directory_file.sync_all();
+        }
     }
     Ok(())
 }
@@ -1643,7 +1649,9 @@ fn atomic_write_file(
 
 /// Test-only deterministic fault injection. State writes use points 1..=5
 /// (write, file sync, rename, post-rename pre-dir-fsync, pre-dir-sync); marker
-/// writes use 11..=15; marker cleanup uses 16 (remove) and 17 (dir sync).
+/// writes use 11..=15; marker cleanup uses 16 (pre-remove) and 17 (post-unlink
+/// dir sync; an error at 17 is intentionally ignored because the terminal
+/// state is already durable and a resurrected marker fails conservatively).
 fn inject_state_fault(point: u8) -> std::io::Result<()> {
     #[cfg(test)]
     {
@@ -1697,6 +1705,20 @@ fn hex(bytes: &[u8]) -> String {
 // Host manager
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestBarrierStage {
+    BeforeLifecycleCommit,
+    MonitorAfterSnapshot,
+}
+
+#[cfg(test)]
+struct TestBarrier {
+    stage: TestBarrierStage,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 struct HostRuntime {
     status: RemoteHostStatus,
     channel: Option<Arc<dyn RemoteChannel>>,
@@ -1715,6 +1737,91 @@ struct ChannelBinding {
     channel: Arc<dyn RemoteChannel>,
 }
 
+fn runtime_matches_binding(runtime: &HostRuntime, binding: &ChannelBinding) -> bool {
+    runtime.generation == binding.generation
+        && runtime.connect_seq == binding.connect_seq
+        && runtime
+            .channel
+            .as_ref()
+            .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+            == Some(true)
+}
+
+fn host_snapshot_matches(current: &RemoteHostConfig, expected: &RemoteHostConfig) -> bool {
+    current.id == expected.id
+        && current.environment_id == expected.environment_id
+        && current.host_os == expected.host_os
+        && current.ssh_program == expected.ssh_program
+        && current.ssh_config == expected.ssh_config
+        && current.known_hosts == expected.known_hosts
+        && current.host_key_fingerprint == expected.host_key_fingerprint
+        && current.hostname == expected.hostname
+        && current.port == expected.port
+        && current.user == expected.user
+        && current.identity_file == expected.identity_file
+        && current.remote_connector == expected.remote_connector
+        && current.remote_config == expected.remote_config
+        && current.expected_connector_id == expected.expected_connector_id
+        && current.auto_connect == expected.auto_connect
+        && current.reconnect.enabled == expected.reconnect.enabled
+        && current.reconnect.max_attempts == expected.reconnect.max_attempts
+        && current.reconnect.base_ms == expected.reconnect.base_ms
+        && current.reconnect.max_ms == expected.reconnect.max_ms
+        && current.connect_timeout_ms == expected.connect_timeout_ms
+}
+
+fn connect_authority_matches(
+    config: &R8bConfig,
+    hosts: &HashMap<String, HostRuntime>,
+    host_id: &str,
+    host: &RemoteHostConfig,
+    generation: u64,
+    seq: u64,
+) -> bool {
+    config.generation == generation
+        && config
+            .host(host_id)
+            .map(|current| host_snapshot_matches(current, host))
+            .unwrap_or(false)
+        && hosts
+            .get(host_id)
+            .map(|runtime| {
+                runtime.generation == generation
+                    && runtime.connect_seq == seq
+                    && runtime.desired_online
+            })
+            .unwrap_or(false)
+}
+
+fn binding_error_locked(
+    config: &R8bConfig,
+    hosts: &HashMap<String, HostRuntime>,
+    host_id: &str,
+    binding: &ChannelBinding,
+) -> Option<PortError> {
+    if config.generation != binding.generation {
+        return Some(PortError::permission_required(
+            "R8b конфигурация изменилась во время вызова",
+        ));
+    }
+    let Some(runtime) = hosts.get(host_id) else {
+        return Some(PortError::new(
+            ErrorCode::Disconnected,
+            "remote host удалён во время вызова",
+        ));
+    };
+    if !runtime_matches_binding(runtime, binding)
+        || !runtime.desired_online
+        || runtime.status.state != RemoteHostState::Online
+    {
+        return Some(PortError::new(
+            ErrorCode::Disconnected,
+            "канал remote host заменён/закрыт во время вызова",
+        ));
+    }
+    None
+}
+
 /// Owns R8b configuration, live host sessions, durable metadata and grants.
 pub struct R8bManager {
     config: Mutex<R8bConfig>,
@@ -1722,6 +1829,8 @@ pub struct R8bManager {
     state: Mutex<R8bState>,
     state_dir: PathBuf,
     launcher: Mutex<Arc<dyn RemoteLauncher>>,
+    #[cfg(test)]
+    test_barrier: Mutex<Option<Arc<TestBarrier>>>,
 }
 
 impl std::fmt::Debug for R8bManager {
@@ -1739,7 +1848,35 @@ impl R8bManager {
             state: Mutex::new(state),
             state_dir: state_dir.to_path_buf(),
             launcher: Mutex::new(Arc::new(SshLauncher)),
+            #[cfg(test)]
+            test_barrier: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    fn arm_test_barrier(&self, stage: TestBarrierStage) -> Arc<TestBarrier> {
+        let barrier = Arc::new(TestBarrier {
+            stage,
+            reached: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        });
+        *self.test_barrier.lock().expect("test barrier") = Some(Arc::clone(&barrier));
+        barrier
+    }
+
+    #[cfg(test)]
+    async fn test_barrier_pass(&self, stage: TestBarrierStage) {
+        let barrier = {
+            let mut guard = self.test_barrier.lock().expect("test barrier");
+            match guard.as_ref() {
+                Some(barrier) if barrier.stage == stage => guard.take(),
+                _ => None,
+            }
+        };
+        if let Some(barrier) = barrier {
+            barrier.reached.notify_one();
+            barrier.release.notified().await;
+        }
     }
 
     /// Test injection: replace SSH launcher.
@@ -1775,24 +1912,88 @@ impl R8bManager {
     ) -> bool {
         let hosts = self.hosts.lock().expect("r8b hosts");
         let config = self.config.lock().expect("r8b config");
-        let Some(current_host) = config.host(host_id) else {
-            return false;
-        };
-        config.generation == generation
-            && current_host.id == host.id
-            && current_host.environment_id == host.environment_id
-            && current_host.hostname == host.hostname
-            && current_host.port == host.port
-            && current_host.user == host.user
-            && current_host.expected_connector_id == host.expected_connector_id
-            && hosts
-                .get(host_id)
-                .map(|runtime| {
-                    runtime.generation == generation
-                        && runtime.connect_seq == seq
-                        && runtime.desired_online
-                })
-                .unwrap_or(false)
+        connect_authority_matches(&config, &hosts, host_id, host, generation, seq)
+    }
+
+    /// Atomically re-checks authority, pins the journal epoch, persists it and
+    /// installs the exact connection under one `state`→`hosts`→`config` lock
+    /// order. A stale authority or failed save changes neither the live epoch
+    /// nor the runtime/channel.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_connected_session(
+        &self,
+        host_id: &str,
+        host: &RemoteHostConfig,
+        generation: u64,
+        seq: u64,
+        journal_epoch: u64,
+        channel: Arc<dyn RemoteChannel>,
+        previous_channel: Option<&Arc<dyn RemoteChannel>>,
+    ) -> Result<ChannelBinding, PortError> {
+        let mut state = self.state.lock().expect("r8b state");
+        let mut hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        let mut allowed =
+            connect_authority_matches(&config, &hosts, host_id, host, generation, seq);
+        if allowed {
+            let runtime = hosts.get(host_id).expect("checked authority");
+            allowed = match previous_channel {
+                Some(previous) => {
+                    runtime.status.state == RemoteHostState::Reconnecting
+                        && runtime
+                            .channel
+                            .as_ref()
+                            .map(|current| Arc::ptr_eq(current, previous))
+                            == Some(true)
+                }
+                None => runtime.channel.is_none(),
+            };
+        }
+        if !allowed {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "connect отменён сменой конфигурации/disconnect",
+            ));
+        }
+        if let Some(pinned) = state.epochs.get(host_id) {
+            if *pinned != journal_epoch {
+                return Err(PortError::new(
+                    ErrorCode::JournalUnavailable,
+                    "journal epoch изменился до commit",
+                ));
+            }
+        }
+        let previous_epoch = state.epochs.insert(host_id.to_string(), journal_epoch);
+        if let Err(error) = state.save(&self.state_dir) {
+            match previous_epoch {
+                Some(previous) => {
+                    state.epochs.insert(host_id.to_string(), previous);
+                }
+                None => {
+                    state.epochs.remove(host_id);
+                }
+            }
+            return Err(error);
+        }
+        let now = now_rfc3339();
+        let runtime = hosts.get_mut(host_id).expect("checked authority");
+        runtime.status.state = RemoteHostState::Online;
+        runtime.status.last_seen_at = Some(now.clone());
+        runtime.status.connected_since = Some(now);
+        runtime.status.attempt = 0;
+        runtime.status.next_retry_at = None;
+        runtime.status.last_error = None;
+        runtime.journal_epoch = Some(journal_epoch);
+        runtime.channel = Some(Arc::clone(&channel));
+        runtime.inventory = None;
+        if previous_channel.is_none() {
+            runtime.monitor_started = false;
+        }
+        Ok(ChannelBinding {
+            generation,
+            connect_seq: seq,
+            channel,
+        })
     }
 
     /// Replaces config, drops stale sessions and resets runtime states.
@@ -1847,6 +2048,7 @@ impl R8bManager {
         }
     }
 
+    #[cfg(test)]
     fn persist_state(&self) -> Result<(), PortError> {
         let state = self.state.lock().expect("r8b state");
         state.save(&self.state_dir)
@@ -2054,71 +2256,75 @@ impl R8bManager {
                 "connect отменён сменой конфигурации/disconnect",
             ));
         }
-        let save_result = {
-            let mut state = self.state.lock().expect("r8b state");
-            state.epochs.insert(host_id.to_string(), epoch);
-            state.save(&self.state_dir)
-        };
-        if let Err(error) = save_result {
-            session.channel.close().await;
-            return Err(error);
-        }
-        let now = now_rfc3339();
-        let channel = Arc::clone(&session.channel);
-        let installed = {
-            let mut hosts = self.hosts.lock().expect("r8b hosts");
-            let config = self.config.lock().expect("r8b config");
-            let allowed = config.generation == generation
-                && config
-                    .host(host_id)
-                    .map(|current| {
-                        current.id == host.id
-                            && current.environment_id == host.environment_id
-                            && current.hostname == host.hostname
-                            && current.port == host.port
-                            && current.user == host.user
-                            && current.expected_connector_id == host.expected_connector_id
-                    })
-                    .unwrap_or(false)
-                && hosts
-                    .get(host_id)
-                    .map(|runtime| {
-                        runtime.connect_seq == seq
-                            && runtime.generation == generation
-                            && runtime.desired_online
-                    })
-                    .unwrap_or(false);
-            if allowed {
-                let runtime = hosts.get_mut(host_id).expect("checked");
-                runtime.status.state = RemoteHostState::Online;
-                runtime.status.last_seen_at = Some(now.clone());
-                runtime.status.connected_since = Some(now);
-                runtime.status.attempt = 0;
-                runtime.status.next_retry_at = None;
-                runtime.status.last_error = None;
-                runtime.journal_epoch = Some(epoch);
-                runtime.channel = Some(channel);
-                runtime.inventory = None;
-                runtime.monitor_started = false;
+        #[cfg(test)]
+        self.test_barrier_pass(TestBarrierStage::BeforeLifecycleCommit)
+            .await;
+        let binding = match self.commit_connected_session(
+            host_id,
+            &host,
+            generation,
+            seq,
+            epoch,
+            Arc::clone(&session.channel),
+            None,
+        ) {
+            Ok(binding) => binding,
+            Err(error) => {
+                session.channel.close().await;
+                return Err(error);
             }
-            allowed
         };
-        if !installed {
-            session.channel.close().await;
-            return Err(PortError::new(
-                ErrorCode::Disconnected,
-                "connect отменён сменой конфигурации/disconnect",
-            ));
-        }
+        self.run_post_connect(host_id, &host, &binding).await;
+        self.bound_status(host_id, &binding)
+    }
+
+    /// Best-effort post-connect helpers for one exact captured binding. A helper
+    /// never retargets a replaced/removed host and the final status is only
+    /// returned while that same binding still owns the runtime.
+    async fn run_post_connect(
+        self: &Arc<Self>,
+        host_id: &str,
+        host: &RemoteHostConfig,
+        binding: &ChannelBinding,
+    ) {
         // Best-effort re-subscribe of persisted streams; Core keeps its own
         // confirmed cursor and resumes polling from it.
-        let _ = self.resubscribe_streams(host_id).await;
+        let _ = self.resubscribe_streams(host_id, binding).await;
         // Reconcile unresolved dispatches read-only; never resend.
-        let _ = self.reconcile_dispatches(host_id).await;
+        let _ = self
+            .reconcile_dispatches_with_binding(host_id, binding)
+            .await;
         // Best-effort initial read-only inventory refresh.
-        let _ = self.refresh_inventory(host_id).await;
-        self.spawn_monitor(host_id, generation, seq);
-        Ok(self.status(host_id).expect("status"))
+        let _ = self
+            .refresh_inventory_with_binding(host_id, host, binding, Some(binding.generation))
+            .await;
+        self.spawn_monitor(host_id, binding.generation, binding.connect_seq);
+    }
+
+    fn bound_status(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+    ) -> Result<RemoteHostStatus, PortError> {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        let runtime = hosts.get(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::Disconnected,
+                "remote host удалён/заменён до завершения connect",
+            )
+        })?;
+        if config.generation != binding.generation
+            || !runtime_matches_binding(runtime, binding)
+            || !runtime.desired_online
+            || runtime.status.state != RemoteHostState::Online
+        {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "remote host заменён/удалён до завершения connect",
+            ));
+        }
+        Ok(runtime.status.clone())
     }
 
     pub async fn disconnect(
@@ -2194,31 +2400,41 @@ impl R8bManager {
 
     fn binding_error(&self, host_id: &str, binding: &ChannelBinding) -> Option<PortError> {
         let hosts = self.hosts.lock().expect("r8b hosts");
-        let config_generation = self.config.lock().expect("r8b config").generation;
-        if config_generation != binding.generation {
+        let config = self.config.lock().expect("r8b config");
+        binding_error_locked(&config, &hosts, host_id, binding)
+    }
+
+    /// Checks that the captured host snapshot, exact binding and desired-online
+    /// state still own the runtime before a lifecycle step. Does not require
+    /// `Online`, because reconnect prechecks start from `Reconnecting`.
+    fn lifecycle_error(
+        &self,
+        host_id: &str,
+        host: &RemoteHostConfig,
+        binding: &ChannelBinding,
+    ) -> Option<PortError> {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != binding.generation
+            || config
+                .host(host_id)
+                .map(|current| host_snapshot_matches(current, host))
+                != Some(true)
+        {
             return Some(PortError::permission_required(
-                "R8b конфигурация изменилась во время вызова",
+                "R8b конфигурация изменилась во время lifecycle",
             ));
         }
         let Some(runtime) = hosts.get(host_id) else {
             return Some(PortError::new(
                 ErrorCode::Disconnected,
-                "remote host удалён во время вызова",
+                "remote host удалён во время lifecycle",
             ));
         };
-        if runtime.generation != binding.generation
-            || runtime.connect_seq != binding.connect_seq
-            || !runtime.desired_online
-            || runtime.status.state != RemoteHostState::Online
-            || runtime
-                .channel
-                .as_ref()
-                .map(|channel| Arc::ptr_eq(channel, &binding.channel))
-                != Some(true)
-        {
+        if !runtime_matches_binding(runtime, binding) || !runtime.desired_online {
             return Some(PortError::new(
                 ErrorCode::Disconnected,
-                "канал remote host заменён/закрыт во время вызова",
+                "канал remote host заменён/закрыт во время lifecycle",
             ));
         }
         None
@@ -2245,7 +2461,7 @@ impl R8bManager {
                 ErrorCode::Disconnected | ErrorCode::RemoteUnavailable | ErrorCode::Timeout
             ) || binding.channel.is_closed()
             {
-                self.mark_reconnecting(host_id, Some(binding));
+                self.mark_reconnecting(host_id, binding);
             }
         }
         result
@@ -2269,65 +2485,61 @@ impl R8bManager {
             .await
     }
 
-    /// Performs a scoped channel call and tracks transport loss.
-    pub(crate) async fn channel_call(
-        self: &Arc<Self>,
-        host_id: &str,
-        method: &str,
-        params: Value,
-        scope: Option<RequestScope>,
-    ) -> Result<Value, PortError> {
-        let generation = self.config_generation();
-        self.channel_call_expected(host_id, generation, method, params, scope)
-            .await
-    }
-
-    /// Synchronously marks an online host as reconnecting. The per-host
-    /// monitor task drives bounded backoff, keeping async future types
-    /// acyclic across the reconnect/refresh path.
-    fn mark_reconnecting(&self, host_id: &str, binding: Option<&ChannelBinding>) {
+    /// Synchronously marks an online host as reconnecting. Only the exact
+    /// captured binding can transition the slot, and observe attachments are
+    /// touched only after re-checking that same binding under
+    /// `state`→`hosts`→`config`. The per-host monitor task drives bounded
+    /// backoff, keeping async future types acyclic across the reconnect path.
+    fn mark_reconnecting(&self, host_id: &str, binding: &ChannelBinding) {
         let mut hosts = self.hosts.lock().expect("r8b hosts");
-        if let Some(runtime) = hosts.get_mut(host_id) {
-            if let Some(binding) = binding {
-                if runtime.generation != binding.generation
-                    || runtime.connect_seq != binding.connect_seq
-                    || runtime
-                        .channel
-                        .as_ref()
-                        .map(|channel| Arc::ptr_eq(channel, &binding.channel))
-                        != Some(true)
-                {
-                    return;
-                }
-            }
-            if runtime.status.state == RemoteHostState::Online {
-                runtime.status.state = RemoteHostState::Reconnecting;
-                runtime.status.connected_since = None;
-                runtime.status.last_error = Some(RemoteError {
-                    code: ErrorCode::RemoteUnavailable,
-                    message: sanitize_error(ErrorCode::RemoteUnavailable),
-                });
-                runtime.inventory = None;
-                runtime.status.attempt = 0;
-            }
+        let Some(runtime) = hosts.get_mut(host_id) else {
+            return;
+        };
+        if !runtime_matches_binding(runtime, binding)
+            || !runtime.desired_online
+            || runtime.status.state != RemoteHostState::Online
+        {
+            return;
         }
+        runtime.status.state = RemoteHostState::Reconnecting;
+        runtime.status.connected_since = None;
+        runtime.status.last_error = Some(RemoteError {
+            code: ErrorCode::RemoteUnavailable,
+            message: sanitize_error(ErrorCode::RemoteUnavailable),
+        });
+        runtime.inventory = None;
+        runtime.status.attempt = 0;
         drop(hosts);
         // In-flight observe attachments become interrupted on session loss.
-        let mut changed = false;
+        let mut state = self.state.lock().expect("r8b state");
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != binding.generation
+            || config.host(host_id).is_none()
+            || !hosts
+                .get(host_id)
+                .map(|runtime| {
+                    runtime_matches_binding(runtime, binding)
+                        && runtime.desired_online
+                        && runtime.status.state == RemoteHostState::Reconnecting
+                })
+                .unwrap_or(false)
         {
-            let mut state = self.state.lock().expect("r8b state");
-            for attachment in state.attachments.values_mut() {
-                if attachment.host_id == host_id
-                    && attachment.detached_at.is_none()
-                    && !attachment.interrupted
-                {
-                    attachment.interrupted = true;
-                    changed = true;
-                }
+            return;
+        }
+        let backup = state.attachments.clone();
+        let mut changed = false;
+        for attachment in state.attachments.values_mut() {
+            if attachment.host_id == host_id
+                && attachment.detached_at.is_none()
+                && !attachment.interrupted
+            {
+                attachment.interrupted = true;
+                changed = true;
             }
         }
-        if changed {
-            let _ = self.persist_state();
+        if changed && state.save(&self.state_dir).is_err() {
+            state.attachments = backup;
         }
     }
 
@@ -2335,8 +2547,11 @@ impl R8bManager {
         self: &Arc<Self>,
         host_id: &str,
         host: &RemoteHostConfig,
-        seq: u64,
-    ) -> Result<(), PortError> {
+        binding: &ChannelBinding,
+    ) -> Result<ChannelBinding, PortError> {
+        if let Some(error) = self.lifecycle_error(host_id, host, binding) {
+            return Err(error);
+        }
         let expected_epoch = self
             .state
             .lock()
@@ -2350,48 +2565,38 @@ impl R8bManager {
             session.channel.close().await;
             return Err(error);
         }
-        let generation = self.config_generation();
-        let allowed = {
-            let hosts = self.hosts.lock().expect("r8b hosts");
-            hosts
-                .get(host_id)
-                .map(|runtime| {
-                    runtime.connect_seq == seq
-                        && runtime.generation == generation
-                        && runtime.desired_online
-                })
-                .unwrap_or(false)
+        #[cfg(test)]
+        self.test_barrier_pass(TestBarrierStage::BeforeLifecycleCommit)
+            .await;
+        let new_binding = match self.commit_connected_session(
+            host_id,
+            host,
+            binding.generation,
+            binding.connect_seq,
+            session.handshake.journal_epoch,
+            Arc::clone(&session.channel),
+            Some(&binding.channel),
+        ) {
+            Ok(binding) => binding,
+            Err(error) => {
+                session.channel.close().await;
+                return Err(error);
+            }
         };
-        if !allowed {
-            session.channel.close().await;
-            return Err(PortError::new(ErrorCode::Disconnected, "reconnect отменён"));
-        }
-        {
-            let mut hosts = self.hosts.lock().expect("r8b hosts");
-            let runtime = hosts.get_mut(host_id).expect("checked");
-            let now = now_rfc3339();
-            runtime.status.state = RemoteHostState::Online;
-            runtime.status.last_seen_at = Some(now.clone());
-            runtime.status.connected_since = Some(now);
-            runtime.status.attempt = 0;
-            runtime.status.next_retry_at = None;
-            runtime.status.last_error = None;
-            runtime.journal_epoch = Some(session.handshake.journal_epoch);
-            runtime.channel = Some(Arc::clone(&session.channel));
-            runtime.inventory = None;
-        }
-        let _ = self.resubscribe_streams(host_id).await;
-        let _ = self.reconcile_dispatches(host_id).await;
-        let _ = self.refresh_inventory(host_id).await;
-        self.spawn_monitor(host_id, generation, seq);
-        Ok(())
+        self.run_post_connect(host_id, host, &new_binding).await;
+        Ok(new_binding)
     }
 
     /// Re-registers persisted event streams after connect/reconnect without
     /// overwriting Core's confirmed cursor: the connector subscribe response
     /// reports its latest cursor, while replay must continue after the last
-    /// cursor Core actually delivered.
-    async fn resubscribe_streams(self: &Arc<Self>, host_id: &str) -> Result<(), PortError> {
+    /// cursor Core actually delivered. All calls stay pinned to the captured
+    /// binding and never retarget a replaced host.
+    async fn resubscribe_streams(
+        self: &Arc<Self>,
+        host_id: &str,
+        binding: &ChannelBinding,
+    ) -> Result<(), PortError> {
         let prefix = format!("{host_id}|");
         let streams: Vec<String> = self
             .state
@@ -2403,7 +2608,13 @@ impl R8bManager {
             .collect();
         for stream in streams {
             let value = self
-                .channel_call(host_id, "events.subscribe", json!({"stream": stream}), None)
+                .call_on_binding(
+                    host_id,
+                    binding,
+                    "events.subscribe",
+                    json!({"stream": stream}),
+                    None,
+                )
                 .await?;
             let epoch = value
                 .get("journal_epoch")
@@ -2415,18 +2626,46 @@ impl R8bManager {
     }
 
     fn spawn_monitor(self: &Arc<Self>, host_id: &str, generation: u64, seq: u64) {
-        {
+        let (host, binding) = {
             let mut hosts = self.hosts.lock().expect("r8b hosts");
-            if let Some(runtime) = hosts.get_mut(host_id) {
-                if runtime.monitor_started {
-                    return;
-                }
-                runtime.monitor_started = true;
+            let config = self.config.lock().expect("r8b config");
+            if config.generation != generation {
+                return;
             }
-        }
+            let Some(host) = config.host(host_id).cloned() else {
+                return;
+            };
+            let Some(runtime) = hosts.get_mut(host_id) else {
+                return;
+            };
+            if runtime.generation != generation
+                || runtime.connect_seq != seq
+                || !runtime.desired_online
+                || runtime.monitor_started
+                || !matches!(
+                    runtime.status.state,
+                    RemoteHostState::Online | RemoteHostState::Reconnecting
+                )
+            {
+                return;
+            }
+            let Some(channel) = runtime.channel.clone() else {
+                return;
+            };
+            runtime.monitor_started = true;
+            (
+                host,
+                ChannelBinding {
+                    generation,
+                    connect_seq: seq,
+                    channel,
+                },
+            )
+        };
         let weak = Arc::downgrade(self);
         let host_id = host_id.to_string();
         tokio::spawn(async move {
+            let mut binding = binding;
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let Some(manager) = weak.upgrade() else {
@@ -2437,33 +2676,34 @@ impl R8bManager {
                     let Some(runtime) = hosts.get(&host_id) else {
                         return;
                     };
-                    if runtime.generation != generation
-                        || runtime.connect_seq != seq
-                        || !runtime.desired_online
-                    {
+                    if !runtime_matches_binding(runtime, &binding) || !runtime.desired_online {
                         return;
                     }
                     (
                         runtime.status.state,
                         runtime.status.attempt,
-                        runtime.channel.clone(),
+                        binding.channel.is_closed(),
                     )
                 };
-                let (state, attempt, channel) = snapshot;
+                let (state, attempt, closed) = snapshot;
+                #[cfg(test)]
+                manager
+                    .test_barrier_pass(TestBarrierStage::MonitorAfterSnapshot)
+                    .await;
                 match state {
                     RemoteHostState::Online => {
-                        if channel.map(|channel| channel.is_closed()).unwrap_or(true) {
-                            manager.mark_reconnecting(&host_id, None);
+                        if closed {
+                            manager.mark_reconnecting(&host_id, &binding);
                         }
                     }
                     RemoteHostState::Reconnecting => {
-                        let Some(host) = manager.host_config(&host_id) else {
-                            return;
-                        };
                         if !host.reconnect.enabled {
                             let mut hosts = manager.hosts.lock().expect("r8b hosts");
                             if let Some(runtime) = hosts.get_mut(&host_id) {
-                                if runtime.status.state == RemoteHostState::Reconnecting {
+                                if runtime_matches_binding(runtime, &binding)
+                                    && runtime.desired_online
+                                    && runtime.status.state == RemoteHostState::Reconnecting
+                                {
                                     runtime.status.state = RemoteHostState::Offline;
                                     runtime.status.next_retry_at = None;
                                 }
@@ -2473,7 +2713,10 @@ impl R8bManager {
                         if attempt >= host.reconnect.max_attempts {
                             let mut hosts = manager.hosts.lock().expect("r8b hosts");
                             if let Some(runtime) = hosts.get_mut(&host_id) {
-                                if runtime.status.state == RemoteHostState::Reconnecting {
+                                if runtime_matches_binding(runtime, &binding)
+                                    && runtime.desired_online
+                                    && runtime.status.state == RemoteHostState::Reconnecting
+                                {
                                     runtime.status.state = RemoteHostState::Offline;
                                     runtime.status.next_retry_at = None;
                                 }
@@ -2491,9 +2734,9 @@ impl R8bManager {
                             let Some(runtime) = hosts.get_mut(&host_id) else {
                                 return;
                             };
-                            if runtime.status.state != RemoteHostState::Reconnecting
+                            if !runtime_matches_binding(runtime, &binding)
                                 || !runtime.desired_online
-                                || runtime.connect_seq != seq
+                                || runtime.status.state != RemoteHostState::Reconnecting
                             {
                                 return;
                             }
@@ -2506,8 +2749,8 @@ impl R8bManager {
                             hosts
                                 .get(&host_id)
                                 .map(|runtime| {
-                                    runtime.desired_online
-                                        && runtime.connect_seq == seq
+                                    runtime_matches_binding(runtime, &binding)
+                                        && runtime.desired_online
                                         && runtime.status.state == RemoteHostState::Reconnecting
                                 })
                                 .unwrap_or(false)
@@ -2515,12 +2758,17 @@ impl R8bManager {
                         if !still_wanted {
                             return;
                         }
-                        match manager.reconnect_once(&host_id, &host, seq).await {
-                            Ok(()) => {}
+                        match manager.reconnect_once(&host_id, &host, &binding).await {
+                            Ok(new_binding) => {
+                                binding = new_binding;
+                            }
                             Err(error) if !retryable(&error) => {
                                 let mut hosts = manager.hosts.lock().expect("r8b hosts");
                                 if let Some(runtime) = hosts.get_mut(&host_id) {
-                                    if runtime.connect_seq == seq {
+                                    if runtime_matches_binding(runtime, &binding)
+                                        && runtime.desired_online
+                                        && runtime.status.state == RemoteHostState::Reconnecting
+                                    {
                                         runtime.status.state = classify_connect_error(&error);
                                         runtime.status.last_error = Some(RemoteError {
                                             code: error.code,
@@ -2534,7 +2782,10 @@ impl R8bManager {
                             Err(error) => {
                                 let mut hosts = manager.hosts.lock().expect("r8b hosts");
                                 if let Some(runtime) = hosts.get_mut(&host_id) {
-                                    if runtime.connect_seq == seq {
+                                    if runtime_matches_binding(runtime, &binding)
+                                        && runtime.desired_online
+                                        && runtime.status.state == RemoteHostState::Reconnecting
+                                    {
                                         runtime.status.last_error = Some(RemoteError {
                                             code: error.code,
                                             message: sanitize_error(error.code),
@@ -2580,13 +2831,37 @@ impl R8bManager {
                 "R8b конфигурация изменилась до refresh inventory",
             ));
         }
+        self.refresh_inventory_with_binding(host_id, &host, &binding, Some(generation))
+            .await
+    }
+
+    async fn refresh_inventory_with_binding(
+        self: &Arc<Self>,
+        host_id: &str,
+        host: &RemoteHostConfig,
+        binding: &ChannelBinding,
+        expected_generation: Option<u64>,
+    ) -> Result<RuntimeInventory, PortError> {
+        let generation = match expected_generation {
+            Some(generation) => self.require_env_grants_at(
+                &["remote.inventory.read"],
+                &host.environment_id,
+                generation,
+            )?,
+            None => self.require_env_grants(&["remote.inventory.read"], &host.environment_id)?,
+        };
+        if binding.generation != generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до refresh inventory",
+            ));
+        }
         let value = self
-            .call_on_binding(host_id, &binding, "runtime.inventory", json!({}), None)
+            .call_on_binding(host_id, binding, "runtime.inventory", json!({}), None)
             .await?;
         // Re-check authorization/generation/binding before parsing or exposing
         // any part of the peer response.
         self.require_env_grants_at(&["remote.inventory.read"], &host.environment_id, generation)?;
-        if let Some(error) = self.binding_error(host_id, &binding) {
+        if let Some(error) = self.binding_error(host_id, binding) {
             return Err(error);
         }
         let inventory: RuntimeInventory =
@@ -2594,10 +2869,16 @@ impl R8bManager {
                 .map_err(|_| {
                     PortError::new(ErrorCode::NotVerified, "remote inventory shape невалиден")
                 })?;
-        validate_remote_inventory(&host, &inventory)?;
-        self.invalidate_stale_attachments(host_id, &host.environment_id, &inventory, generation)?;
+        validate_remote_inventory(host, &inventory)?;
+        self.invalidate_stale_attachments(
+            host_id,
+            &host.environment_id,
+            &inventory,
+            generation,
+            binding,
+        )?;
         self.require_env_grants_at(&["remote.inventory.read"], &host.environment_id, generation)?;
-        if let Some(error) = self.binding_error(host_id, &binding) {
+        if let Some(error) = self.binding_error(host_id, binding) {
             return Err(error);
         }
         let mut hosts = self.hosts.lock().expect("r8b hosts");
@@ -2607,15 +2888,9 @@ impl R8bManager {
                 "remote host удалён во время refresh",
             )
         })?;
-        if runtime.generation != generation
-            || runtime.connect_seq != binding.connect_seq
+        if !runtime_matches_binding(runtime, binding)
             || !runtime.desired_online
             || runtime.status.state != RemoteHostState::Online
-            || runtime
-                .channel
-                .as_ref()
-                .map(|channel| Arc::ptr_eq(channel, &binding.channel))
-                != Some(true)
         {
             return Err(PortError::new(
                 ErrorCode::Disconnected,
@@ -2629,19 +2904,34 @@ impl R8bManager {
 
     /// Marks observe attachments interrupted when a fresh inventory no longer
     /// proves the recorded daemon/container identity. Persists durably before
-    /// returning; a failed save rolls back the in-memory change.
+    /// returning; a failed save rolls back the in-memory change. The mutation
+    /// is re-authorized against the captured binding under
+    /// `state`→`hosts`→`config` so a replaced host is never touched.
     fn invalidate_stale_attachments(
         &self,
         host_id: &str,
         environment: &EnvironmentId,
         inventory: &RuntimeInventory,
         generation: u64,
+        binding: &ChannelBinding,
     ) -> Result<(), PortError> {
         let mut state = self.state.lock().expect("r8b state");
+        let hosts = self.hosts.lock().expect("r8b hosts");
         let config = self.config.lock().expect("r8b config");
-        if config.generation != generation {
-            return Err(PortError::permission_required(
-                "R8b конфигурация изменилась во время refresh inventory",
+        if config.generation != generation
+            || config.host(host_id).is_none()
+            || !hosts
+                .get(host_id)
+                .map(|runtime| {
+                    runtime_matches_binding(runtime, binding)
+                        && runtime.desired_online
+                        && runtime.status.state == RemoteHostState::Online
+                })
+                .unwrap_or(false)
+        {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "канал/сессия remote host изменились во время refresh inventory",
             ));
         }
         let mut changed = false;
@@ -2752,7 +3042,20 @@ impl R8bManager {
             .await
     }
 
+    #[cfg(test)]
     async fn reconcile_dispatches(self: &Arc<Self>, host_id: &str) {
+        let Ok(binding) = self.current_channel_binding(host_id) else {
+            return;
+        };
+        self.reconcile_dispatches_with_binding(host_id, &binding)
+            .await;
+    }
+
+    async fn reconcile_dispatches_with_binding(
+        self: &Arc<Self>,
+        host_id: &str,
+        binding: &ChannelBinding,
+    ) {
         let pending: Vec<DispatchRecord> = {
             let state = self.state.lock().expect("r8b state");
             state
@@ -2771,14 +3074,10 @@ impl R8bManager {
             if expected.grant_scope.is_none() {
                 continue;
             }
-            let binding = match self.current_channel_binding(host_id) {
-                Ok(binding) => binding,
-                Err(_) => continue,
-            };
             let result = self
                 .call_on_binding(
                     host_id,
-                    &binding,
+                    binding,
                     "adapter.dispatch_status",
                     json!({
                         "adapter_id": expected.adapter_id,
@@ -2816,7 +3115,7 @@ impl R8bManager {
                     };
                     let _ = self.apply_reconciled_dispatch(
                         host_id,
-                        &binding,
+                        binding,
                         &expected,
                         ReconciledEntry {
                             dispatch_id: entry_dispatch_id,
@@ -2843,7 +3142,7 @@ impl R8bManager {
                         });
                     let _ = self.apply_reconciled_dispatch(
                         host_id,
-                        &binding,
+                        binding,
                         &expected,
                         ReconciledEntry {
                             dispatch_id: entry_dispatch_id,
@@ -3600,6 +3899,21 @@ impl R8bManager {
         authorization: Option<(u64, &GrantScope)>,
     ) -> Result<(), PortError> {
         let mut state = self.state.lock().expect("r8b state");
+        // A concurrent reconciliation may already have committed a terminal
+        // record. Authorization failures must never downgrade it or replay the
+        // dispatch: report Conflict without mutating or saving anything.
+        if authorization.is_some()
+            && state
+                .dispatches
+                .get(dispatch_id)
+                .map(|record| matches!(record.status.as_str(), "completed" | "failed"))
+                .unwrap_or(false)
+        {
+            return Err(PortError::new(
+                ErrorCode::Conflict,
+                "terminal dispatch record уже reconciled; обновление отклонено",
+            ));
+        }
         let config_guard = if authorization.is_some() {
             Some(self.config.lock().expect("r8b config"))
         } else {
@@ -5400,6 +5714,7 @@ mod tests {
         started: tokio::sync::Notify,
         release: tokio::sync::Notify,
         seen_host: Mutex<Option<RemoteHostConfig>>,
+        channel: Option<Arc<dyn RemoteChannel>>,
     }
 
     impl GatedLauncher {
@@ -5408,6 +5723,14 @@ mod tests {
                 started: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
                 seen_host: Mutex::new(None),
+                channel: None,
+            }
+        }
+
+        fn with_channel(channel: Arc<dyn RemoteChannel>) -> Self {
+            Self {
+                channel: Some(channel),
+                ..Self::new()
             }
         }
     }
@@ -5430,10 +5753,11 @@ mod tests {
                 capabilities: Vec::new(),
                 journal_epoch: 7,
             };
-            Ok(RemoteSession {
-                channel: Arc::new(ScriptedChannel::new()),
-                handshake,
-            })
+            let channel = self
+                .channel
+                .clone()
+                .unwrap_or_else(|| Arc::new(ScriptedChannel::new()));
+            Ok(RemoteSession { channel, handshake })
         }
     }
 
@@ -6815,6 +7139,466 @@ mod tests {
                 .epochs
                 .contains_key("prod"),
             "cancelled connect must not persist the launched epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_commit_rechecks_after_validation_for_replace_remove_disconnect() {
+        for case in ["replace", "remove", "disconnect"] {
+            let fixture = Fixture::new(&format!("connect-commit-{case}"));
+            let env = EnvironmentId::new("env-a").expect("env");
+            let host = remote_host_config(&fixture.root, "env-a");
+            let config = test_config(
+                host.clone(),
+                vec![env_grant(&env, "remote.connect", 60_000)],
+                Vec::new(),
+                Vec::new(),
+            );
+            let manager = manager_with(&fixture, config);
+            let launcher = Arc::new(GatedLauncher::new());
+            manager.set_launcher(launcher.clone());
+            let barrier = manager.arm_test_barrier(TestBarrierStage::BeforeLifecycleCommit);
+            let connect_manager = manager.clone();
+            let task = tokio::spawn(async move { connect_manager.connect("prod").await });
+            launcher.started.notified().await;
+            launcher.release.notify_one();
+            barrier.reached.notified().await;
+            match case {
+                "replace" => {
+                    let mut new_host = remote_host_config(&fixture.root, "env-b");
+                    new_host.hostname = "new.example".to_string();
+                    manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+                }
+                "remove" => {
+                    manager.set_config(R8bConfig {
+                        generation: 0,
+                        hosts: Vec::new(),
+                        bindings: Vec::new(),
+                        grants: GrantStore::new(),
+                        container_grants: Vec::new(),
+                    });
+                }
+                "disconnect" => {
+                    manager.disconnect("prod").await.expect("disconnect");
+                }
+                _ => unreachable!(),
+            }
+            barrier.release.notify_one();
+            let error = task
+                .await
+                .expect("connect task")
+                .expect_err("stale connect must not commit");
+            assert_eq!(error.code, ErrorCode::Disconnected, "case {case}");
+            let state = manager.state.lock().expect("state");
+            assert!(
+                !state.epochs.contains_key("prod"),
+                "case {case}: stale connect must not change pinned epoch"
+            );
+            drop(state);
+            let hosts = manager.hosts.lock().expect("hosts");
+            if let Some(runtime) = hosts.get("prod") {
+                assert!(runtime.channel.is_none(), "case {case}: channel installed");
+                assert_ne!(
+                    runtime.status.state,
+                    RemoteHostState::Online,
+                    "case {case}: runtime online"
+                );
+                assert!(
+                    !runtime.monitor_started,
+                    "case {case}: monitor flag set on replaced runtime"
+                );
+            }
+            drop(hosts);
+            if case == "replace" {
+                assert_eq!(
+                    manager.host_config("prod").expect("new host").hostname,
+                    "new.example"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn postconnect_refresh_does_not_retarget_replaced_host() {
+        let fixture = Fixture::new("postconnect-replace");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![env_grant(&env, "remote.inventory.read", 60_000)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "inventory": inventory_json("env-a", "daemon-1", "container-x")
+        }))));
+        let launcher = Arc::new(GatedLauncher::with_channel(channel.clone()));
+        manager.set_launcher(launcher.clone());
+        let connect_manager = manager.clone();
+        let task = tokio::spawn(async move { connect_manager.connect("prod").await });
+        launcher.started.notified().await;
+        launcher.release.notify_one();
+        channel.started.notified().await;
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        channel.release.notify_one();
+        let error = task
+            .await
+            .expect("connect task")
+            .expect_err("connect must not return a replaced host status");
+        assert_eq!(error.code, ErrorCode::Disconnected);
+        let hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get("prod").expect("replacement runtime");
+        assert!(runtime.channel.is_none(), "old connect installed a channel");
+        assert!(
+            !runtime.monitor_started,
+            "stale connect set monitor_started on replacement"
+        );
+        assert_eq!(runtime.status.state, RemoteHostState::Configured);
+        drop(hosts);
+        assert_eq!(
+            manager.host_config("prod").expect("new host").hostname,
+            "new.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_uses_captured_binding_across_pending_records() {
+        let fixture = Fixture::new("reconcile-captured-binding");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let scope = dispatch_scope(&env, &session);
+        let created = "2026-12-30T00:00:00Z";
+        let record1 = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "dispatch-1",
+            "fingerprint-1",
+            "dispatching",
+            created,
+        );
+        let record2 = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "dispatch-2",
+            "fingerprint-2",
+            "dispatching",
+            created,
+        );
+        let generation = manager.config_generation();
+        assert!(matches!(
+            manager
+                .claim_dispatch(record1.clone(), generation, &scope)
+                .expect("claim 1"),
+            DispatchClaim::Claimed
+        ));
+        assert!(matches!(
+            manager
+                .claim_dispatch(record2.clone(), generation, &scope)
+                .expect("claim 2"),
+            DispatchClaim::Claimed
+        ));
+        let old_channel = Arc::new(GatedChannel::new(Ok(dispatch_status_entry(
+            &record1,
+            "completed",
+            Some(json!({"dispatch": "one"})),
+        ))));
+        install_online(&manager, "prod", 7, old_channel.clone(), 1);
+        let reconcile_manager = manager.clone();
+        let task =
+            tokio::spawn(async move { reconcile_manager.reconcile_dispatches("prod").await });
+        old_channel.started.notified().await;
+        manager.set_config(test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        ));
+        let new_channel = Arc::new(ScriptedChannel::new().with(
+            "adapter.dispatch_status",
+            dispatch_status_entry(&record2, "completed", Some(json!({"dispatch": "two"}))),
+        ));
+        install_online(&manager, "prod", 7, new_channel.clone(), 2);
+        old_channel.release.notify_one();
+        task.await.expect("reconcile task");
+        assert_eq!(
+            new_channel.calls(),
+            Vec::<String>::new(),
+            "old reconcile must not retarget the replacement channel"
+        );
+        assert_eq!(
+            old_channel.calls(),
+            1,
+            "only the original pending record may touch the old channel"
+        );
+        let state = manager.state.lock().expect("state");
+        for id in ["dispatch-1", "dispatch-2"] {
+            let current = state.dispatches.get(id).expect("record");
+            assert_eq!(current.status, "dispatching", "{id}");
+            assert!(current.result.is_none(), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_authorized_dispatch_update_preserves_terminal_reconciliation() {
+        let (_fixture, manager, _record, scope) = setup_pending_dispatch("stale-terminal");
+        let terminal_result = json!({"accepted": true, "status": "completed"});
+        let terminal_updated_at = "2026-12-30T00:00:01Z";
+        {
+            let mut state = manager.state.lock().expect("state");
+            let current = state.dispatches.get_mut("dispatch-1").expect("record");
+            current.status = "completed".to_string();
+            current.result = Some(terminal_result.clone());
+            current.updated_at = terminal_updated_at.to_string();
+            state.save(&manager.state_dir).expect("persist terminal");
+        }
+        let error = manager
+            .update_dispatch_authorized(
+                "dispatch-1",
+                "failed",
+                None,
+                Some(RemoteError {
+                    code: ErrorCode::Disconnected,
+                    message: "stale".to_string(),
+                }),
+                manager.config_generation(),
+                &scope,
+            )
+            .expect_err("stale update must conflict with terminal reconciliation");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        let state = manager.state.lock().expect("state");
+        let current = state.dispatches.get("dispatch-1").expect("record");
+        assert_eq!(current.status, "completed");
+        assert_eq!(current.result, Some(terminal_result));
+        assert_eq!(current.updated_at, terminal_updated_at);
+        assert!(current.error.is_none());
+    }
+
+    #[test]
+    fn marker_cleanup_after_unlink_is_durable_under_dir_sync_fault() {
+        let (fixture, manager, record, _scope) = setup_pending_dispatch("durable-unlink");
+        let state_dir = fixture.root.join("state-dir");
+        let state_path = state_dir.join("r8b-state.json");
+        let marker_path = state_dir.join("r8b-state.commit");
+        let result = {
+            let _fault = StateFaultGuard::set(17);
+            manager.update_dispatch_authorized(
+                &record.dispatch_id,
+                "completed",
+                Some(json!({"accepted": true, "status": "completed"})),
+                None,
+                manager.config_generation(),
+                record.grant_scope.as_ref().expect("scope"),
+            )
+        };
+        assert!(
+            result.is_ok(),
+            "post-unlink dir-sync fault must not turn a durable terminal outcome into error: {result:?}"
+        );
+        {
+            let state = manager.state.lock().expect("state");
+            let current = state.dispatches.get("dispatch-1").expect("record");
+            assert_eq!(current.status, "completed");
+            assert!(current.result.is_some());
+        }
+        let disk: R8bState =
+            serde_json::from_slice(&std::fs::read(&state_path).expect("disk state")).expect("json");
+        assert_eq!(
+            disk.dispatches
+                .get("dispatch-1")
+                .expect("disk record")
+                .status,
+            "completed"
+        );
+        assert!(
+            !marker_path.exists(),
+            "marker unlinked before dir sync fault"
+        );
+        let loaded = R8bState::load(&state_dir).expect("reload durable terminal");
+        assert_eq!(
+            loaded
+                .dispatches
+                .get("dispatch-1")
+                .expect("reloaded record")
+                .status,
+            "completed"
+        );
+        // If the unlink itself did not survive a crash, the resurrected marker
+        // conservatively downgrades the terminal record before serving it.
+        write_commit_marker(&state_dir, &["dispatch-1".to_string()]).expect("resurrect marker");
+        let recovered = R8bState::load(&state_dir).expect("recover resurrected marker");
+        let current = recovered
+            .dispatches
+            .get("dispatch-1")
+            .expect("recovered record");
+        assert_eq!(current.status, "unknown");
+        assert!(current.result.is_none());
+        assert!(!marker_path.exists());
+    }
+
+    #[tokio::test]
+    async fn old_monitor_post_snapshot_does_not_clobber_replacement() {
+        let fixture = Fixture::new("monitor-stale");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let manager = manager_with(
+            &fixture,
+            test_config(host, Vec::new(), Vec::new(), Vec::new()),
+        );
+        let old_channel: Arc<dyn RemoteChannel> = Arc::new(ScriptedChannel::new());
+        install_online(&manager, "prod", 7, old_channel.clone(), 1);
+        let old_generation = manager.config_generation();
+        let barrier = manager.arm_test_barrier(TestBarrierStage::MonitorAfterSnapshot);
+        manager.spawn_monitor("prod", old_generation, 1);
+        barrier.reached.notified().await;
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        let new_channel: Arc<dyn RemoteChannel> = Arc::new(ScriptedChannel::new());
+        install_online(&manager, "prod", 7, new_channel.clone(), 1);
+        old_channel.close().await;
+        barrier.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get("prod").expect("replacement runtime");
+        assert_eq!(
+            runtime.status.state,
+            RemoteHostState::Online,
+            "stale monitor clobbered the replacement runtime"
+        );
+        assert!(
+            runtime
+                .channel
+                .as_ref()
+                .map(|channel| Arc::ptr_eq(channel, &new_channel))
+                .unwrap_or(false),
+            "replacement channel must remain installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_monitor_requires_exact_generation_and_starts_for_current() {
+        let fixture = Fixture::new("monitor-exact");
+        let mut host = remote_host_config(&fixture.root, "env-a");
+        host.reconnect.enabled = false;
+        let manager = manager_with(
+            &fixture,
+            test_config(host, Vec::new(), Vec::new(), Vec::new()),
+        );
+        let old_generation = manager.config_generation();
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        new_host.reconnect.enabled = false;
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        let generation = manager.config_generation();
+        let channel: Arc<dyn RemoteChannel> = Arc::new(ScriptedChannel::new());
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        manager.spawn_monitor("prod", old_generation, 1);
+        {
+            let hosts = manager.hosts.lock().expect("hosts");
+            assert!(
+                !hosts.get("prod").expect("runtime").monitor_started,
+                "stale generation must not claim the monitor slot"
+            );
+        }
+        manager.spawn_monitor("prod", generation, 1);
+        {
+            let hosts = manager.hosts.lock().expect("hosts");
+            assert!(
+                hosts.get("prod").expect("runtime").monitor_started,
+                "current monitor must start"
+            );
+        }
+        channel.close().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = manager.status("prod").expect("status");
+            if status.state == RemoteHostState::Offline {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "monitor did not observe closed channel; state={:?}",
+                status.state
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_reconnect_does_not_install_into_replacement_lifecycle() {
+        let fixture = Fixture::new("reconnect-replacement");
+        let mut host = remote_host_config(&fixture.root, "env-a");
+        host.reconnect.base_ms = 10;
+        host.reconnect.max_ms = 10;
+        host.reconnect.max_attempts = 2;
+        let old_config = test_config(host.clone(), Vec::new(), Vec::new(), Vec::new());
+        let manager = manager_with(&fixture, old_config);
+        let old_channel: Arc<dyn RemoteChannel> = Arc::new(ScriptedChannel::new());
+        let old_launcher = Arc::new(GatedLauncher::with_channel(old_channel.clone()));
+        manager.set_launcher(old_launcher.clone());
+        let initial = {
+            let connect_manager = manager.clone();
+            let task = tokio::spawn(async move { connect_manager.connect("prod").await });
+            old_launcher.started.notified().await;
+            old_launcher.release.notify_one();
+            task.await
+                .expect("initial connect task")
+                .expect("initial connect")
+        };
+        assert_eq!(initial.state, RemoteHostState::Online);
+        old_channel.close().await;
+        tokio::time::timeout(Duration::from_secs(3), old_launcher.started.notified())
+            .await
+            .expect("automatic reconnect launch");
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        new_host.reconnect.enabled = false;
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        let new_channel: Arc<dyn RemoteChannel> = Arc::new(ScriptedChannel::new());
+        let new_launcher = Arc::new(GatedLauncher::with_channel(new_channel.clone()));
+        new_launcher.release.notify_one();
+        manager.set_launcher(new_launcher);
+        let replacement = manager.connect("prod").await.expect("replacement connect");
+        assert_eq!(replacement.state, RemoteHostState::Online);
+        let barrier = manager.arm_test_barrier(TestBarrierStage::BeforeLifecycleCommit);
+        old_launcher.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), barrier.reached.notified())
+            .await
+            .expect("stale reconnect reaches commit barrier");
+        barrier.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get("prod").expect("replacement runtime");
+        assert!(
+            runtime
+                .channel
+                .as_ref()
+                .map(|channel| Arc::ptr_eq(channel, &new_channel))
+                .unwrap_or(false),
+            "stale automatic reconnect installed into replacement lifecycle"
+        );
+        assert_eq!(
+            runtime.status.state,
+            RemoteHostState::Online,
+            "stale automatic reconnect clobbered replacement state"
+        );
+        assert!(
+            runtime.status.last_error.is_none(),
+            "stale automatic reconnect left flags on replacement: {:?}",
+            runtime.status.last_error
         );
     }
 

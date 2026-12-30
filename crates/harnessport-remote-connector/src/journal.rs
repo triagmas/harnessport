@@ -430,9 +430,12 @@ impl Journal {
     }
 
     /// Persists a terminal entry with a durable prepare marker. If the data
-    /// rename cannot be confirmed or marker cleanup fails, the caller gets an
+    /// rename cannot be confirmed or marker removal fails, the caller gets an
     /// error and a later open downgrades the listed terminal entry to
-    /// `unknown` instead of serving an unproven completed result.
+    /// `unknown` instead of serving an unproven completed result. Once the
+    /// marker unlink succeeds the data write is already durable; a failure to
+    /// sync that unlink is best effort and does not fail the outcome (a crash
+    /// that resurrects the marker still downgrades on reopen).
     fn save_terminal(
         &self,
         epoch: u64,
@@ -586,21 +589,24 @@ fn write_commit_marker(state_dir: &Path, dispatch_ids: &[String]) -> Result<(), 
 
 fn clear_commit_marker(state_dir: &Path) -> Result<(), PortError> {
     let path = commit_marker_path(state_dir);
+    // Removal failure leaves the terminal commit unproven and fails closed.
+    // After a successful unlink the terminal journal write (with its own
+    // parent fsync) is already durable; failing to open/sync the directory
+    // only risks the unlink not surviving a crash, where a resurrected marker
+    // makes recovery conservatively downgrade the entry to `unknown`.
     inject_fault(5, &path).map_err(|error| journal_error(&error.to_string()))?;
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(journal_error(&error.to_string())),
     }
-    inject_fault(6, &path).map_err(|error| journal_error(&error.to_string()))?;
+    let _ = inject_fault(6, &path);
     let parent = path
         .parent()
         .ok_or_else(|| journal_error("commit marker path без родителя"))?;
-    let directory =
-        std::fs::File::open(parent).map_err(|error| journal_error(&error.to_string()))?;
-    directory
-        .sync_all()
-        .map_err(|error| journal_error(&error.to_string()))?;
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 
@@ -678,7 +684,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
 /// Test-only deterministic fault injection for atomic_write stages:
 /// 1 before write, 2 before file fsync, 3 before rename, 4 post-rename before
 /// parent open/sync. Marker cleanup uses 5 before remove and 6 post-remove
-/// before parent dir fsync. A target filters by filename so marker and data
+/// before parent dir open/sync (an error at 6 is intentionally ignored because
+/// the data write is already durable and recovery still downgrades a
+/// resurrected marker). A target filters by filename so marker and data
 /// writes can be faulted independently.
 fn inject_fault(point: u8, path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
@@ -957,6 +965,53 @@ mod tests {
             .initialize(Some(epoch), "connector-test")
             .expect("reopen initialize");
         let entry = reopened
+            .dispatch_status(epoch, "dispatch-1")
+            .expect("status")
+            .expect("entry");
+        assert_eq!(entry.state, "unknown");
+        assert!(entry.response.is_none());
+        assert!(!root.join(COMMIT_FILE).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_commit_post_unlink_dir_sync_fault_keeps_durable_outcome() {
+        let (root, journal, epoch) = fresh_journal("post-unlink-dir-sync");
+        set_fault_target(6, Some(COMMIT_FILE));
+        let result = journal.finish(
+            epoch,
+            "dispatch-1",
+            Ok(serde_json::json!({"accepted": true, "status": "completed"})),
+        );
+        clear_faults();
+        assert!(
+            result.is_ok(),
+            "post-unlink dir-sync fault must not turn a durable terminal outcome into an error: {result:?}"
+        );
+        assert_eq!(raw_entry(&root, "dispatch-1").state, "completed");
+        assert!(raw_entry(&root, "dispatch-1").response.is_some());
+        assert!(!root.join(COMMIT_FILE).exists());
+
+        let reopened = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+        let reopened_epoch = reopened
+            .initialize(Some(epoch), "connector-test")
+            .expect("reopen initialize");
+        assert_eq!(reopened_epoch, epoch);
+        let entry = reopened
+            .dispatch_status(epoch, "dispatch-1")
+            .expect("status")
+            .expect("entry");
+        assert_eq!(entry.state, "completed");
+        assert!(entry.response.is_some());
+
+        // If the unlink itself does not survive a crash, a resurrected marker
+        // conservatively downgrades the durable terminal entry before serving.
+        write_commit_marker(&root, &["dispatch-1".to_string()]).expect("resurrect marker");
+        let recovered = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+        recovered
+            .initialize(Some(epoch), "connector-test")
+            .expect("recover resurrected marker");
+        let entry = recovered
             .dispatch_status(epoch, "dispatch-1")
             .expect("status")
             .expect("entry");
