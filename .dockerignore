@@ -1,0 +1,12 @@
+# Keep the container build context to what the Dockerfile copies.
+.git
+.dsh
+.dsh-worktrees
+.harnessport
+target
+**/target
+node_modules
+**/node_modules
+daemon/.state
+*.log
+**/*.log

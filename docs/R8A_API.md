@@ -1,11 +1,12 @@
 # R8a — local container runtimes API
 
-Status: **planning/fixture foundation + T2 limited test-mode enablement code**.
-T1 created the isolated `r8a-runtime` distro on F: with packages, but no
-container or real runtime mutation has been executed: native gate **BLOCKED /
-NOT VERIFIED** until T3–T5 with separate owner approval. Fixture coverage is
-not native evidence. Production real execution remains **default-deny**; the
-limited `runtime_test_mode` is **NOT production certification**.
+Status: **T3 fixture implementation, T4 container recipe (source-only), T5
+shipped-daemon portable fixture integration; T6 evidence/report**. T1 created
+the isolated `r8a-runtime` distro on F: with packages, but no real runtime
+operation has been executed on this branch: native gate **BLOCKED / NOT
+VERIFIED** and requires separate owner approval. Fixture coverage is not native
+evidence. Production real execution remains **default-deny**; the limited
+`runtime_test_mode` is **NOT production certification**.
 
 ## Security invariants
 
@@ -72,9 +73,28 @@ limited `runtime_test_mode` is **NOT production certification**.
   automatically. Proven pre-dispatch refusal (`APPROVAL_REQUIRED` or
   `NOT_VERIFIED` from validator/identity check) rolls the claim back to the
   previous state without mutation.
+- Before every stop/remove mutation, Core runs a bounded container-only
+  `inspect --type container --format ...` through the executor and requires the
+  returned full 64-hex container ID to equal the durable receipt and the
+  ownership labels (`harnessport.owner=core`, `harnessport.sandbox=<request_key>`)
+  to match. Mismatch or timeout restores the previous state and dispatches no
+  mutation.
+- `GET /v1/sandboxes/{id}/inspect?environment_id=…` performs the same owned
+  inspect read-only under a scoped `container.inspect` grant; it never mutates
+  ownership or state.
 - On restart, `running`/`created`/`executing` records become `interrupted`;
   operation additionally requires the same owner process identity, so a new Core
-  does not adopt them.
+  does not adopt them. `POST /v1/sandboxes/{id}/reconcile` (grant
+  `sandbox.reconcile`) adopts an `interrupted` record only after a bounded
+  matching owned inspect; only `running`/`exited`/`stopped`/`created` map to a
+  state, anything else stays `interrupted`. A live foreign owner is refused;
+  a dead owner may be reclaimed after verified inspect.
+- Task lifecycle: `create` requires the referenced R7 Task to exist, belong to
+  the same environment, and not be in a terminal state (`completed`, `failed`,
+  `canceled`, `disconnected`, `unknown`). Completing a Task after create does
+  not block stop/remove cleanup. The sandbox has a separate Container
+  environment ref (`container://<runtime>/<request_key>`); executing an engine
+  Task inside the sandbox remains not integrated.
 - `ExecutionProfile`: digest-pinned image, numeric non-root uid[:gid],
   `network=none`, `--pull never`, cap-drop ALL, no-new-privileges, PIDs/CPU/RAM
   limits (CPU formatted with exact millisecond precision), optional `command`
@@ -87,7 +107,8 @@ limited `runtime_test_mode` is **NOT production certification**.
   alias of it, a directory containing it, or any socket/FIFO/device are
   rejected (`403`).
 - `task_id` on sandbox create is validated against the R7 Task Registry: the
-  Task must exist (`404`) and belong to the same environment (`400`).
+  Task must exist (`404`), belong to the same environment (`400`) and not be
+  terminal (`409`).
 
 ## Routes
 
@@ -95,25 +116,31 @@ limited `runtime_test_mode` is **NOT production certification**.
 |---|---|---|
 | GET | `/v1/runtime-providers` | Docker/Podman availability (PATH lookup only) |
 | GET | `/v1/runtimes/{docker\|podman}/containers` | sanitized external inventory |
+| GET | `/v1/runtimes/{docker\|podman}/containers/{id}` | sanitized candidate detail (exact id, observed inventory) |
 | POST | `/v1/containers/{id}/probe-plan` | exact read-only probe plan (only running, exact id, local endpoint) |
 | POST/DELETE | `/v1/containers/{id}/attach` | observe-only attach/detach (lifecycle untouched) |
 | GET | `/v1/execution-profiles` | configured profiles + mount roots |
 | POST | `/v1/sandboxes` | plan an owned sandbox (atomic, idempotent by `request_key`) |
 | GET | `/v1/sandboxes?environment_id=…` | scoped list |
 | GET | `/v1/sandboxes/{id}?environment_id=…` | scoped read |
+| GET | `/v1/sandboxes/{id}/inspect?environment_id=…` | read-only owned inspect (`container.inspect` grant) |
 | POST | `/v1/sandboxes/{id}/stop` | stop plan (approve required) |
 | DELETE | `/v1/sandboxes/{id}` | remove plan / cleanup of unstarted record |
 | POST | `/v1/sandboxes/{id}/approve` | execute exact plan (`action`: create/stop/remove) |
+| POST | `/v1/sandboxes/{id}/reconcile` | adopt `interrupted` after matching owned inspect (`sandbox.reconcile` grant) |
 
 ## Errors
 
 `401` no token; `403` missing grant, environment mismatch, mount/socket policy,
 or `APPROVAL_REQUIRED` (body contains the exact plan); `409` state/idempotency/
-ownership conflict or tombstone; `501` runtime/profile unsupported, runtime not
-installed, production certification absent, or test-mode identity/plan
-validation failure (`NOT_VERIFIED`, zero mutation calls for pre-dispatch
-refusals); `400` invalid input; `504` executor timeout after dispatch (record
-becomes `interrupted`).
+ownership conflict, terminal Task, or tombstone; `501` runtime/profile
+unsupported, runtime not installed, production certification absent, or
+test-mode identity/plan validation failure (`NOT_VERIFIED`, zero mutation calls
+for pre-dispatch refusals); `400` invalid input; `422` unknown request fields
+(`#[serde(deny_unknown_fields)]` rejects caller-supplied executable/argv/image/
+endpoint/path/socket fields); `504` bounded executor or inspect timeout
+(pre-inspect timeout restores state and dispatches no mutation; post-dispatch
+timeout marks `interrupted`).
 
 ## Known limits (not implemented)
 
@@ -122,10 +149,23 @@ becomes `interrupted`).
   not certification or evidence of production enforcement.
 - Residual TOCTOU between `info` identity verification and each CLI mutation;
   no daemon-side fencing.
-- Task existence/registry lookup is validated at sandbox create; executing an
-  engine Task inside the sandbox and Task-lifecycle coupling remain not
-  integrated (native Task-in-container E2E NOT VERIFIED).
-- No reconciliation of an `interrupted` record: operator must supply a new plan
-  (new `request_key`) after manual inspection.
-- Containerized scenario A is a recipe only; Docker Desktop host-network and
-  Windows/WSL daemon de-duplication are not claimed.
+- Task existence/registry/terminal-state checks are validated at sandbox create
+  and cleanup is allowed after Task completion; executing an engine Task inside
+  the sandbox and full Task-lifecycle coupling remain not integrated (native
+  Task-in-container E2E NOT VERIFIED).
+- Reconciliation is bounded and conservative: it needs a durable container id,
+  a matching owned inspect and a current or dead owner; an interrupted record
+  without a container id, or with an unknown inspect state, still requires a
+  new plan (`request_key`) and manual operator action.
+- R8a does not emit a dedicated container/sandbox event payload yet. Task-scoped
+  authorization uses the existing R7 Task registry binding; the R8a event
+  stream is **NOT IMPLEMENTED / NOT VERIFIED**.
+- Probe execution remains plan-only: `/v1/containers/{id}/probe-plan` returns an
+  exact plan and never runs `exec`; explicit probe execution is **NOT
+  IMPLEMENTED / NOT VERIFIED**.
+- Containerized scenario A is a recipe with source-level contract tests only;
+  Docker image build/run, Docker Desktop host-network, Windows/macOS host
+  loopback and Windows/WSL daemon de-duplication are **NOT VERIFIED**.
+- Bounded execution is implemented with configurable `inspect_timeout` (15 s)
+  and `execution_timeout` (120 s) in `R8aConfig`; a real runtime's behavior
+  under those bounds is fixture-tested only and **NOT VERIFIED** natively.

@@ -1,5 +1,9 @@
-# R8a scenario A. Запуск только после отдельного согласования; ничего не
-# монтируется из host home, docker/podman socket не передаётся.
+# R8a scenario A base service: isolated, no host network, no host home or
+# runtime socket mounts, loopback-only daemon inside the container.
+# Host loopback access on Linux/WSL2 is a separate opt-in override:
+#   docker compose -f packaging/container/compose.yaml \
+#     -f packaging/container/compose.host-loopback.yaml up --build -d
+# Actual build/run requires separate owner approval (NOT VERIFIED here).
 services:
   core:
     build:
@@ -14,9 +18,24 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     volumes:
       - core-state:/var/lib/harnessport
-    # Docker Desktop на Windows/macOS host-network НЕ поддерживается так же, как
-    # Linux; публикация порта к loopback внутри контейнера тоже не работает.
-    network_mode: host
+    # No network and no published TCP port by default. The daemon binds only
+    # container loopback; host access needs the explicit host-loopback override
+    # on a platform where that is supported.
+    network_mode: none
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "--fail",
+          "--silent",
+          "--show-error",
+          "http://127.0.0.1:41801/v1/health",
+        ]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     restart: "no"
 volumes:
   core-state:

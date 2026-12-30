@@ -905,6 +905,9 @@ pub struct ExecutionProfile {
     /// Явный argv после образа (пусто = default CMD образа).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    /// Явный entrypoint (exec-форма, только абсолютный путь; None = ENTRYPOINT образа).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
 }
 
 impl ExecutionProfile {
@@ -921,6 +924,7 @@ impl ExecutionProfile {
             mounts: Vec::new(),
             writable_root: true,
             command: Vec::new(),
+            entrypoint: None,
         }
     }
 
@@ -965,6 +969,13 @@ impl ExecutionProfile {
             {
                 return Err(PortError::invalid_input(
                     "command: аргумент пуст, длиннее 256 или содержит control-символы",
+                ));
+            }
+        }
+        if let Some(entrypoint) = &self.entrypoint {
+            if !is_safe_entrypoint(entrypoint) {
+                return Err(PortError::invalid_input(
+                    "entrypoint: требуется абсолютный путь без control/пробельных символов, ≤256",
                 ));
             }
         }
@@ -1283,6 +1294,10 @@ pub fn sandbox_create_argv(
     if !profile.writable_root {
         argv.push("--read-only".to_string());
     }
+    if let Some(entrypoint) = &profile.entrypoint {
+        argv.push("--entrypoint".to_string());
+        argv.push(entrypoint.clone());
+    }
     for mount in &profile.mounts {
         let mut spec = format!(
             "type=bind,source={},target={}",
@@ -1315,7 +1330,11 @@ pub fn sandbox_start_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
     )
 }
 
-/// План инспекции контейнера.
+/// Формат безопасной инспекции: только полный ID, состояние и labels.
+/// Сырой inspect/env/mounts наружу не выводится.
+pub const CONTAINER_INSPECT_FORMAT: &str = "{{.Id}}|{{.State.Status}}|{{json .Config.Labels}}";
+
+/// План инспекции контейнера (строго container-only, read-only).
 pub fn container_inspect_plan(kind: RuntimeKind, container_id: &str) -> ActionPlan {
     ActionPlan::new(
         kind,
@@ -1323,6 +1342,10 @@ pub fn container_inspect_plan(kind: RuntimeKind, container_id: &str) -> ActionPl
         vec![
             kind.executable().to_string(),
             "inspect".to_string(),
+            "--type".to_string(),
+            "container".to_string(),
+            "--format".to_string(),
+            CONTAINER_INSPECT_FORMAT.to_string(),
             container_id.to_string(),
         ],
         Some(container_id.to_string()),
@@ -1417,12 +1440,45 @@ pub struct RuntimeExecutionIdentity {
     pub daemon_id: String,
 }
 
+/// Результат проверенной read-only инспекции owned-контейнера.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedContainer {
+    /// Полный container ID, совпавший с durable receipt.
+    pub container_id: String,
+    /// Состояние контейнера (`running`, `exited`, `created`, ...).
+    pub state: String,
+}
+
 /// Исполнитель планов.
 #[async_trait]
 pub trait ContainerExecutor: Send + Sync {
     /// Выполняет ровно переданный план. Реализация обязана проверить, что
     /// план не был изменён и что операция разрешена.
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError>;
+
+    /// Проверяет ownership через bounded container-only inspect: полный ID
+    /// должен точно совпасть с durable `container_id`, а labels — с
+    /// `harnessport.owner=core` и `harnessport.sandbox=request_key`.
+    /// Реализации реального runtime обязаны парсить вывод; fixture-реализации
+    /// могут делегировать в execute, но не ослабляют production-путь.
+    async fn inspect_owned(
+        &self,
+        plan: &ActionPlan,
+        _owner: &str,
+        _request_key: &str,
+    ) -> Result<InspectedContainer, PortError> {
+        if plan.action != PlanAction::Inspect {
+            return Err(not_verified("inspect_owned требует Inspect-план"));
+        }
+        let outcome = self.execute(plan).await?;
+        if outcome.action != PlanAction::Inspect || outcome.container_id != plan.container_id {
+            return Err(not_verified("inspect вернул не тот action/container_id"));
+        }
+        Ok(InspectedContainer {
+            container_id: outcome.container_id.unwrap_or_default(),
+            state: "running".to_string(),
+        })
+    }
 
     /// Требуется ли установленный runtime: настоящий executor обязан
     /// проверять доступность до dispatch и падать fail-closed.
@@ -1510,10 +1566,10 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<
         let container_id = match plan.action {
             PlanAction::Create => {
                 let id = stdout.lines().last().unwrap_or("").trim().to_string();
-                if id.is_empty() || !id.chars().all(|symbol| symbol.is_ascii_alphanumeric()) {
+                if !is_full_container_id(&id) {
                     return Err(PortError::new(
                         ErrorCode::EngineError,
-                        "runtime не вернул container id",
+                        "runtime не вернул full container id (64 hex)",
                     ));
                 }
                 Some(id)
@@ -1526,6 +1582,103 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for OperatorExecutor<
             detail: format!("{executable} {:?}: ok", plan.action),
         })
     }
+
+    async fn inspect_owned(
+        &self,
+        plan: &ActionPlan,
+        owner: &str,
+        request_key: &str,
+    ) -> Result<InspectedContainer, PortError> {
+        if plan.action != PlanAction::Inspect {
+            return Err(not_verified("inspect_owned требует Inspect-план"));
+        }
+        let Some((executable, argv)) = plan.argv.split_first() else {
+            return Err(PortError::invalid_input("план не содержит executable"));
+        };
+        if executable.contains('/') || executable.contains('\\') || executable.contains("..") {
+            return Err(PortError::invalid_input(
+                "executable в плане должен быть именем из PATH",
+            ));
+        }
+        let arguments: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        let output = self
+            .runner
+            .run(
+                std::path::Path::new(executable),
+                &arguments,
+                self.timeout,
+                self.max_bytes,
+            )
+            .await?;
+        if output.truncated {
+            return Err(not_verified(
+                "inspect вывод усечён: ownership не может быть подтверждён",
+            ));
+        }
+        if output.status != 0 {
+            return Err(not_verified(format!(
+                "inspect завершился с кодом {}: контейнер не подтверждён",
+                output.status
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        parse_owned_inspect(&stdout, plan, owner, request_key)
+    }
+}
+
+fn is_full_container_id(id: &str) -> bool {
+    id.len() == 64 && id.chars().all(|symbol| symbol.is_ascii_hexdigit())
+}
+
+fn parse_owned_inspect(
+    output: &str,
+    plan: &ActionPlan,
+    owner: &str,
+    request_key: &str,
+) -> Result<InspectedContainer, PortError> {
+    let mut parts = output.splitn(3, '|');
+    let id = parts.next().unwrap_or("").trim();
+    let state = parts.next().unwrap_or("").trim();
+    let labels = parts.next().unwrap_or("").trim();
+    let expected_id = plan
+        .container_id
+        .as_deref()
+        .ok_or_else(|| not_verified("inspect-план без ожидаемого container_id"))?;
+    if !is_full_container_id(id) || id != expected_id {
+        return Err(not_verified(
+            "inspect full container ID не совпадает с durable receipt",
+        ));
+    }
+    if state.is_empty()
+        || state.len() > 32
+        || !state
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || symbol == '-' || symbol == '_')
+    {
+        return Err(not_verified("inspect вернул недопустимое состояние"));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(labels)
+        .map_err(|_| not_verified("inspect labels не являются JSON-объектом"))?;
+    let object = parsed
+        .as_object()
+        .ok_or_else(|| not_verified("inspect labels не являются JSON-объектом"))?;
+    let owner_value = object
+        .get("harnessport.owner")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| not_verified("inspect не содержит label harnessport.owner"))?;
+    let sandbox_value = object
+        .get("harnessport.sandbox")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| not_verified("inspect не содержит label harnessport.sandbox"))?;
+    if owner_value != owner || sandbox_value != request_key {
+        return Err(not_verified(
+            "inspect labels ownership не совпадают с durable ownership",
+        ));
+    }
+    Ok(InspectedContainer {
+        container_id: id.to_string(),
+        state: state.to_string(),
+    })
 }
 
 fn not_verified(message: impl Into<String>) -> PortError {
@@ -1556,6 +1709,14 @@ fn is_safe_container_id(id: &str) -> bool {
         && id
             .chars()
             .all(|symbol| symbol.is_ascii_alphanumeric() || matches!(symbol, '-' | '_' | '.'))
+}
+
+fn is_safe_entrypoint(value: &str) -> bool {
+    value.starts_with('/')
+        && value.len() <= 256
+        && !value
+            .chars()
+            .any(|symbol| symbol.is_control() || symbol.is_whitespace())
 }
 
 fn validate_create_tail(argv: &[String]) -> Result<(), PortError> {
@@ -1606,6 +1767,13 @@ fn validate_create_tail(argv: &[String]) -> Result<(), PortError> {
             }
             "--read-only" => {
                 index += 1;
+            }
+            "--entrypoint" => {
+                let value = next(1)?;
+                if !is_safe_entrypoint(value) {
+                    return Err(not_verified("create-план: недопустимый entrypoint"));
+                }
+                index += 2;
             }
             other if other.starts_with('-') => {
                 // Любой global selector (-H/--host/--context/--url/--connection/...)
@@ -1674,9 +1842,10 @@ pub fn validate_certified_plan(
         PlanAction::Start => "start",
         PlanAction::Stop => "stop",
         PlanAction::Remove => "rm",
-        _ => {
+        PlanAction::Inspect => "inspect",
+        PlanAction::Probe => {
             return Err(not_verified(
-                "сертифицированный executor поддерживает только create/start/stop/remove",
+                "сертифицированный executor не исполняет probe",
             ));
         }
     };
@@ -1703,9 +1872,40 @@ pub fn validate_certified_plan(
                 ));
             }
         }
-        PlanAction::Inspect | PlanAction::Probe => {
+        PlanAction::Inspect => {
+            let Some(container_id) = plan.container_id.as_deref() else {
+                return Err(not_verified("inspect-план без container_id"));
+            };
+            if !is_safe_container_id(container_id) {
+                return Err(not_verified("container_id inspect-плана небезопасен"));
+            }
+            let expected = [
+                plan.argv.get(3).map(String::as_str),
+                plan.argv.get(4).map(String::as_str),
+                plan.argv.get(5).map(String::as_str),
+                plan.argv.get(6).map(String::as_str),
+                plan.argv.get(7).map(String::as_str),
+                plan.argv.get(8).map(String::as_str),
+            ];
+            if expected
+                != [
+                    Some("inspect"),
+                    Some("--type"),
+                    Some("container"),
+                    Some("--format"),
+                    Some(CONTAINER_INSPECT_FORMAT),
+                    Some(container_id),
+                ]
+                || plan.argv.len() != 9
+            {
+                return Err(not_verified(
+                    "inspect-план обязан быть [exe, flag, endpoint, inspect, --type, container, --format, format, id]",
+                ));
+            }
+        }
+        PlanAction::Probe => {
             return Err(not_verified(
-                "сертифицированный executor не исполняет inspect/probe",
+                "сертифицированный executor не исполняет probe",
             ));
         }
     }
@@ -1823,8 +2023,35 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for CertifiedRuntimeE
     async fn execute(&self, plan: &ActionPlan) -> Result<ActionOutcome, PortError> {
         validate_certified_plan(plan, self.runtime, &self.endpoint)?;
         self.verify_daemon().await?;
-        OperatorExecutor::new(self.runner.clone())
+        let outcome = OperatorExecutor::new(self.runner.clone())
             .execute(plan)
+            .await?;
+        if plan.action == PlanAction::Create {
+            let Some(id) = outcome.container_id.as_deref() else {
+                return Err(not_verified(
+                    "runtime не вернул full container ID при create",
+                ));
+            };
+            if !is_full_container_id(id) {
+                return Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "runtime вернул не full container ID при create",
+                ));
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn inspect_owned(
+        &self,
+        plan: &ActionPlan,
+        owner: &str,
+        request_key: &str,
+    ) -> Result<InspectedContainer, PortError> {
+        validate_certified_plan(plan, self.runtime, &self.endpoint)?;
+        self.verify_daemon().await?;
+        OperatorExecutor::new(self.runner.clone())
+            .inspect_owned(plan, owner, request_key)
             .await
     }
 }
@@ -1833,6 +2060,9 @@ impl<R: CommandRunner + Clone + 'static> ContainerExecutor for CertifiedRuntimeE
 mod certified_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    const TEST_CTR: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_CTR_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     #[derive(Clone)]
     struct CertRunner {
@@ -1902,7 +2132,7 @@ mod certified_tests {
             }
             Ok(CommandOutput {
                 status: 0,
-                stdout: b"ctr1\n".to_vec(),
+                stdout: format!("{TEST_CTR}\n").into_bytes(),
                 truncated: false,
             })
         }
@@ -2006,7 +2236,7 @@ mod certified_tests {
             ))
             .await
             .expect("ok");
-        assert_eq!(outcome.container_id.as_deref(), Some("ctr1"));
+        assert_eq!(outcome.container_id.as_deref(), Some(TEST_CTR));
         let calls = runner.calls.lock().expect("calls");
         assert_eq!(calls.len(), 2, "info + create: {calls:?}");
         assert!(calls[0].iter().any(|value| value == "info"));
@@ -2058,7 +2288,7 @@ mod certified_tests {
 
         // Корректные start/stop/remove проходят план и identity.
         for action in [PlanAction::Start, PlanAction::Stop, PlanAction::Remove] {
-            let plan = lifecycle_plan(RuntimeKind::Docker, endpoint, action, "ctr1");
+            let plan = lifecycle_plan(RuntimeKind::Docker, endpoint, action, TEST_CTR);
             executor.execute(&plan).await.expect("valid lifecycle");
         }
         let valid_calls = runner.calls.lock().expect("calls").len();
@@ -2099,12 +2329,14 @@ mod certified_tests {
             .expect("image");
         unpinned.argv[image_pos] = "alpine:latest".to_string();
         let mut create_with_id = base.clone();
-        create_with_id.container_id = Some("ctr1".to_string());
-        let mut wrong_id = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, "ctr1");
-        wrong_id.argv[4] = "ctr2".to_string();
-        let mut extra_arg = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Stop, "ctr1");
+        create_with_id.container_id = Some(TEST_CTR.to_string());
+        let mut wrong_id =
+            lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, TEST_CTR);
+        wrong_id.argv[4] = TEST_CTR_2.to_string();
+        let mut extra_arg =
+            lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Stop, TEST_CTR);
         extra_arg.argv.push("--privileged".to_string());
-        let mut probe = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, "ctr1");
+        let mut probe = lifecycle_plan(RuntimeKind::Docker, endpoint, PlanAction::Start, TEST_CTR);
         probe.action = PlanAction::Probe;
 
         for bad in [
@@ -2151,7 +2383,7 @@ mod certified_tests {
             .execute(&plan)
             .await
             .expect("workload plan accepted");
-        assert_eq!(outcome.container_id.as_deref(), Some("ctr1"));
+        assert_eq!(outcome.container_id.as_deref(), Some(TEST_CTR));
         let calls = runner.calls.lock().expect("calls");
         assert_eq!(calls.len(), 2, "info + create");
         assert!(calls[1].iter().any(|value| value == "tcp://workload-arg"));
@@ -2382,17 +2614,17 @@ mod certified_tests {
             .execute(&create_plan(RuntimeKind::Podman, endpoint, &[]))
             .await
             .expect("podman create fixture");
-        assert_eq!(created.container_id.as_deref(), Some("ctr1"));
+        assert_eq!(created.container_id.as_deref(), Some(TEST_CTR));
         let stopped = executor
             .execute(&lifecycle_plan(
                 RuntimeKind::Podman,
                 endpoint,
                 PlanAction::Stop,
-                "ctr1",
+                TEST_CTR,
             ))
             .await
             .expect("podman stop fixture");
-        assert_eq!(stopped.container_id.as_deref(), Some("ctr1"));
+        assert_eq!(stopped.container_id.as_deref(), Some(TEST_CTR));
 
         let calls = runner.calls.lock().expect("calls").clone();
         assert_eq!(calls.len(), 4, "info, create, info, stop: {calls:?}");
@@ -2432,5 +2664,222 @@ mod certified_tests {
             negative_runner.calls.lock().expect("calls").is_empty(),
             "ни одного вызова runtime, включая info"
         );
+    }
+
+    #[derive(Clone)]
+    struct InspectRunner {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+        info: Arc<Mutex<String>>,
+        inspect_output: Arc<Mutex<String>>,
+        create_output: Arc<Mutex<String>>,
+    }
+
+    impl InspectRunner {
+        fn new(info: &str, inspect_output: &str, create_output: &str) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                info: Arc::new(Mutex::new(info.to_string())),
+                inspect_output: Arc::new(Mutex::new(inspect_output.to_string())),
+                create_output: Arc::new(Mutex::new(create_output.to_string())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandRunner for InspectRunner {
+        async fn run(
+            &self,
+            _executable: &std::path::Path,
+            argv: &[OsString],
+            _timeout: Duration,
+            _max_bytes: usize,
+        ) -> Result<CommandOutput, PortError> {
+            let values: Vec<String> = argv
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            self.calls.lock().expect("calls").push(values.clone());
+            let stdout = if values.iter().any(|value| value == "info") {
+                self.info.lock().expect("info").clone()
+            } else if values.iter().any(|value| value == "inspect") {
+                self.inspect_output.lock().expect("inspect").clone()
+            } else {
+                self.create_output.lock().expect("create").clone()
+            };
+            Ok(CommandOutput {
+                status: 0,
+                stdout: stdout.into_bytes(),
+                truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn execution_profile_entrypoint_is_validated_and_emitted_before_image() {
+        let mut profile = ExecutionProfile::basic(pinned_image());
+        profile.entrypoint = Some("/usr/bin/env".to_string());
+        profile
+            .validate_with_runtime_sockets(&MountPolicy::default(), &[])
+            .expect("valid absolute entrypoint");
+        let argv = sandbox_create_argv(RuntimeKind::Docker, &profile, "n", "req-entrypoint");
+        let position = argv
+            .iter()
+            .position(|value| value == "--entrypoint")
+            .expect("--entrypoint");
+        assert_eq!(
+            argv.get(position + 1).map(String::as_str),
+            Some("/usr/bin/env")
+        );
+        let image = argv
+            .iter()
+            .position(|value| value.contains("@sha256:"))
+            .expect("image");
+        assert!(position < image, "entrypoint must precede image");
+        for invalid in ["relative/bin", "/bin/true extra", "/bin/\u{0}true", ""] {
+            let mut bad = ExecutionProfile::basic(pinned_image());
+            bad.entrypoint = Some(invalid.to_string());
+            assert_eq!(
+                bad.validate_with_runtime_sockets(&MountPolicy::default(), &[])
+                    .expect_err("bad entrypoint")
+                    .code,
+                ErrorCode::InvalidInput,
+                "{invalid:?}"
+            );
+        }
+        let mut too_long = ExecutionProfile::basic(pinned_image());
+        too_long.entrypoint = Some(format!("/{}", "a".repeat(256)));
+        assert_eq!(
+            too_long
+                .validate_with_runtime_sockets(&MountPolicy::default(), &[])
+                .expect_err("too long entrypoint")
+                .code,
+            ErrorCode::InvalidInput
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_owned_requires_full_matching_id_and_owned_labels() {
+        let endpoint = "unix:///var/run/docker.sock";
+        let labels = r#"{"harnessport.owner":"core","harnessport.sandbox":"req-inspect"}"#;
+        let good = format!("{TEST_CTR}|running|{labels}\n");
+        let runner = InspectRunner::new("daemon-1\n", &good, &format!("{TEST_CTR}\n"));
+        let operator = OperatorExecutor::new(runner.clone());
+        let plan = container_inspect_plan(RuntimeKind::Docker, TEST_CTR);
+        let inspected = operator
+            .inspect_owned(&plan, "core", "req-inspect")
+            .await
+            .expect("matching owned inspect");
+        assert_eq!(inspected.container_id, TEST_CTR);
+        assert_eq!(inspected.state, "running");
+        {
+            let calls = runner.calls.lock().expect("calls");
+            assert_eq!(calls.len(), 1, "one container-only inspect: {calls:?}");
+            assert_eq!(
+                calls[0],
+                vec![
+                    "inspect".to_string(),
+                    "--type".to_string(),
+                    "container".to_string(),
+                    "--format".to_string(),
+                    CONTAINER_INSPECT_FORMAT.to_string(),
+                    TEST_CTR.to_string(),
+                ],
+                "raw inspect/env/mount data must not be requested"
+            );
+        }
+
+        // Same owner/sandbox labels but a different full ID must be rejected.
+        *runner.inspect_output.lock().expect("inspect") =
+            format!("{TEST_CTR_2}|running|{labels}\n");
+        let wrong_id = operator
+            .inspect_owned(&plan, "core", "req-inspect")
+            .await
+            .expect_err("matching labels are not ownership proof");
+        assert_eq!(wrong_id.code, ErrorCode::NotVerified);
+        assert!(
+            wrong_id.message.contains("full container ID"),
+            "{wrong_id:?}"
+        );
+
+        for (output, reason) in [
+            (
+                format!(
+                    "{TEST_CTR}|running|{{\"harnessport.owner\":\"other\",\"harnessport.sandbox\":\"req-inspect\"}}\n"
+                ),
+                "wrong owner",
+            ),
+            (
+                format!(
+                    "{TEST_CTR}|running|{{\"harnessport.owner\":\"core\",\"harnessport.sandbox\":\"req-other\"}}\n"
+                ),
+                "wrong request key",
+            ),
+            (format!("ctr1|running|{labels}\n"), "short id"),
+            (format!("{TEST_CTR}|running|not-json\n"), "malformed labels"),
+            (
+                format!("{TEST_CTR}|running|{{\"harnessport.owner\":\"core\"}}\n"),
+                "missing sandbox label",
+            ),
+        ] {
+            *runner.inspect_output.lock().expect("inspect") = output;
+            let error = operator
+                .inspect_owned(&plan, "core", "req-inspect")
+                .await
+                .expect_err(reason);
+            assert_eq!(error.code, ErrorCode::NotVerified, "{reason}: {error:?}");
+        }
+
+        // Certified path performs pinned-daemon check, then the same bounded
+        // container-only inspect; mismatch cannot dispatch stop/remove.
+        *runner.inspect_output.lock().expect("inspect") =
+            format!("{TEST_CTR_2}|running|{labels}\n");
+        let certified = CertifiedRuntimeExecutor::new(
+            runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("certified executor");
+        let mut bound = container_inspect_plan(RuntimeKind::Docker, TEST_CTR);
+        bound.argv.insert(1, endpoint.to_string());
+        bound.argv.insert(1, "-H".to_string());
+        let before = runner.calls.lock().expect("calls").len();
+        let mismatch = certified
+            .inspect_owned(&bound, "core", "req-inspect")
+            .await
+            .expect_err("certified mismatch");
+        assert_eq!(mismatch.code, ErrorCode::NotVerified);
+        let calls = runner.calls.lock().expect("calls");
+        let new_calls = &calls[before..];
+        assert_eq!(new_calls.len(), 2, "info + inspect only: {new_calls:?}");
+        assert!(new_calls[0].iter().any(|value| value == "info"));
+        assert!(new_calls[1].iter().any(|value| value == "inspect"));
+        assert!(
+            !new_calls
+                .iter()
+                .flatten()
+                .any(|value| matches!(value.as_str(), "stop" | "rm" | "exec")),
+            "no mutation/dispatch on inspect mismatch: {new_calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn certified_executor_requires_full_id_create_receipt() {
+        let endpoint = "unix:///var/run/docker.sock";
+        let runner = InspectRunner::new("daemon-1\n", "unused", "ctr1\n");
+        let executor = CertifiedRuntimeExecutor::new(
+            runner.clone(),
+            RuntimeKind::Docker,
+            endpoint,
+            "daemon-1",
+        )
+        .expect("certified executor");
+        let error = executor
+            .execute(&create_plan(RuntimeKind::Docker, endpoint, &[]))
+            .await
+            .expect_err("short create id must be rejected");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        let calls = runner.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2, "info + create were attempted: {calls:?}");
     }
 }
