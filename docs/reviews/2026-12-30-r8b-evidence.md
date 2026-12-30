@@ -68,7 +68,7 @@ started.
 |---|---:|---|---|
 | `cargo fmt --all -- --check` | 0 | clean | `fmt-check-final.log` |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | clean | `clippy-workspace-final.log` |
-| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **256 passed, 151 failed, 0 ignored**, 54 suites; all 151 failures are F: drvfs environment blocks (table below); **not a PASS gate** | `full-cargo-test-workspace-2.log` |
+| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **256 passed, 151 failed, 0 ignored**, 54 suites; all 151 failures diagnostically attributed to F: drvfs environment blocks (table and per-test diagnostics below); **not a PASS gate** | `full-cargo-test-workspace-2.log` |
 | `node --test adapters/*/test/*.test.mjs tools/scan-secrets.test.mjs` | 1 | **83 passed, 1 failed, 0 skipped**; failure `PATH resolver skips directory and non-executable entries` because F: drvfs does not enforce executable bits (input `hp-dsh-noexec-*/dsh` was treated as executable) | `node-tests.log` |
 | `node daemon/test/catalog.mjs` | 0 | **8/8** | `node-catalog.log` |
 | `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | **183 of 284 enumerated files scanned: 180 UTF-8 text + 3 PNG OCR; 101 skipped (100 other, including `.rs`/`.toml` and new `tests/dispatch.rs`, + 1 NUL-skipped `rollback.log`); no token/key-pattern matches in scanned content only** | `ocr-tracked.log` |
@@ -85,7 +85,7 @@ started.
 | core tests `local_api` | 6 / 24 | 0700 state dir rejected |
 | core tests `r7_api` | 0 / 22 | 0700 state dir rejected |
 | core tests `r8a_api` | 0 / 40 | 0700 state dir rejected |
-| core tests `remote` | 0 / 10 | R8b config file `0777` rejected fail-closed |
+| core tests `remote` | 0 / 10 | 1 state-dir 0700 check; 9 R8b config file `0777` rejected fail-closed |
 | mock-adapter `dsh_watch_events` | 0 / 1 | 0700 state dir/core start rejected |
 | mock-adapter `ipc_contract` | 21 / 10 | 0700 state dir/core start rejected |
 | connector tests `connector` | 0 / 4 | connector config `0777` rejected before handshake (empty JSON response) |
@@ -93,13 +93,33 @@ started.
 | harnessportd `doctor` | 2 / 12 | 0700 state dir/daemon start rejected |
 | harnessportd `r7_daemon` | 0 / 2 | daemon start 0700 state dir rejected |
 | harnessportd `r8a_daemon` | 0 / 4 | daemon start 0700 state dir rejected |
-| harnessportd `r8b_daemon` | 0 / 3 | daemon/R8b config mode check rejected |
-| harnessportd `watch_startup` | 0 / 3 | daemon cannot start/notify address |
+| harnessportd `r8b_daemon` | 0 / 3 | daemon state dir 0700 rejected |
+| harnessportd `watch_startup` | 0 / 3 | state dir 0700 rejected at daemon start (client sees `Disconnected`) |
 | all other 39 suites | pass | — |
 
 No semantic assertion failure other than the expected mode-code displacement
 (existing `InvalidInput`/`IdentityMismatch` expectations now hit
 `PermissionRequired` first) was observed in these F: failures.
+
+**Diagnostic attribution of all 151 failures (not inferred from suite counts):**
+`failure-diagnostics.log` parses the 151 `test ... FAILED` lines and matches
+all 151 to their corresponding 151 `---- <name> stdout ----` panic blocks
+(sequence match per suite), yielding: **128** explicit 0700 state-dir checks
+(`небезопасные права каталога состояния / нужен доступ только владельцу`),
+**13** explicit mode permission errors (`не должен быть group/world-writable`),
+**1** explicit unix-socket `EOPNOTSUPP`, **2** mode-code assertion displacement
+(`PermissionRequired` vs `InvalidInput`/`IdentityMismatch`), **4** connector
+tests whose captured panic is `json response: EOF` because the test fixture
+suppresses child stderr, and **3** `watch_startup` tests whose captured panic
+is `daemon не сообщил адрес: Disconnected` because the daemon's stderr is piped
+but unread. The last two groups are indirect in the test output; both are
+resolved by direct reproduction on the exact fixture artifacts from that run
+(`diagnostic-repros.log`): all 4 connector configs have mode `777` and the
+shipped binary exits 1 with `remote config не должен быть group/world-writable`;
+all 3 watch state dirs have mode `777` and `harnessportd` exits 1 with
+`небезопасные права каталога состояния: нужен доступ только владельцу (0700)`.
+These attributions sum to 128 + 13 + 1 + 2 + 4 + 3 = **151**; the confirmed
+gate result remains **256 passed, 151 failed, 0 ignored** (not a PASS).
 
 ### Focused rework suites
 
