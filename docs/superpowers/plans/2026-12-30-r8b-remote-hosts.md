@@ -678,6 +678,33 @@ tools/scan-secrets.test.mjs`, `node daemon/test/catalog.mjs`, `node
 tools/scan-secrets.mjs --ocr` на tracked-tree archive (`git archive HEAD`).
 В отчёте фиксировать SHA, версии, exit codes, totals и пути логов.
 
+### 12.3. Операционные ограничения implementation PR
+
+- Работать и хранить исходники/логи/артефакты только на `F:`; временные
+  hermetic-файлы — только в разрешённых F:-каталогах; пользовательские
+  данные/состояние не трогать.
+- Сохранить `.gitignore` (включая локальное `.dsh-worktrees/`), stash, hooks,
+  существующие worktrees, native configs/credentials/data и живых агентов.
+- Не устанавливать/обновлять системные пакеты и инструменты; не запускать
+  QEMU/KVM, новые WSL-дистрибутивы/эксперименты, реальные SSH/сетевые
+  подключения, сканирование LAN/Internet, открытие портов, Docker/Podman
+  действия или изменения `C:`; не использовать платные CI/inference.
+- Не удалять существующие ветки/файлы/рабочие каталоги, не делать force-push и
+  merge без отдельного разрешения. Push/оформление PR — только после
+  локальных gates и отчёта; merge — отдельное решение владельца.
+- Перед PR зафиксировать `git status`/diff и убедиться, что R8b-исходники не
+  затрагивают локальные незакоммиченные данные; cleanup временных файлов —
+  только после показа списка и явного подтверждения.
+
+### 12.4. Definition of done для implementation PR
+
+Все группы §12.1 проходят на exact implementation HEAD; логи и версии
+зафиксированы на F:; добавлены docs/evidence и отчёт; локальные R7/R8a/
+standalone регрессии зелёные; remote-specific функции работают только при
+явном `--r8b-config`; реальные SSH/Docker/Podman/Windows/macOS честно
+помечены `BLOCKED / NOT VERIFIED`; R8a Issue #18 OPEN и R9 не начат.
+Реализация не мержится без отдельного разрешения владельца.
+
 **BLOCKED / NOT VERIFIED до отдельного разрешения:** реальное SSH-подключение
 к любому хосту, установка/запуск remote connector, реальные remote
 Docker/Podman inventory/observe attach, реальные remote Engine Adapters/Task
