@@ -72,6 +72,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let mut watch_engine: Option<String> = None;
     let mut r7_config: Option<PathBuf> = None;
     let mut r8a_config: Option<PathBuf> = None;
+    let mut r8b_config: Option<PathBuf> = None;
     let mut arguments = std::iter::once(first)
         .chain(rest)
         .filter(|item| !item.is_empty());
@@ -118,6 +119,15 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                 })?;
                 r8a_config = Some(PathBuf::from(value));
             }
+            "--r8b-config" => {
+                let value = arguments.next().ok_or_else(|| {
+                    PortError::new(
+                        harnessport_protocol::errors::ErrorCode::EngineError,
+                        "--r8b-config требует путь",
+                    )
+                })?;
+                r8b_config = Some(PathBuf::from(value));
+            }
             "--watch-manifest" => {
                 let value = arguments.next().ok_or_else(|| {
                     PortError::new(
@@ -159,7 +169,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                     "harnessportd --bind 127.0.0.1:41801 --state <каталог> \
                      [--watch-manifest <manifest.json> --watch-environment <env> \
                      --watch-installation <id> [--watch-engine dsh]] \
-                     [--r7-config <operator.json>]"
+                     [--r7-config <operator.json>] [--r8b-config <operator.json>]"
                 );
                 return Ok(());
             }
@@ -179,9 +189,22 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         None => harnessport_core::auth::CoreAuth::default_state_dir()?,
     };
     let state = CoreState::new(&state_dir)?;
+    let has_r7 = r7_config.is_some();
+    let has_r8b = r8b_config.is_some();
     if let Some(path) = r7_config {
         load_r7_config(&state, &path).await?;
         state.recover_r7_tasks_at_startup()?;
+    }
+    if let Some(path) = r8b_config {
+        // Strict validation happens before any SSH spawn. Empty config means
+        // all R8b operations are denied.
+        let config = harnessport_core::remote::load_r8b_config(&path)?;
+        state.set_r8b_config(config);
+    }
+    if has_r7 || has_r8b {
+        // Explicit auto_connect hosts only; offline hosts are simply skipped
+        // by R7 discovery.
+        state.start_r8b_auto_connect().await;
         state.discover_r7().await?;
     }
     match (watch_manifest, watch_environment, watch_installation) {

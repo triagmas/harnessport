@@ -107,6 +107,7 @@ fn kind_tag(kind: EnvironmentKind) -> &'static str {
         EnvironmentKind::Host => "host",
         EnvironmentKind::WslDistro => "wsl",
         EnvironmentKind::Container => "container",
+        EnvironmentKind::RemoteHost => "remote_host",
     }
 }
 

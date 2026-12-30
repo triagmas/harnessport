@@ -21,6 +21,11 @@
           "const": "container",
           "description": "Локальный контейнер.",
           "type": "string"
+        },
+        {
+          "const": "remote_host",
+          "description": "Удалённый хост R8b (additive; legacy discovery его не отдаёт).",
+          "type": "string"
         }
       ]
     },

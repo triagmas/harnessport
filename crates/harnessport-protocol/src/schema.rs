@@ -64,6 +64,18 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
         "event-payload",
         to_value(schemars::schema_for!(crate::events::EventPayload)),
     );
+    result.insert(
+        "remote-host-status",
+        to_value(schemars::schema_for!(crate::remote::RemoteHostStatus)),
+    );
+    result.insert(
+        "remote-capabilities",
+        to_value(schemars::schema_for!(crate::remote::RemoteCapabilities)),
+    );
+    result.insert(
+        "remote-event",
+        to_value(schemars::schema_for!(crate::remote::RemoteEvent)),
+    );
     let mut manifest = to_value(schemars::schema_for!(crate::ipc::PluginManifest));
     // Runtime требует engine у EngineAdapter: схема выражает то же условие,
     // чтобы контракт и validate() не расходились.

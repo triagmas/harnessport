@@ -415,6 +415,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harnessport-adapter-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harnessport-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "harnessport-connector"
 version = "0.1.0"
 dependencies = [
@@ -432,6 +442,7 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.3.4",
+ "harnessport-adapter-host",
  "harnessport-environments",
  "harnessport-protocol",
  "harnessport-registry",
@@ -492,6 +503,21 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "harnessport-remote-connector"
+version = "0.1.0"
+dependencies = [
+ "harnessport-adapter-host",
+ "harnessport-environments",
+ "harnessport-protocol",
+ "harnessport-runtimes",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

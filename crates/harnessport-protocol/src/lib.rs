@@ -8,5 +8,6 @@ pub mod errors;
 pub mod events;
 pub mod identity;
 pub mod ipc;
+pub mod remote;
 pub mod schema;
 pub mod task;

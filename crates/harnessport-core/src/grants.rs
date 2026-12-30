@@ -164,6 +164,16 @@ impl GrantStore {
                 && grant.scope.covers(requested)
         })
     }
+
+    /// Test-only: expires every granted permission without changing config
+    /// generation, so tests can deterministically exercise expiry during an
+    /// awaited remote call instead of sleeping on wall-clock TTLs.
+    #[cfg(test)]
+    pub(crate) fn expire_all_for_test(&mut self) {
+        for grant in &mut self.grants {
+            grant.expires_at = SystemTime::UNIX_EPOCH;
+        }
+    }
 }
 
 impl From<Vec<Grant>> for GrantStore {

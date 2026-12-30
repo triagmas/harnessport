@@ -1,18 +1,17 @@
-# R8b — Remote hosts and containers: implementation plan (PROPOSED)
+# R8b — Remote hosts and containers: implementation plan (APPROVED)
 
-> **Статус: PROPOSED, исходники R8b не изменялись.** Это единый
-> implementation plan для Issue #23. Он не является разрешением на код,
-> установку, реальные SSH/сетевые подключения, запуск контейнеров или merge.
-> После отдельного явного принятия плана владельцем выполняется **один**
-> grouped implementation PR; R9/UI, новые движки и переделка принятых фаз вне
-> scope. R8b не закрывает обязательный runtime gate R8a (Issue #18 остаётся
-> OPEN) и не блокирует локальную v2.
+> **Статус: APPROVED 2026-12-30 (Issue #23, approval comment `8210040791`);
+> grouped implementation PR открыт на review, не merged.** Это единый
+> implementation plan для Issue #23. Он не является разрешением на merge,
+> установку, реальные SSH/сетевые подключения, запуск удалённых контейнеров,
+> изменения системных настроек или R9/UI; после реализации и review merge
+> требует отдельного решения владельца. R8b не закрывает обязательный
+> runtime gate R8a (Issue #18 остаётся OPEN) и не блокирует локальную v2.
 >
 > База: `master` `cd2cb332cb8c9bcd0a3e631e702b275a89049e86` (PR #22 squash,
 > limited fixture/source acceptance). Связанные документы:
 > [SPEC.md](../../../SPEC.md), [ROADMAP.md](../../../ROADMAP.md),
-> [AGENTS.md](../../../AGENTS.md), ADR-0001/0002/0003. Issue:
-> <https://github.com/triagmas/harnessport/issues/23>.
+> [AGENTS.md](../../../AGENTS.md), ADR-0001/0002/0003, Issue #23.
 
 ## 1. Цель и границы
 
@@ -750,9 +749,11 @@ read-only inventory + observe, без native/user data, с cleanup/rollback и
   (at-most-once: без повторной отправки); его журнал сохраняется. R8a native
   gate/Issue #18 и R9 откатом не закрываются/не запускаются.
 
-## 15. Решение владельца (запрос на принятие)
+## 15. Решение владельца (запрос на принятие — исторический раздел)
 
-Статус плана — **PROPOSED**. Прошу явно выбрать один вариант:
+> План принят владельцем 2026-12-30 (Issue #23, comment `8210040791`); раздел сохранён как история запроса.
+
+Статус плана на момент запроса — **PROPOSED**. Прошу явно выбрать один вариант:
 
 1. **Принять план как есть** и разрешить после этого один grouped
    implementation PR по §11 с hermetic gates §12 (без реального SSH/сети/

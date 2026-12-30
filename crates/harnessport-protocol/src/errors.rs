@@ -42,6 +42,14 @@ pub enum ErrorCode {
     NotVerified,
     /// Действие требует отдельного явного согласования владельца.
     ApprovalRequired,
+    /// Удалённый peer не совпал с закреплённой identity.
+    IdentityMismatch,
+    /// Удалённый хост/транспорт недоступен.
+    RemoteUnavailable,
+    /// Durable журнал удалённого connector отсутствует или повреждён.
+    JournalUnavailable,
+    /// Удалённая операция не поддержана в R8b (например cancel).
+    RemoteUnsupported,
 }
 
 /// Ошибка с машинным кодом и человекочитаемым сообщением.

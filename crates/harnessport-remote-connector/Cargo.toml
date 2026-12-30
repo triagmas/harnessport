@@ -1,0 +1,23 @@
+[package]
+name = "harnessport-remote-connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Transient stdio remote connector for R8b pinned SSH sessions"
+
+[[bin]]
+name = "harnessport-remote-connector"
+path = "src/main.rs"
+
+[dependencies]
+harnessport-protocol = { path = "../harnessport-protocol" }
+harnessport-adapter-host = { path = "../harnessport-adapter-host" }
+harnessport-environments = { path = "../harnessport-environments" }
+harnessport-runtimes = { path = "../harnessport-runtimes" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+sha2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

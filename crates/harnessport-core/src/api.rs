@@ -11,6 +11,7 @@ use crate::ports::plugin::PluginPort;
 use crate::r7;
 use crate::r8a;
 use crate::registry::Registry;
+use crate::remote;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -79,6 +80,8 @@ pub struct CoreState {
     pub(crate) r8a: Arc<Mutex<r8a::R8aState>>,
     /// R8a operator configuration.
     pub(crate) r8a_config: Arc<Mutex<r8a::R8aConfig>>,
+    /// R8b remote host manager (config, sessions, durable metadata).
+    pub(crate) r8b: Arc<remote::R8bManager>,
     /// Test-only барьер на границе create (детерминированная гонка).
     #[cfg(test)]
     pub(crate) r8a_create_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
@@ -418,6 +421,7 @@ impl CoreState {
             state_dir: Arc::new(state_dir.to_path_buf()),
             r8a: Arc::new(Mutex::new(r8a::R8aState::load(state_dir)?)),
             r8a_config: Arc::new(Mutex::new(r8a::R8aConfig::default())),
+            r8b: Arc::new(remote::R8bManager::new(state_dir)?),
             #[cfg(test)]
             r8a_create_barrier: Arc::new(Mutex::new(None)),
         })
@@ -634,19 +638,18 @@ impl CoreState {
     }
 
     pub(crate) fn r7_grant_allows(&self, permission: &str, scope: &GrantScope) -> bool {
-        self.r7_config.lock().expect("r7 config").grants.allows(
-            permission,
-            scope,
-            std::time::SystemTime::now(),
-        )
+        let now = std::time::SystemTime::now();
+        let config = self.r7_config.lock().expect("r7 config");
+        config.grants.allows(permission, scope, now)
+            || config.remote_grants.allows(permission, scope, now)
     }
 
     pub(crate) fn r7_binding_for(&self, session: &SessionRef) -> Option<WatchBinding> {
-        self.r7_config
-            .lock()
-            .expect("r7 config")
+        let config = self.r7_config.lock().expect("r7 config");
+        config
             .bindings
             .iter()
+            .chain(config.remote_bindings.iter())
             .find(|binding| {
                 binding.environment_id == session.installation.environment_id
                     && binding.installation_id == session.installation.installation_id
@@ -717,6 +720,7 @@ pub fn build_router(state: CoreState) -> Router {
         )
         .merge(r7::router())
         .merge(r8a::routes())
+        .merge(remote::routes())
         .with_state(state)
 }
 
@@ -821,7 +825,11 @@ async fn capabilities(State(state): State<CoreState>, headers: HeaderMap) -> Res
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    Json(json!({ "items": state.capabilities })).into_response()
+    Json(json!({
+        "items": state.capabilities,
+        "r8b": harnessport_protocol::remote::RemoteCapabilities::default()
+    }))
+    .into_response()
 }
 
 async fn sessions(

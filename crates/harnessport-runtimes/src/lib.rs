@@ -159,6 +159,12 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
         }
     }
 
+    /// Явный абсолютный путь к CLI (используется remote connector allowlist).
+    pub fn with_executable(mut self, executable: PathBuf) -> Self {
+        self.executable = executable;
+        self
+    }
+
     async fn call(&self, argv: &[&str]) -> Result<CommandOutput, PortError> {
         let argv: Vec<OsString> = argv.iter().map(OsString::from).collect();
         self.runner

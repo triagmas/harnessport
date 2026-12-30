@@ -109,6 +109,9 @@ pub enum EnvironmentKind {
     /// Локальный контейнер.
     #[serde(rename = "container")]
     Container,
+    /// Удалённый хост R8b (additive; legacy discovery его не отдаёт).
+    #[serde(rename = "remote_host")]
+    RemoteHost,
 }
 
 /// Состояние окружения.

@@ -82,6 +82,26 @@
           "const": "APPROVAL_REQUIRED",
           "description": "Действие требует отдельного явного согласования владельца.",
           "type": "string"
+        },
+        {
+          "const": "IDENTITY_MISMATCH",
+          "description": "Удалённый peer не совпал с закреплённой identity.",
+          "type": "string"
+        },
+        {
+          "const": "REMOTE_UNAVAILABLE",
+          "description": "Удалённый хост/транспорт недоступен.",
+          "type": "string"
+        },
+        {
+          "const": "JOURNAL_UNAVAILABLE",
+          "description": "Durable журнал удалённого connector отсутствует или повреждён.",
+          "type": "string"
+        },
+        {
+          "const": "REMOTE_UNSUPPORTED",
+          "description": "Удалённая операция не поддержана в R8b (например cancel).",
+          "type": "string"
         }
       ]
     },

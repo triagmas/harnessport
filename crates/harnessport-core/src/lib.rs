@@ -10,6 +10,8 @@ pub mod ports;
 pub mod r7;
 pub mod r8a;
 pub mod registry;
+pub mod remote;
+pub mod remote_adapter;
 #[cfg(unix)]
 pub mod state_dir;
 #[cfg(windows)]
