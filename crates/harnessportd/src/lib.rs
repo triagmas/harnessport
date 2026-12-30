@@ -498,14 +498,16 @@ pub struct R8aGrantFile {
     pub task_id: Option<String>,
 }
 
-const R8A_PERMISSIONS: [&str; 7] = [
+const R8A_PERMISSIONS: [&str; 9] = [
     "container.probe",
     "container.attach",
+    "container.inspect",
     "sandbox.create",
     "sandbox.approve",
     "sandbox.stop",
     "sandbox.remove",
     "sandbox.mount_write",
+    "sandbox.reconcile",
 ];
 
 /// Фактический локальный environment runtime provider (host environment Core):
@@ -675,6 +677,8 @@ pub fn load_r8a_config_for_environment(
         grants,
         runtime_test_mode,
         runtime_sockets,
+        execution_timeout: std::time::Duration::from_secs(120),
+        inspect_timeout: std::time::Duration::from_secs(15),
     })
 }
 

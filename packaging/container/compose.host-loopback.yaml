@@ -1,0 +1,10 @@
+# Explicit opt-in override for R8a scenario A on native Linux or a WSL2 Linux
+# environment where the container shares the host loopback namespace.
+# Docker Desktop for Windows/macOS host networking is NOT VERIFIED and not
+# supported by this override; do not publish a LAN listener.
+# Usage (only after exact owner approval):
+#   docker compose -f packaging/container/compose.yaml \
+#     -f packaging/container/compose.host-loopback.yaml up --build -d
+services:
+  core:
+    network_mode: host

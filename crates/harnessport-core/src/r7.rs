@@ -552,7 +552,7 @@ impl CoreState {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: i64) -> bool {
+pub(crate) fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
     }
@@ -564,7 +564,7 @@ fn pid_alive(pid: i64) -> bool {
 }
 
 #[cfg(unix)]
-fn pid_start(pid: i64) -> Option<i64> {
+pub(crate) fn pid_start(pid: i64) -> Option<i64> {
     if pid <= 0 {
         return None;
     }
@@ -574,7 +574,7 @@ fn pid_start(pid: i64) -> Option<i64> {
 }
 
 #[cfg(windows)]
-fn pid_start(pid: i64) -> Option<i64> {
+pub(crate) fn pid_start(pid: i64) -> Option<i64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -600,7 +600,7 @@ fn pid_start(pid: i64) -> Option<i64> {
 }
 
 #[cfg(windows)]
-fn pid_alive(pid: i64) -> bool {
+pub(crate) fn pid_alive(pid: i64) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
