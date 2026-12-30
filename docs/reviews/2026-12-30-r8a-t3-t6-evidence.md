@@ -143,12 +143,19 @@ until separate owner approval performs the real native smoke/cleanup.
 | `cargo test --workspace` | 0 | **360 passed, 0 failed, 0 ignored**, 45 suites | `cargo-test-workspace.log` |
 | `node --test adapters/*/test/*.test.mjs tools/scan-secrets.test.mjs` | 0 | **84 passed, 0 failed, 0 skipped** | `node-tests.log` |
 | `node daemon/test/catalog.mjs` | 0 | **8/8** | `catalog.log` |
-| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | 262 files: 173 text + 3 PNG OCR + 87 other; no token matches / key patterns | `ocr-tracked.log` |
+| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | 262 unique files; 3 PNG OCR; no token matches / key patterns (scanner categories: 173 text-classified, 3 PNG, 87 reported other; distinct split 173 + 3 + 86 = 262) | `ocr-tracked.log` |
 
   The whole-tree OCR attempt was stopped because it descends untracked nested
   `.dsh-worktrees/*/target`; the authoritative tracked-tree run used
   `git archive HEAD` extracted under `/mnt/f/_tmp/r8a-postmerge-2026-12-30-01/tracked-tree/`
-  (same tracked-tree method as prior evidence).
+  (same tracked-tree method as prior evidence). This exact-merge run (log
+  mtime 2026-12-30 11:47 local) is the source of the figures; later docs-push
+  pre-push scans (264 files) are not. The scanner's summary line
+  `файлов всего: 262; текст: 173; PNG: 3; прочее: 87` sums to 263 because
+  `docs/reviews/2026-12-28-r8a-t3-attempt1/rollback.log` is classified as text
+  but contains NUL, so it is appended to `skipped` without being removed from
+  `textFiles`. Distinct archive split: 173 text-classified (172 scanned as
+  UTF-8 + 1 NUL-skipped), 3 PNG OCR, 86 other = 262 unique files.
 - **Still not verified / blockers unchanged:** real Docker/Podman A/B/C and
   OCI build/run remain **BLOCKED / NOT VERIFIED**; Windows native Rust/Node
   gates were **NOT RUN / BLOCKED**; macOS **NOT VERIFIED**; R8a event stream
