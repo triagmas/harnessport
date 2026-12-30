@@ -1281,7 +1281,16 @@ impl RemoteLauncher for SshLauncher {
 // ---------------------------------------------------------------------------
 
 const STATE_FILE: &str = "r8b-state.json";
+const COMMIT_MARKER_FILE: &str = "r8b-state.commit";
+const STATE_MARKER_VERSION: &str = "r8b-commit/1";
+const DISPATCH_LIMIT: usize = 4096;
 const SEEN_EVENT_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateCommitMarker {
+    version: String,
+    dispatches: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteContainerAttachment {
@@ -1321,8 +1330,27 @@ pub struct DispatchRecord {
     pub status: String,
     pub result: Option<Value>,
     pub error: Option<RemoteError>,
+    /// Exact grant scope captured at claim time. Legacy state without this
+    /// field is never allowed to persist a reconciled terminal result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DispatchClaim {
+    Claimed,
+    Duplicate(Box<DispatchRecord>),
+    Conflict,
+}
+
+struct ReconciledEntry<'a> {
+    dispatch_id: &'a str,
+    fingerprint: &'a str,
+    status: &'a str,
+    result: Option<Value>,
+    error: Option<RemoteError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1349,17 +1377,24 @@ pub struct R8bState {
 impl R8bState {
     pub fn load(directory: &FsPath) -> Result<Self, PortError> {
         let path = directory.join(STATE_FILE);
-        let mut state: Self = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                PortError::new(
-                    ErrorCode::JournalUnavailable,
-                    format!("r8b-state.json повреждён: {error}"),
-                )
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self {
-                version: R8B_PROTOCOL_VERSION.to_string(),
-                ..Self::default()
-            },
+        let marker = read_commit_marker(directory)?;
+        let (mut state, state_file_existed) = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let state = serde_json::from_slice(&bytes).map_err(|error| {
+                    PortError::new(
+                        ErrorCode::JournalUnavailable,
+                        format!("r8b-state.json повреждён: {error}"),
+                    )
+                })?;
+                (state, true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                Self {
+                    version: R8B_PROTOCOL_VERSION.to_string(),
+                    ..Self::default()
+                },
+                false,
+            ),
             Err(error) => {
                 return Err(PortError::new(
                     ErrorCode::JournalUnavailable,
@@ -1373,6 +1408,28 @@ impl R8bState {
                 "r8b-state.json version несовместим",
             ));
         }
+        let had_marker = marker.is_some();
+        if let Some(marker) = marker {
+            // A pending commit marker means the last state rename may not have
+            // been durable. Never serve a terminal result for the listed
+            // dispatch ids until the connector proves it again.
+            if !state_file_existed {
+                return Err(state_error(
+                    "commit marker существует, но r8b-state.json отсутствует",
+                ));
+            }
+            let now = now_rfc3339();
+            for dispatch_id in &marker.dispatches {
+                if let Some(record) = state.dispatches.get_mut(dispatch_id) {
+                    if matches!(record.status.as_str(), "completed" | "failed") {
+                        record.status = "unknown".to_string();
+                        record.result = None;
+                        record.error = None;
+                        record.updated_at = now.clone();
+                    }
+                }
+            }
+        }
         // In-flight attachments are not alive across Core restart.
         for attachment in state.attachments.values_mut() {
             if attachment.detached_at.is_none() {
@@ -1380,6 +1437,9 @@ impl R8bState {
             }
         }
         state.save(directory)?;
+        if had_marker {
+            clear_commit_marker(directory)?;
+        }
         Ok(state)
     }
 
@@ -1393,6 +1453,27 @@ impl R8bState {
         })?;
         atomic_write_state(directory, &path, &bytes)
     }
+
+    /// Persists terminal dispatch outcomes with a prepare marker. The marker is
+    /// written and directory-fsynced before the state rename and removed only
+    /// after the state directory is durable. If the marker removal fails, the
+    /// caller treats the outcome as unproven; a later load downgrades the
+    /// affected terminal records to `unknown` before using them.
+    fn save_terminal(&self, directory: &FsPath, dispatch_ids: &[String]) -> Result<(), PortError> {
+        let mut marker_ids = read_commit_marker(directory)?
+            .map(|marker| marker.dispatches)
+            .unwrap_or_default();
+        for dispatch_id in dispatch_ids {
+            if !marker_ids.contains(dispatch_id) {
+                marker_ids.push(dispatch_id.clone());
+            }
+        }
+        marker_ids.sort();
+        marker_ids.dedup();
+        write_commit_marker(directory, &marker_ids)?;
+        self.save(directory)?;
+        clear_commit_marker(directory)
+    }
 }
 
 static STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1404,16 +1485,94 @@ fn state_error(message: impl std::fmt::Display) -> PortError {
     )
 }
 
+fn labeled_state_error(label: &str, message: impl std::fmt::Display) -> PortError {
+    PortError::new(ErrorCode::JournalUnavailable, format!("{label}: {message}"))
+}
+
+fn commit_marker_path(directory: &FsPath) -> PathBuf {
+    directory.join(COMMIT_MARKER_FILE)
+}
+
+fn read_commit_marker(directory: &FsPath) -> Result<Option<StateCommitMarker>, PortError> {
+    let path = commit_marker_path(directory);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let marker: StateCommitMarker = serde_json::from_slice(&bytes).map_err(|error| {
+                labeled_state_error(COMMIT_MARKER_FILE, format!("повреждён: {error}"))
+            })?;
+            if marker.version != STATE_MARKER_VERSION {
+                return Err(labeled_state_error(
+                    COMMIT_MARKER_FILE,
+                    "version несовместим",
+                ));
+            }
+            Ok(Some(marker))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(labeled_state_error(COMMIT_MARKER_FILE, error)),
+    }
+}
+
+fn write_commit_marker(directory: &FsPath, dispatch_ids: &[String]) -> Result<(), PortError> {
+    let marker = StateCommitMarker {
+        version: STATE_MARKER_VERSION.to_string(),
+        dispatches: dispatch_ids.to_vec(),
+    };
+    let bytes = serde_json::to_vec(&marker)
+        .map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+    atomic_write_file(
+        directory,
+        &commit_marker_path(directory),
+        &bytes,
+        COMMIT_MARKER_FILE,
+        11,
+    )
+}
+
+fn clear_commit_marker(directory: &FsPath) -> Result<(), PortError> {
+    let path = commit_marker_path(directory);
+    inject_state_fault(16).map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(labeled_state_error(COMMIT_MARKER_FILE, error)),
+    }
+    inject_state_fault(17).map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+    #[cfg(unix)]
+    {
+        let directory_file = std::fs::File::open(directory)
+            .map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+        directory_file
+            .sync_all()
+            .map_err(|error| labeled_state_error(COMMIT_MARKER_FILE, error))?;
+    }
+    Ok(())
+}
+
 /// Writes state via a unique `create_new` temp file, fsyncs the file, atomically
 /// renames it, then fsyncs the parent directory. No predictable temp path is
 /// ever followed or reused, and every open/write/permission/rename/sync error is
 /// propagated. Only the temp file created by this call is removed on failure.
 fn atomic_write_state(directory: &FsPath, path: &FsPath, bytes: &[u8]) -> Result<(), PortError> {
+    atomic_write_file(directory, path, bytes, STATE_FILE, 1)
+}
+
+fn atomic_write_file(
+    directory: &FsPath,
+    path: &FsPath,
+    bytes: &[u8],
+    label: &str,
+    fault_base: u8,
+) -> Result<(), PortError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| labeled_state_error(label, "некорректное имя файла"))?;
     let mut chosen = None;
     for _ in 0..32 {
         let sequence = STATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = directory.join(format!(
-            ".{STATE_FILE}.tmp-{}-{}",
+            ".{file_name}.tmp-{}-{}",
             std::process::id(),
             sequence
         ));
@@ -1430,11 +1589,14 @@ fn atomic_write_state(directory: &FsPath, path: &FsPath, bytes: &[u8]) -> Result
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(state_error(error)),
+            Err(error) => return Err(labeled_state_error(label, error)),
         }
     }
     let Some((temporary, mut file)) = chosen else {
-        return Err(state_error("не удалось выделить временный файл"));
+        return Err(labeled_state_error(
+            label,
+            "не удалось выделить временный файл",
+        ));
     };
     let write_result = (|| -> std::io::Result<()> {
         #[cfg(unix)]
@@ -1442,24 +1604,63 @@ fn atomic_write_state(directory: &FsPath, path: &FsPath, bytes: &[u8]) -> Result
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        inject_state_fault(fault_base)?;
         file.write_all(bytes)?;
+        inject_state_fault(fault_base + 1)?;
         file.sync_all()
     })();
     drop(file);
     if let Err(error) = write_result {
         let _ = std::fs::remove_file(&temporary);
-        return Err(state_error(error));
+        return Err(labeled_state_error(label, error));
+    }
+    if let Err(error) = inject_state_fault(fault_base + 2) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(labeled_state_error(label, error));
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(state_error(error));
+        return Err(labeled_state_error(label, error));
+    }
+    // Parent open/sync errors are not ignorable: without the directory fsync
+    // the rename may not be durable after a crash.
+    if let Err(error) = inject_state_fault(fault_base + 3) {
+        return Err(labeled_state_error(label, error));
     }
     #[cfg(unix)]
     {
-        let directory_file = std::fs::File::open(directory).map_err(state_error)?;
-        directory_file.sync_all().map_err(state_error)?;
+        let directory_file =
+            std::fs::File::open(directory).map_err(|error| labeled_state_error(label, error))?;
+        if let Err(error) = inject_state_fault(fault_base + 4) {
+            return Err(labeled_state_error(label, error));
+        }
+        directory_file
+            .sync_all()
+            .map_err(|error| labeled_state_error(label, error))?;
     }
     Ok(())
+}
+
+/// Test-only deterministic fault injection. State writes use points 1..=5
+/// (write, file sync, rename, post-rename pre-dir-fsync, pre-dir-sync); marker
+/// writes use 11..=15; marker cleanup uses 16 (remove) and 17 (dir sync).
+fn inject_state_fault(point: u8) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        if STATE_FAULT_POINT.with(|cell| cell.get()) == point {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected state write fault",
+            ));
+        }
+    }
+    let _ = point;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static STATE_FAULT_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 fn attachment_key(
@@ -1560,6 +1761,38 @@ impl R8bManager {
             .expect("r8b config")
             .host(host_id)
             .cloned()
+    }
+
+    /// Checks that a captured host/config-generation snapshot is still the
+    /// current configured authority and that the connect attempt still owns
+    /// the runtime slot. Lock order hosts→config matches `set_config`.
+    fn connect_allowed(
+        &self,
+        host_id: &str,
+        host: &RemoteHostConfig,
+        generation: u64,
+        seq: u64,
+    ) -> bool {
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        let Some(current_host) = config.host(host_id) else {
+            return false;
+        };
+        config.generation == generation
+            && current_host.id == host.id
+            && current_host.environment_id == host.environment_id
+            && current_host.hostname == host.hostname
+            && current_host.port == host.port
+            && current_host.user == host.user
+            && current_host.expected_connector_id == host.expected_connector_id
+            && hosts
+                .get(host_id)
+                .map(|runtime| {
+                    runtime.generation == generation
+                        && runtime.connect_seq == seq
+                        && runtime.desired_online
+                })
+                .unwrap_or(false)
     }
 
     /// Replaces config, drops stale sessions and resets runtime states.
@@ -1726,15 +1959,25 @@ impl R8bManager {
 
     /// Explicit operator connect. Reconnect failures are handled internally.
     pub async fn connect(self: &Arc<Self>, host_id: &str) -> Result<RemoteHostStatus, PortError> {
-        let host = self
-            .host_config(host_id)
-            .ok_or_else(|| PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован"))?;
-        let generation = self.config_generation();
-        let seq = {
+        // Capture host and config generation under one authority lock so a
+        // concurrent set_config can never pair an old host with a new
+        // generation. Runtime mutation happens under the same hosts→config
+        // lock order used by set_config.
+        let (host, generation, seq) = {
             let mut hosts = self.hosts.lock().expect("r8b hosts");
+            let config = self.config.lock().expect("r8b config");
+            let host = config.host(host_id).cloned().ok_or_else(|| {
+                PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован")
+            })?;
+            let generation = config.generation;
             let runtime = hosts.get_mut(host_id).ok_or_else(|| {
                 PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован")
             })?;
+            if runtime.generation != generation {
+                return Err(PortError::permission_required(
+                    "remote host runtime устарел относительно конфигурации",
+                ));
+            }
             runtime.desired_online = true;
             runtime.connect_seq = runtime.connect_seq.wrapping_add(1);
             runtime.status.state = RemoteHostState::Connecting;
@@ -1743,7 +1986,7 @@ impl R8bManager {
             runtime.status.next_retry_at = None;
             runtime.channel = None;
             runtime.inventory = None;
-            runtime.connect_seq
+            (host, generation, runtime.connect_seq)
         };
         let expected_epoch = self
             .state
@@ -1773,25 +2016,19 @@ impl R8bManager {
             }
         };
         // Do not install a session that raced with config change or disconnect.
+        if !self.connect_allowed(host_id, &host, generation, seq) {
+            session.channel.close().await;
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "connect отменён сменой конфигурации/disconnect",
+            ));
+        }
         {
             let mut hosts = self.hosts.lock().expect("r8b hosts");
-            let allowed = hosts
-                .get(host_id)
-                .map(|runtime| {
-                    runtime.connect_seq == seq
-                        && runtime.generation == generation
-                        && runtime.desired_online
-                })
-                .unwrap_or(false);
-            if !allowed {
-                drop(hosts);
-                return Err(PortError::new(
-                    ErrorCode::Disconnected,
-                    "connect отменён сменой конфигурации/disconnect",
-                ));
-            }
             if let Some(runtime) = hosts.get_mut(host_id) {
-                runtime.status.state = RemoteHostState::Authenticating;
+                if runtime.generation == generation && runtime.connect_seq == seq {
+                    runtime.status.state = RemoteHostState::Authenticating;
+                }
             }
         }
         if let Err(error) = validate_handshake(&host, &session.handshake, expected_epoch) {
@@ -1799,7 +2036,7 @@ impl R8bManager {
             let failure_state = classify_connect_error(&error);
             let mut hosts = self.hosts.lock().expect("r8b hosts");
             if let Some(runtime) = hosts.get_mut(host_id) {
-                if runtime.connect_seq == seq {
+                if runtime.generation == generation && runtime.connect_seq == seq {
                     runtime.status.state = failure_state;
                     runtime.status.last_error = Some(RemoteError {
                         code: error.code,
@@ -1810,6 +2047,13 @@ impl R8bManager {
             return Err(error);
         }
         let epoch = session.handshake.journal_epoch;
+        if !self.connect_allowed(host_id, &host, generation, seq) {
+            session.channel.close().await;
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "connect отменён сменой конфигурации/disconnect",
+            ));
+        }
         let save_result = {
             let mut state = self.state.lock().expect("r8b state");
             state.epochs.insert(host_id.to_string(), epoch);
@@ -1821,34 +2065,50 @@ impl R8bManager {
         }
         let now = now_rfc3339();
         let channel = Arc::clone(&session.channel);
-        {
+        let installed = {
             let mut hosts = self.hosts.lock().expect("r8b hosts");
-            let allowed = hosts
-                .get(host_id)
-                .map(|runtime| {
-                    runtime.connect_seq == seq
-                        && runtime.generation == generation
-                        && runtime.desired_online
-                })
-                .unwrap_or(false);
-            if !allowed {
-                drop(hosts);
-                return Err(PortError::new(
-                    ErrorCode::Disconnected,
-                    "connect отменён сменой конфигурации/disconnect",
-                ));
+            let config = self.config.lock().expect("r8b config");
+            let allowed = config.generation == generation
+                && config
+                    .host(host_id)
+                    .map(|current| {
+                        current.id == host.id
+                            && current.environment_id == host.environment_id
+                            && current.hostname == host.hostname
+                            && current.port == host.port
+                            && current.user == host.user
+                            && current.expected_connector_id == host.expected_connector_id
+                    })
+                    .unwrap_or(false)
+                && hosts
+                    .get(host_id)
+                    .map(|runtime| {
+                        runtime.connect_seq == seq
+                            && runtime.generation == generation
+                            && runtime.desired_online
+                    })
+                    .unwrap_or(false);
+            if allowed {
+                let runtime = hosts.get_mut(host_id).expect("checked");
+                runtime.status.state = RemoteHostState::Online;
+                runtime.status.last_seen_at = Some(now.clone());
+                runtime.status.connected_since = Some(now);
+                runtime.status.attempt = 0;
+                runtime.status.next_retry_at = None;
+                runtime.status.last_error = None;
+                runtime.journal_epoch = Some(epoch);
+                runtime.channel = Some(channel);
+                runtime.inventory = None;
+                runtime.monitor_started = false;
             }
-            let runtime = hosts.get_mut(host_id).expect("checked");
-            runtime.status.state = RemoteHostState::Online;
-            runtime.status.last_seen_at = Some(now.clone());
-            runtime.status.connected_since = Some(now);
-            runtime.status.attempt = 0;
-            runtime.status.next_retry_at = None;
-            runtime.status.last_error = None;
-            runtime.journal_epoch = Some(epoch);
-            runtime.channel = Some(channel);
-            runtime.inventory = None;
-            runtime.monitor_started = false;
+            allowed
+        };
+        if !installed {
+            session.channel.close().await;
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "connect отменён сменой конфигурации/disconnect",
+            ));
         }
         // Best-effort re-subscribe of persisted streams; Core keeps its own
         // confirmed cursor and resumes polling from it.
@@ -2493,7 +2753,7 @@ impl R8bManager {
     }
 
     async fn reconcile_dispatches(self: &Arc<Self>, host_id: &str) {
-        let pending: Vec<(String, String)> = {
+        let pending: Vec<DispatchRecord> = {
             let state = self.state.lock().expect("r8b state");
             state
                 .dispatches
@@ -2502,17 +2762,28 @@ impl R8bManager {
                     record.host_id == host_id
                         && matches!(record.status.as_str(), "dispatching" | "unknown")
                 })
-                .map(|record| (record.dispatch_id.clone(), record.adapter_id.clone()))
+                .cloned()
                 .collect()
         };
-        let generation = self.config_generation();
-        for (dispatch_id, adapter_id) in pending {
+        for expected in pending {
+            // Legacy claims without a captured grant scope cannot be safely
+            // reconciled against current authority.
+            if expected.grant_scope.is_none() {
+                continue;
+            }
+            let binding = match self.current_channel_binding(host_id) {
+                Ok(binding) => binding,
+                Err(_) => continue,
+            };
             let result = self
-                .channel_call_expected(
+                .call_on_binding(
                     host_id,
-                    generation,
+                    &binding,
                     "adapter.dispatch_status",
-                    json!({"adapter_id": adapter_id, "dispatch_id": dispatch_id}),
+                    json!({
+                        "adapter_id": expected.adapter_id,
+                        "dispatch_id": expected.dispatch_id,
+                    }),
                     None,
                 )
                 .await;
@@ -2522,20 +2793,38 @@ impl R8bManager {
             let Some(entry) = value.get("entry").filter(|entry| !entry.is_null()) else {
                 continue;
             };
+            let Some(entry_dispatch_id) = entry.get("dispatch_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(entry_fingerprint) = entry.get("fingerprint").and_then(Value::as_str) else {
+                continue;
+            };
+            if entry_dispatch_id != expected.dispatch_id
+                || entry_fingerprint != expected.fingerprint
+            {
+                continue;
+            }
             let status = entry
                 .get("state")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            if self.config_generation() != generation {
-                continue;
-            }
             match status {
                 "completed" => {
-                    let _ = self.update_dispatch(
-                        &dispatch_id,
-                        "completed",
-                        entry.get("response").cloned(),
-                        None,
+                    let Some(response) = entry.get("response").filter(|value| !value.is_null())
+                    else {
+                        continue;
+                    };
+                    let _ = self.apply_reconciled_dispatch(
+                        host_id,
+                        &binding,
+                        &expected,
+                        ReconciledEntry {
+                            dispatch_id: entry_dispatch_id,
+                            fingerprint: entry_fingerprint,
+                            status: "completed",
+                            result: Some(response.clone()),
+                            error: None,
+                        },
                     );
                 }
                 "failed" => {
@@ -2545,8 +2834,25 @@ impl R8bManager {
                         .map(|error| RemoteError {
                             code: error.code,
                             message: sanitize_error(error.code),
+                        })
+                        .or_else(|| {
+                            Some(RemoteError {
+                                code: ErrorCode::EngineError,
+                                message: sanitize_error(ErrorCode::EngineError),
+                            })
                         });
-                    let _ = self.update_dispatch(&dispatch_id, "failed", None, error);
+                    let _ = self.apply_reconciled_dispatch(
+                        host_id,
+                        &binding,
+                        &expected,
+                        ReconciledEntry {
+                            dispatch_id: entry_dispatch_id,
+                            fingerprint: entry_fingerprint,
+                            status: "failed",
+                            result: None,
+                            error,
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -3198,16 +3504,17 @@ impl R8bManager {
         )
     }
 
-    /// Binds or checks dispatch metadata in durable Core state. The claim is
-    /// persisted while holding both state and config locks, so a concurrent
-    /// revocation/grant expiry cannot race the commit; on a failed save the
-    /// in-memory map is rolled back and zero adapter calls are made.
-    pub(crate) fn record_dispatch(
+    /// Atomically claims a dispatch identity under state→config locks.
+    /// Existing same-fingerprint records are returned unchanged as a duplicate
+    /// (never overwritten, including pending/unknown/terminal); a different
+    /// fingerprint is a conflict. At the hard cap new identities fail closed:
+    /// no terminal or unresolved tombstone is ever evicted.
+    pub(crate) fn claim_dispatch(
         &self,
         record: DispatchRecord,
         expected_generation: u64,
         grant_scope: &GrantScope,
-    ) -> Result<(), PortError> {
+    ) -> Result<DispatchClaim, PortError> {
         let mut state = self.state.lock().expect("r8b state");
         let config = self.config.lock().expect("r8b config");
         if config.generation != expected_generation
@@ -3215,6 +3522,7 @@ impl R8bManager {
                 .grants
                 .expiry_for("session.send", grant_scope, SystemTime::now())
                 .is_none()
+            || !grant_scope_matches_record(&record, grant_scope)
         {
             return Err(PortError::permission_required(
                 "dispatch grant/конфигурация изменились до durable claim",
@@ -3222,43 +3530,33 @@ impl R8bManager {
         }
         if let Some(existing) = state.dispatches.get(&record.dispatch_id) {
             if existing.fingerprint != record.fingerprint {
-                return Err(PortError::new(
-                    ErrorCode::Conflict,
-                    "dispatch_id уже использован с другим payload fingerprint",
-                ));
+                return Ok(DispatchClaim::Conflict);
             }
-            if existing.status == "completed" {
-                return Err(PortError::new(
-                    ErrorCode::NotVerified,
-                    "dispatch уже завершён в durable журнале",
-                ));
-            }
+            return Ok(DispatchClaim::Duplicate(Box::new(existing.clone())));
         }
+        if state.dispatches.len() >= DISPATCH_LIMIT {
+            return Err(state_error(
+                "durable dispatch limit достигнут: новый dispatch запрещён (fail-closed)",
+            ));
+        }
+        let dispatch_id = record.dispatch_id.clone();
         let backup = state.dispatches.clone();
-        state.dispatches.insert(record.dispatch_id.clone(), record);
-        if state.dispatches.len() > 4096 {
-            if let Some(oldest) = state
-                .dispatches
-                .values()
-                .filter(|record| matches!(record.status.as_str(), "completed" | "failed"))
-                .map(|record| record.created_at.clone())
-                .min()
-            {
-                if let Some(key) = state
-                    .dispatches
-                    .iter()
-                    .find(|(_, record)| record.created_at == oldest)
-                    .map(|(key, _)| key.clone())
-                {
-                    state.dispatches.remove(&key);
-                }
-            }
-        }
+        state.dispatches.insert(dispatch_id.clone(), record);
         if let Err(error) = state.save(&self.state_dir) {
             state.dispatches = backup;
+            // A post-rename save failure may already have persisted the claim.
+            // Preserve a conservative in-memory tombstone in that case so a
+            // retry cannot send a second RPC; pre-rename failures roll back.
+            if let Ok(bytes) = std::fs::read(self.state_dir.join(STATE_FILE)) {
+                if let Ok(durable) = serde_json::from_slice::<R8bState>(&bytes) {
+                    if let Some(durable_record) = durable.dispatches.get(&dispatch_id) {
+                        state.dispatches.insert(dispatch_id, durable_record.clone());
+                    }
+                }
+            }
             return Err(error);
         }
-        Ok(())
+        Ok(DispatchClaim::Claimed)
     }
 
     pub(crate) fn update_dispatch(
@@ -3271,10 +3569,10 @@ impl R8bManager {
         self.write_dispatch_update(dispatch_id, status, result, error, None)
     }
 
-    /// Terminal update re-checks config generation AND grant expiry atomically
-    /// with the durable save. Any failure leaves the record `unknown` with no
-    /// stored result and returns an error, so callers never observe a false
-    /// completed outcome.
+    /// Terminal update re-checks config generation, exact stored grant scope
+    /// and grant expiry atomically with the durable save. Any failure leaves
+    /// the record `unknown` with no stored result and returns an error, so
+    /// callers never observe a false completed outcome.
     pub(crate) fn update_dispatch_authorized(
         &self,
         dispatch_id: &str,
@@ -3309,11 +3607,20 @@ impl R8bManager {
         };
         if let Some((expected_generation, grant_scope)) = authorization {
             let config = config_guard.as_ref().expect("config guard");
+            let current_record = state.dispatches.get(dispatch_id);
             let authorized = config.generation == expected_generation
                 && config
                     .grants
                     .expiry_for("session.send", grant_scope, SystemTime::now())
-                    .is_some();
+                    .is_some()
+                && current_record.and_then(|record| record.grant_scope.as_ref())
+                    == Some(grant_scope)
+                && current_record
+                    .map(|record| grant_scope_matches_record(record, grant_scope))
+                    .unwrap_or(false)
+                && current_record
+                    .map(|record| matches!(record.status.as_str(), "dispatching" | "unknown"))
+                    .unwrap_or(false);
             if !authorized {
                 if let Some(record) = state.dispatches.get_mut(dispatch_id) {
                     record.status = "unknown".to_string();
@@ -3336,15 +3643,23 @@ impl R8bManager {
                 "dispatch record отсутствует в durable state",
             ));
         };
+        if !matches!(record.status.as_str(), "dispatching" | "unknown") {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "terminal dispatch record нельзя перезаписать",
+            ));
+        }
+        let terminal = matches!(status, "completed" | "failed");
         record.status = status.to_string();
-        if result.is_some() {
-            record.result = result;
-        }
-        if error.is_some() {
-            record.error = error;
-        }
+        record.result = result;
+        record.error = error;
         record.updated_at = now_rfc3339();
-        if let Err(error) = state.save(&self.state_dir) {
+        let save_result = if terminal {
+            state.save_terminal(&self.state_dir, &[dispatch_id.to_string()])
+        } else {
+            state.save(&self.state_dir)
+        };
+        if let Err(error) = save_result {
             if let Some(record) = state.dispatches.get_mut(dispatch_id) {
                 record.status = "unknown".to_string();
                 record.result = None;
@@ -3359,14 +3674,186 @@ impl R8bManager {
         Ok(())
     }
 
-    pub(crate) fn dispatch_record(&self, dispatch_id: &str) -> Option<DispatchRecord> {
-        self.state
-            .lock()
-            .expect("r8b state")
+    /// Applies a connector-proved terminal result only if the exact dispatch
+    /// snapshot, config generation, host/adapter binding, current channel and
+    /// live grant scope are all still authoritative at commit time.
+    fn apply_reconciled_dispatch(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+        expected: &DispatchRecord,
+        entry: ReconciledEntry<'_>,
+    ) -> Result<(), PortError> {
+        let ReconciledEntry {
+            dispatch_id: entry_dispatch_id,
+            fingerprint: entry_fingerprint,
+            status,
+            result,
+            error,
+        } = entry;
+        if entry_dispatch_id != expected.dispatch_id || entry_fingerprint != expected.fingerprint {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "connector entry identity не совпадает с ожидаемым dispatch",
+            ));
+        }
+        if !matches!(status, "completed" | "failed") {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "reconcile допускает только terminal status",
+            ));
+        }
+        let mut state = self.state.lock().expect("r8b state");
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        if config.generation != binding.generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась до reconciliation commit",
+            ));
+        }
+        let runtime = hosts.get(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::Disconnected,
+                "remote host удалён до reconciliation commit",
+            )
+        })?;
+        if runtime.generation != binding.generation
+            || runtime.connect_seq != binding.connect_seq
+            || !runtime.desired_online
+            || runtime.status.state != RemoteHostState::Online
+            || runtime
+                .channel
+                .as_ref()
+                .map(|channel| Arc::ptr_eq(channel, &binding.channel))
+                != Some(true)
+        {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "канал remote host заменён до reconciliation commit",
+            ));
+        }
+        let host = config.host(host_id).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::NotVerified,
+                "remote host отсутствует в конфигурации reconciliation",
+            )
+        })?;
+        if host.environment_id.as_str() != expected.environment_id {
+            return Err(PortError::permission_required(
+                "reconciliation host environment не совпадает с dispatch",
+            ));
+        }
+        let adapter = config
+            .binding_for(host_id, &expected.adapter_id)
+            .ok_or_else(|| {
+                PortError::permission_required(
+                    "reconciliation adapter binding отсутствует в конфигурации",
+                )
+            })?;
+        if adapter.environment_id.as_str() != expected.environment_id
+            || adapter.installation_id != expected.installation_id
+            || adapter.engine_id != expected.engine_id
+        {
+            return Err(PortError::permission_required(
+                "reconciliation adapter binding не совпадает с dispatch",
+            ));
+        }
+        let current = state
             .dispatches
-            .get(dispatch_id)
+            .get(&expected.dispatch_id)
             .cloned()
+            .ok_or_else(|| {
+                PortError::new(
+                    ErrorCode::NotVerified,
+                    "dispatch record отсутствует до reconciliation commit",
+                )
+            })?;
+        if !dispatch_record_snapshot_matches(&current, expected) {
+            return Err(PortError::new(
+                ErrorCode::Conflict,
+                "dispatch record изменилась во время reconciliation",
+            ));
+        }
+        if !matches!(current.status.as_str(), "dispatching" | "unknown") {
+            return Err(PortError::new(
+                ErrorCode::NotVerified,
+                "reconciliation допускает только unresolved dispatch",
+            ));
+        }
+        let scope = current.grant_scope.as_ref().ok_or_else(|| {
+            PortError::permission_required(
+                "dispatch claim без сохранённого grant scope нельзя reconcile",
+            )
+        })?;
+        if !grant_scope_matches_record(&current, scope)
+            || config
+                .grants
+                .expiry_for("session.send", scope, SystemTime::now())
+                .is_none()
+        {
+            return Err(PortError::permission_required(
+                "dispatch grant отозван/истёк до reconciliation commit",
+            ));
+        }
+        let record = state
+            .dispatches
+            .get_mut(&expected.dispatch_id)
+            .expect("record checked");
+        record.status = status.to_string();
+        record.result = result;
+        record.error = error;
+        record.updated_at = now_rfc3339();
+        if let Err(error) =
+            state.save_terminal(&self.state_dir, std::slice::from_ref(&expected.dispatch_id))
+        {
+            if let Some(record) = state.dispatches.get_mut(&expected.dispatch_id) {
+                record.status = "unknown".to_string();
+                record.result = None;
+                record.error = Some(RemoteError {
+                    code: ErrorCode::JournalUnavailable,
+                    message: sanitize_error(ErrorCode::JournalUnavailable),
+                });
+                record.updated_at = now_rfc3339();
+            }
+            return Err(error);
+        }
+        Ok(())
     }
+}
+
+fn grant_scope_matches_record(record: &DispatchRecord, scope: &GrantScope) -> bool {
+    if scope.validate().is_err()
+        || scope.environment_id.as_str() != record.environment_id
+        || scope.installation_id.as_deref() != Some(record.installation_id.as_str())
+        || scope.engine_id.as_deref() != Some(record.engine_id.as_str())
+    {
+        return false;
+    }
+    let Some(session) = scope.session_ref.as_ref() else {
+        return false;
+    };
+    session.installation.environment_id.as_str() == record.environment_id
+        && session.installation.engine_id == record.engine_id
+        && session.installation.installation_id == record.installation_id
+        && session.identity_key() == record.session_key
+}
+
+fn dispatch_record_snapshot_matches(current: &DispatchRecord, expected: &DispatchRecord) -> bool {
+    current.dispatch_id == expected.dispatch_id
+        && current.fingerprint == expected.fingerprint
+        && current.host_id == expected.host_id
+        && current.adapter_id == expected.adapter_id
+        && current.environment_id == expected.environment_id
+        && current.installation_id == expected.installation_id
+        && current.engine_id == expected.engine_id
+        && current.session_key == expected.session_key
+        && current.request_id == expected.request_id
+        && current.status == expected.status
+        && current.result == expected.result
+        && current.error == expected.error
+        && current.grant_scope == expected.grant_scope
+        && current.created_at == expected.created_at
+        && current.updated_at == expected.updated_at
 }
 
 fn retryable(error: &PortError) -> bool {
@@ -4793,6 +5280,163 @@ mod tests {
         runtime.connect_seq = seq;
     }
 
+    fn dispatch_scope(env: &EnvironmentId, session: &SessionRef) -> GrantScope {
+        GrantScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            engine_id: Some("dsh".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+        }
+    }
+
+    fn dispatch_record_for(
+        host: &RemoteHostConfig,
+        binding: &RemoteAdapterBinding,
+        session: &SessionRef,
+        dispatch_id: &str,
+        fingerprint: &str,
+        status: &str,
+        created: &str,
+    ) -> DispatchRecord {
+        DispatchRecord {
+            dispatch_id: dispatch_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            host_id: host.id.clone(),
+            adapter_id: binding.adapter_id.clone(),
+            environment_id: host.environment_id.as_str().to_string(),
+            installation_id: binding.installation_id.clone(),
+            engine_id: binding.engine_id.clone(),
+            session_key: session.identity_key(),
+            request_id: "req-1".to_string(),
+            status: status.to_string(),
+            result: None,
+            error: None,
+            grant_scope: Some(dispatch_scope(&host.environment_id, session)),
+            created_at: created.to_string(),
+            updated_at: created.to_string(),
+        }
+    }
+
+    fn setup_pending_dispatch(
+        label: &str,
+    ) -> (Fixture, Arc<R8bManager>, DispatchRecord, GrantScope) {
+        let fixture = Fixture::new(label);
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let scope = dispatch_scope(&env, &session);
+        let created = "2026-12-30T00:00:00Z";
+        let record = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "dispatch-1",
+            "fingerprint-1",
+            "dispatching",
+            created,
+        );
+        let generation = manager.config_generation();
+        match manager
+            .claim_dispatch(record, generation, &scope)
+            .expect("claim pending dispatch")
+        {
+            DispatchClaim::Claimed => {}
+            other => panic!("expected fresh claim, got {other:?}"),
+        }
+        let stored = manager
+            .state
+            .lock()
+            .expect("state")
+            .dispatches
+            .get("dispatch-1")
+            .cloned()
+            .expect("stored dispatch");
+        (fixture, manager, stored, scope)
+    }
+
+    fn dispatch_status_entry(
+        record: &DispatchRecord,
+        state: &str,
+        response: Option<Value>,
+    ) -> Value {
+        json!({
+            "found": true,
+            "entry": {
+                "dispatch_id": record.dispatch_id.clone(),
+                "fingerprint": record.fingerprint.clone(),
+                "state": state,
+                "response": response,
+                "error": null,
+                "updated_at_unix_ms": 1,
+            }
+        })
+    }
+
+    struct StateFaultGuard;
+
+    impl StateFaultGuard {
+        fn set(point: u8) -> Self {
+            STATE_FAULT_POINT.with(|cell| cell.set(point));
+            Self
+        }
+    }
+
+    impl Drop for StateFaultGuard {
+        fn drop(&mut self) {
+            STATE_FAULT_POINT.with(|cell| cell.set(0));
+        }
+    }
+
+    struct GatedLauncher {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        seen_host: Mutex<Option<RemoteHostConfig>>,
+    }
+
+    impl GatedLauncher {
+        fn new() -> Self {
+            Self {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                seen_host: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteLauncher for GatedLauncher {
+        async fn launch(
+            &self,
+            host: &RemoteHostConfig,
+            _expected_epoch: Option<u64>,
+        ) -> Result<RemoteSession, PortError> {
+            *self.seen_host.lock().expect("seen host") = Some(host.clone());
+            self.started.notify_one();
+            self.release.notified().await;
+            let handshake = RemoteHandshake {
+                protocol_version: R8B_PROTOCOL_VERSION.to_string(),
+                environment_id: host.environment_id.clone(),
+                connector_id: host.expected_connector_id.clone(),
+                host_os: host.host_os,
+                capabilities: Vec::new(),
+                journal_epoch: 7,
+            };
+            Ok(RemoteSession {
+                channel: Arc::new(ScriptedChannel::new()),
+                handshake,
+            })
+        }
+    }
+
     struct GatedChannel {
         started: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -5644,6 +6288,534 @@ mod tests {
             "attach must reject a candidate that is absent from the latest inventory"
         );
         assert!(manager.state.lock().expect("state").attachments.is_empty());
+    }
+
+    #[test]
+    fn dispatch_claim_cap_preserves_pending_unknown_and_terminal_tombstones() {
+        let fixture = Fixture::new("dispatch-cap");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let scope = dispatch_scope(&env, &session);
+        let created = "2026-12-30T00:00:00Z";
+        let state_dir = fixture.root.join("state-dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let mut dispatches = BTreeMap::new();
+        for index in 0..4096usize {
+            let (dispatch_id, status) = match index {
+                0 => ("pending".to_string(), "dispatching"),
+                1 => ("unknown".to_string(), "unknown"),
+                2 => ("terminal".to_string(), "completed"),
+                3 => ("failed".to_string(), "failed"),
+                _ => (format!("dispatch-{index}"), "completed"),
+            };
+            let mut record = dispatch_record_for(
+                &host,
+                &binding,
+                &session,
+                &dispatch_id,
+                "fp",
+                status,
+                created,
+            );
+            if status == "completed" {
+                record.result = Some(json!({"accepted": true, "status": "completed"}));
+            }
+            if status == "failed" {
+                record.error = Some(RemoteError {
+                    code: ErrorCode::EngineError,
+                    message: "failed".to_string(),
+                });
+            }
+            dispatches.insert(dispatch_id, record);
+        }
+        let state = R8bState {
+            version: R8B_PROTOCOL_VERSION.to_string(),
+            dispatches,
+            ..R8bState::default()
+        };
+        state.save(&state_dir).expect("seed full dispatch map");
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let generation = manager.config_generation();
+
+        // Same fingerprint duplicate is returned unchanged, never overwritten.
+        let duplicate = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "pending",
+            "fp",
+            "dispatching",
+            created,
+        );
+        match manager
+            .claim_dispatch(duplicate, generation, &scope)
+            .expect("duplicate")
+        {
+            DispatchClaim::Duplicate(existing) => {
+                assert_eq!(existing.status, "dispatching");
+                assert!(existing.result.is_none());
+            }
+            other => panic!("expected duplicate, got {other:?}"),
+        }
+        let terminal_duplicate = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "terminal",
+            "fp",
+            "dispatching",
+            created,
+        );
+        match manager
+            .claim_dispatch(terminal_duplicate, generation, &scope)
+            .expect("terminal duplicate")
+        {
+            DispatchClaim::Duplicate(existing) => {
+                assert_eq!(existing.status, "completed");
+                assert!(existing.result.is_some());
+            }
+            other => panic!("expected terminal duplicate, got {other:?}"),
+        }
+        // Different fingerprint conflicts even for a pending record.
+        let conflict = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "pending",
+            "other-fp",
+            "dispatching",
+            created,
+        );
+        assert!(matches!(
+            manager
+                .claim_dispatch(conflict, generation, &scope)
+                .expect("conflict"),
+            DispatchClaim::Conflict
+        ));
+        // At the hard cap a new dispatch id fails closed: no eviction.
+        let new_record = dispatch_record_for(
+            &host,
+            &binding,
+            &session,
+            "new-id",
+            "fp-new",
+            "dispatching",
+            created,
+        );
+        let error = manager
+            .claim_dispatch(new_record, generation, &scope)
+            .expect_err("cap must fail closed");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable);
+        {
+            let state = manager.state.lock().expect("state");
+            assert_eq!(state.dispatches.len(), 4096);
+            assert_eq!(
+                state.dispatches.get("pending").expect("pending").status,
+                "dispatching"
+            );
+            assert_eq!(
+                state.dispatches.get("unknown").expect("unknown").status,
+                "unknown"
+            );
+            assert_eq!(
+                state.dispatches.get("terminal").expect("terminal").status,
+                "completed"
+            );
+            assert!(!state.dispatches.contains_key("new-id"));
+        }
+        let reloaded = R8bState::load(&state_dir).expect("reload full state");
+        assert_eq!(reloaded.dispatches.len(), 4096);
+        assert_eq!(
+            reloaded
+                .dispatches
+                .get("pending")
+                .expect("pending")
+                .created_at,
+            created
+        );
+        assert_eq!(
+            reloaded.dispatches.get("pending").expect("pending").status,
+            "dispatching"
+        );
+        assert_eq!(
+            reloaded
+                .dispatches
+                .get("terminal")
+                .expect("terminal")
+                .status,
+            "completed"
+        );
+        assert_eq!(
+            reloaded.dispatches.get("unknown").expect("unknown").status,
+            "unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispatch_claims_send_at_most_one_channel_rpc() {
+        let fixture = Fixture::new("dispatch-concurrent");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "accepted": true,
+            "requestId": "req-1",
+            "status": "completed",
+            "sendCount": 1
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "first",
+            "requestId": "req-1"
+        });
+        let mut first = RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
+        let mut second =
+            RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
+        let mut third = RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
+        let first_scope = scope.clone();
+        let first_params = params.clone();
+        let task = tokio::spawn(async move {
+            first
+                .call_scoped("sendMessage", first_params, Some(first_scope))
+                .await
+        });
+        channel.started.notified().await;
+        // The second independent transport sees the durable in-flight claim
+        // and must not issue a second remote channel RPC.
+        let duplicate = second
+            .call_scoped("sendMessage", params.clone(), Some(scope.clone()))
+            .await
+            .expect("duplicate outcome");
+        assert_eq!(duplicate["deduplicated"], true);
+        assert_eq!(duplicate["status"], "outcome_unknown");
+        assert_eq!(channel.calls(), 1);
+        // A different payload fingerprint with the same dispatch id conflicts.
+        let mut conflict_params = params.clone();
+        conflict_params["text"] = json!("different");
+        let conflict = third
+            .call_scoped("sendMessage", conflict_params, Some(scope))
+            .await
+            .expect_err("different fingerprint must conflict");
+        assert_eq!(conflict.code, ErrorCode::Conflict);
+        assert_eq!(channel.calls(), 1);
+        channel.release.notify_one();
+        let result = task
+            .await
+            .expect("first task")
+            .expect("first dispatch completes");
+        assert_eq!(result["status"], "completed");
+        assert_eq!(channel.calls(), 1);
+        let state = manager.state.lock().expect("state");
+        let record = state
+            .dispatches
+            .get("dispatch-1")
+            .or_else(|| state.dispatches.values().next())
+            .expect("dispatch record");
+        assert_eq!(record.status, "completed");
+        assert!(record.result.is_some());
+    }
+
+    #[tokio::test]
+    async fn reconcile_commits_only_matching_proved_result_and_rejects_bad_entry_identity() {
+        let (_fixture, manager, record, _scope) = setup_pending_dispatch("reconcile-proof");
+        let mut wrong_entry = dispatch_status_entry(
+            &record,
+            "completed",
+            Some(json!({"accepted": true, "status": "completed"})),
+        );
+        wrong_entry["entry"]["fingerprint"] = json!("wrong-fingerprint");
+        let wrong_channel =
+            Arc::new(ScriptedChannel::new().with("adapter.dispatch_status", wrong_entry));
+        install_online(&manager, "prod", 7, wrong_channel.clone(), 1);
+        manager.reconcile_dispatches("prod").await;
+        {
+            let state = manager.state.lock().expect("state");
+            let current = state.dispatches.get("dispatch-1").expect("record");
+            assert_eq!(current.status, "dispatching");
+            assert!(current.result.is_none());
+        }
+        assert_eq!(wrong_channel.calls(), vec!["adapter.dispatch_status"]);
+        let proof = json!({"accepted": true, "requestId": "req-1", "status": "completed"});
+        let correct_channel = Arc::new(ScriptedChannel::new().with(
+            "adapter.dispatch_status",
+            dispatch_status_entry(&record, "completed", Some(proof.clone())),
+        ));
+        replace_online_channel(&manager, "prod", correct_channel.clone(), 1);
+        manager.reconcile_dispatches("prod").await;
+        let state = manager.state.lock().expect("state");
+        let current = state.dispatches.get("dispatch-1").expect("record");
+        assert_eq!(current.status, "completed");
+        assert_eq!(current.result, Some(proof));
+    }
+
+    #[tokio::test]
+    async fn reconcile_revoked_grant_does_not_commit_terminal_result() {
+        let (fixture, manager, record, _scope) = setup_pending_dispatch("reconcile-grant");
+        let channel = Arc::new(GatedChannel::new(Ok(dispatch_status_entry(
+            &record,
+            "completed",
+            Some(json!({"accepted": true, "status": "completed"})),
+        ))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let reconcile_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            reconcile_manager.reconcile_dispatches("prod").await;
+        });
+        channel.started.notified().await;
+        // Revoke the scope grant without replacing the generation/channel.
+        manager.config.lock().expect("r8b config").grants = GrantStore::new();
+        channel.release.notify_one();
+        task.await.expect("reconcile task");
+        {
+            let state = manager.state.lock().expect("state");
+            let current = state.dispatches.get("dispatch-1").expect("record");
+            assert_eq!(current.status, "dispatching");
+            assert!(current.result.is_none());
+            assert_eq!(current.updated_at, record.updated_at);
+        }
+        assert!(
+            !fixture
+                .root
+                .join("state-dir")
+                .join("r8b-state.commit")
+                .exists(),
+            "no terminal marker should be created on rejected reconciliation"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_replaced_binding_does_not_commit_terminal_result() {
+        let (_fixture, manager, record, _scope) = setup_pending_dispatch("reconcile-binding");
+        let channel = Arc::new(GatedChannel::new(Ok(dispatch_status_entry(
+            &record,
+            "completed",
+            Some(json!({"accepted": true, "status": "completed"})),
+        ))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let reconcile_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            reconcile_manager.reconcile_dispatches("prod").await;
+        });
+        channel.started.notified().await;
+        replace_online_channel(&manager, "prod", Arc::new(ScriptedChannel::new()), 2);
+        channel.release.notify_one();
+        task.await.expect("reconcile task");
+        let state = manager.state.lock().expect("state");
+        let current = state.dispatches.get("dispatch-1").expect("record");
+        assert_eq!(current.status, "dispatching");
+        assert!(current.result.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_overwrite_record_changed_after_await() {
+        let (_fixture, manager, record, _scope) = setup_pending_dispatch("reconcile-changed");
+        let channel = Arc::new(GatedChannel::new(Ok(dispatch_status_entry(
+            &record,
+            "completed",
+            Some(json!({"accepted": true, "status": "completed"})),
+        ))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let reconcile_manager = manager.clone();
+        let task = tokio::spawn(async move {
+            reconcile_manager.reconcile_dispatches("prod").await;
+        });
+        channel.started.notified().await;
+        {
+            let mut state = manager.state.lock().expect("state");
+            let current = state.dispatches.get_mut("dispatch-1").expect("record");
+            current.status = "completed".to_string();
+            current.result = Some(json!({"new": true}));
+            current.updated_at = "2026-12-30T00:00:01Z".to_string();
+        }
+        channel.release.notify_one();
+        task.await.expect("reconcile task");
+        let state = manager.state.lock().expect("state");
+        let current = state.dispatches.get("dispatch-1").expect("record");
+        assert_eq!(current.result, Some(json!({"new": true})));
+    }
+
+    #[test]
+    fn terminal_state_save_faults_never_survive_reload_as_completed() {
+        for point in [3u8, 4, 11, 16] {
+            let (fixture, manager, record, _scope) =
+                setup_pending_dispatch(&format!("durable-fault-{point}"));
+            let state_dir = fixture.root.join("state-dir");
+            let state_path = state_dir.join("r8b-state.json");
+            let marker_path = state_dir.join("r8b-state.commit");
+            let fault = StateFaultGuard::set(point);
+            let result = manager.update_dispatch_authorized(
+                &record.dispatch_id,
+                "completed",
+                Some(json!({"accepted": true, "status": "completed"})),
+                None,
+                manager.config_generation(),
+                record.grant_scope.as_ref().expect("grant scope"),
+            );
+            drop(fault);
+            assert!(result.is_err(), "fault point {point} must propagate");
+            {
+                let state = manager.state.lock().expect("state");
+                let current = state.dispatches.get("dispatch-1").expect("record");
+                assert_eq!(current.status, "unknown", "fault point {point}");
+                assert!(current.result.is_none(), "fault point {point}");
+            }
+            if point == 4 || point == 16 {
+                let disk: R8bState = serde_json::from_slice(
+                    &std::fs::read(&state_path).expect("disk state after rename"),
+                )
+                .expect("disk state json");
+                let disk_record = disk.dispatches.get("dispatch-1").expect("disk record");
+                assert_eq!(disk_record.status, "completed", "fault point {point}");
+                assert!(marker_path.exists(), "commit marker for point {point}");
+            } else if point == 3 {
+                assert!(marker_path.exists(), "pre-rename failure keeps marker");
+            } else {
+                assert!(
+                    !marker_path.exists(),
+                    "marker write failure must not leave a marker"
+                );
+            }
+            let reloaded = R8bState::load(&state_dir).expect("reload after fault");
+            let current = reloaded
+                .dispatches
+                .get("dispatch-1")
+                .expect("reloaded record");
+            assert_ne!(current.status, "completed", "reload fault point {point}");
+            assert!(
+                matches!(current.status.as_str(), "dispatching" | "unknown"),
+                "reload status for point {point}: {}",
+                current.status
+            );
+            if point == 4 || point == 16 {
+                assert_eq!(
+                    current.status, "unknown",
+                    "post-rename fault must downgrade on reload point {point}"
+                );
+            }
+            assert!(current.result.is_none(), "reload fault point {point}");
+            assert!(
+                !marker_path.exists(),
+                "marker must be cleared after recovery point {point}"
+            );
+            let reloaded_again = R8bState::load(&state_dir).expect("second reload");
+            let current = reloaded_again
+                .dispatches
+                .get("dispatch-1")
+                .expect("second record");
+            assert_ne!(current.status, "completed", "second reload point {point}");
+            assert!(current.result.is_none(), "second reload point {point}");
+        }
+    }
+
+    #[test]
+    fn state_load_marker_cleanup_failure_fails_closed_then_recovers() {
+        let (fixture, manager, record, _scope) = setup_pending_dispatch("durable-cleanup");
+        let state_dir = fixture.root.join("state-dir");
+        let marker_path = state_dir.join("r8b-state.commit");
+        {
+            let _fault = StateFaultGuard::set(4);
+            assert!(
+                manager
+                    .update_dispatch_authorized(
+                        &record.dispatch_id,
+                        "completed",
+                        Some(json!({"accepted": true})),
+                        None,
+                        manager.config_generation(),
+                        record.grant_scope.as_ref().expect("scope"),
+                    )
+                    .is_err()
+            );
+        }
+        assert!(marker_path.exists());
+        {
+            let _cleanup_fault = StateFaultGuard::set(16);
+            assert!(
+                R8bState::load(&state_dir).is_err(),
+                "marker cleanup failure must fail closed"
+            );
+        }
+        assert!(marker_path.exists(), "marker survives failed cleanup");
+        let loaded = R8bState::load(&state_dir).expect("recovered load");
+        let current = loaded.dispatches.get("dispatch-1").expect("record");
+        assert_eq!(current.status, "unknown");
+        assert!(current.result.is_none());
+        assert!(!marker_path.exists());
+    }
+
+    #[tokio::test]
+    async fn connect_snapshot_rejects_config_change_during_launch() {
+        let fixture = Fixture::new("connect-snapshot");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let config = test_config(
+            host.clone(),
+            vec![env_grant(&env, "remote.connect", 60_000)],
+            Vec::new(),
+            Vec::new(),
+        );
+        let manager = manager_with(&fixture, config);
+        let launcher = Arc::new(GatedLauncher::new());
+        manager.set_launcher(launcher.clone());
+        let connect_manager = manager.clone();
+        let task = tokio::spawn(async move { connect_manager.connect("prod").await });
+        launcher.started.notified().await;
+        let seen = launcher
+            .seen_host
+            .lock()
+            .expect("seen host")
+            .clone()
+            .expect("launcher host");
+        assert_eq!(seen.environment_id.as_str(), "env-a");
+        assert_eq!(seen.hostname, host.hostname);
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        launcher.release.notify_one();
+        let result = task.await.expect("connect task");
+        let error = result.expect_err("connect must not install a stale host snapshot");
+        assert_eq!(error.code, ErrorCode::Disconnected);
+        assert_eq!(
+            manager.host_config("prod").expect("current host").hostname,
+            "new.example"
+        );
+        let hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get("prod").expect("runtime");
+        assert_ne!(runtime.status.state, RemoteHostState::Online);
+        assert!(runtime.channel.is_none());
+        assert!(
+            !manager
+                .state
+                .lock()
+                .expect("state")
+                .epochs
+                .contains_key("prod"),
+            "cancelled connect must not persist the launched epoch"
+        );
     }
 
     fn stdout_from_child(child: &mut Child) -> Option<ChildStdout> {

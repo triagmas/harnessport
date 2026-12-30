@@ -17,7 +17,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const META_FILE: &str = "journal.meta";
 const DATA_FILE: &str = "journal.json";
 const LOCK_FILE: &str = "journal.lock";
+const COMMIT_FILE: &str = "journal.commit";
 const JOURNAL_VERSION: &str = "r8b/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JournalCommitMarker {
+    version: String,
+    dispatches: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalMeta {
@@ -110,7 +117,11 @@ impl Journal {
         let data_path = self.state_dir.join(DATA_FILE);
         let meta_exists = meta_path.exists();
         let data_exists = data_path.exists();
+        let marker_exists = self.state_dir.join(COMMIT_FILE).exists();
         if !meta_exists && !data_exists {
+            if marker_exists {
+                return Ok(OpenState::Corrupt);
+            }
             return Ok(OpenState::Fresh);
         }
         if meta_exists != data_exists {
@@ -153,6 +164,9 @@ impl Journal {
                         ));
                     }
                 }
+                // Recover a pending terminal-commit marker before serving any
+                // status/duplicate lookup from this journal.
+                self.load_ready(epoch)?;
                 Ok(epoch)
             }
             OpenState::Fresh => {
@@ -252,7 +266,7 @@ impl Journal {
                 }
             }
             entry.updated_at_unix_ms = now_ms();
-            self.save(epoch, &data)
+            self.save_terminal(epoch, &data, dispatch_id)
         })
     }
 
@@ -398,6 +412,8 @@ impl Journal {
                 if data.version != JOURNAL_VERSION || data.epoch != epoch {
                     return Err(journal_error("journal identity не совпадает"));
                 }
+                let mut data = data;
+                self.recover_commit_marker(epoch, &mut data)?;
                 Ok(data)
             }
             OpenState::Ready(_) => Err(journal_error("journal epoch изменился")),
@@ -411,6 +427,51 @@ impl Journal {
         let text =
             serde_json::to_string(data).map_err(|error| journal_error(&error.to_string()))?;
         atomic_write(&self.state_dir.join(DATA_FILE), text.as_bytes())
+    }
+
+    /// Persists a terminal entry with a durable prepare marker. If the data
+    /// rename cannot be confirmed or marker cleanup fails, the caller gets an
+    /// error and a later open downgrades the listed terminal entry to
+    /// `unknown` instead of serving an unproven completed result.
+    fn save_terminal(
+        &self,
+        epoch: u64,
+        data: &JournalData,
+        dispatch_id: &str,
+    ) -> Result<(), PortError> {
+        let mut ids = read_commit_marker(&self.state_dir)?
+            .map(|marker| marker.dispatches)
+            .unwrap_or_default();
+        if !ids.iter().any(|id| id == dispatch_id) {
+            ids.push(dispatch_id.to_string());
+        }
+        ids.sort();
+        ids.dedup();
+        write_commit_marker(&self.state_dir, &ids)?;
+        self.save(epoch, data)?;
+        clear_commit_marker(&self.state_dir)
+    }
+
+    fn recover_commit_marker(&self, epoch: u64, data: &mut JournalData) -> Result<(), PortError> {
+        let Some(marker) = read_commit_marker(&self.state_dir)? else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for dispatch_id in &marker.dispatches {
+            if let Some(entry) = data.entries.get_mut(dispatch_id) {
+                if matches!(entry.state.as_str(), "completed" | "failed") {
+                    entry.state = "unknown".to_string();
+                    entry.response = None;
+                    entry.error = None;
+                    entry.updated_at_unix_ms = now_ms();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save(epoch, data)?;
+        }
+        clear_commit_marker(&self.state_dir)
     }
 }
 
@@ -494,6 +555,55 @@ fn prepare_state_dir(path: &Path) -> Result<(), PortError> {
 
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn commit_marker_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(COMMIT_FILE)
+}
+
+fn read_commit_marker(state_dir: &Path) -> Result<Option<JournalCommitMarker>, PortError> {
+    let path = commit_marker_path(state_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let marker: JournalCommitMarker = serde_json::from_slice(&bytes)
+                .map_err(|error| journal_error(&format!("commit marker повреждён: {error}")))?;
+            if marker.version != JOURNAL_VERSION {
+                return Err(journal_error("commit marker version несовместим"));
+            }
+            Ok(Some(marker))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(journal_error(&error.to_string())),
+    }
+}
+
+fn write_commit_marker(state_dir: &Path, dispatch_ids: &[String]) -> Result<(), PortError> {
+    let marker = JournalCommitMarker {
+        version: JOURNAL_VERSION.to_string(),
+        dispatches: dispatch_ids.to_vec(),
+    };
+    let text = serde_json::to_string(&marker).map_err(|error| journal_error(&error.to_string()))?;
+    atomic_write(&commit_marker_path(state_dir), text.as_bytes())
+}
+
+fn clear_commit_marker(state_dir: &Path) -> Result<(), PortError> {
+    let path = commit_marker_path(state_dir);
+    inject_fault(5, &path).map_err(|error| journal_error(&error.to_string()))?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(journal_error(&error.to_string())),
+    }
+    inject_fault(6, &path).map_err(|error| journal_error(&error.to_string()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| journal_error("commit marker path без родителя"))?;
+    let directory =
+        std::fs::File::open(parent).map_err(|error| journal_error(&error.to_string()))?;
+    directory
+        .sync_all()
+        .map_err(|error| journal_error(&error.to_string()))?;
+    Ok(())
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
     let parent = path
         .parent()
@@ -536,9 +646,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        inject_fault(1)?;
+        inject_fault(1, path)?;
         file.write_all(bytes)?;
-        inject_fault(2)?;
+        inject_fault(2, path)?;
         file.sync_all()
     })();
     drop(file);
@@ -546,7 +656,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
         let _ = std::fs::remove_file(&temp);
         return Err(journal_error(&error.to_string()));
     }
-    inject_fault(3).map_err(|error| {
+    inject_fault(3, path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         journal_error(&error.to_string())
     })?;
@@ -556,7 +666,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
     }
     // Parent open/sync errors are not ignorable: without the directory fsync
     // the rename may not be durable after a crash.
-    inject_fault(4).map_err(|error| journal_error(&error.to_string()))?;
+    inject_fault(4, path).map_err(|error| journal_error(&error.to_string()))?;
     let directory =
         std::fs::File::open(parent).map_err(|error| journal_error(&error.to_string()))?;
     directory
@@ -566,24 +676,38 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), PortError> {
 }
 
 /// Test-only deterministic fault injection for atomic_write stages:
-/// 1 before write, 2 before file fsync, 3 before rename, 4 before parent open/sync.
-fn inject_fault(point: u8) -> std::io::Result<()> {
+/// 1 before write, 2 before file fsync, 3 before rename, 4 post-rename before
+/// parent open/sync. Marker cleanup uses 5 before remove and 6 post-remove
+/// before parent dir fsync. A target filters by filename so marker and data
+/// writes can be faulted independently.
+fn inject_fault(point: u8, path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
-        if FAULT_POINT.with(|cell| cell.get()) == point {
+        let target_matches = FAULT_TARGET.with(|cell| {
+            cell.borrow()
+                .map(|target| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| name == target)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true)
+        });
+        if FAULT_POINT.with(|cell| cell.get()) == point && target_matches {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected journal write fault",
             ));
         }
     }
-    let _ = point;
+    let _ = (point, path);
     Ok(())
 }
 
 #[cfg(test)]
 thread_local! {
     static FAULT_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static FAULT_TARGET: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
 }
 
 fn with_lock<T>(
@@ -661,8 +785,17 @@ fn journal_error(message: &str) -> PortError {
 mod tests {
     use super::*;
 
-    fn set_fault(point: u8) {
+    fn set_fault_target(point: u8, target: Option<&'static str>) {
         FAULT_POINT.with(|cell| cell.set(point));
+        FAULT_TARGET.with(|cell| *cell.borrow_mut() = target);
+    }
+
+    fn clear_faults() {
+        set_fault_target(0, None);
+    }
+
+    fn set_fault(point: u8) {
+        set_fault_target(point, None);
     }
 
     #[test]
@@ -706,6 +839,173 @@ mod tests {
 
         atomic_write(&target, b"FINAL").expect("normal write");
         assert_eq!(std::fs::read(&target).expect("target"), b"FINAL");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn fresh_journal(name: &str) -> (PathBuf, Journal, u64) {
+        let root = std::env::temp_dir().join(format!(
+            "harnessport-journal-{name}-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let journal = Journal::new(root.clone(), 8, 16).expect("journal");
+        let epoch = journal
+            .initialize(None, "connector-test")
+            .expect("initialize");
+        assert!(
+            matches!(
+                journal.claim(epoch, "dispatch-1", "fingerprint-1").unwrap(),
+                Claim::Claimed
+            ),
+            "fresh dispatch claim"
+        );
+        (root, journal, epoch)
+    }
+
+    fn raw_entry(root: &Path, dispatch_id: &str) -> DispatchEntry {
+        let data: JournalData =
+            serde_json::from_slice(&std::fs::read(root.join(DATA_FILE)).expect("raw journal data"))
+                .expect("raw journal json");
+        data.entries
+            .get(dispatch_id)
+            .cloned()
+            .expect("raw dispatch entry")
+    }
+
+    #[test]
+    fn terminal_commit_pre_and_post_rename_faults_reopen_as_unproven() {
+        for point in [3u8, 4] {
+            let (root, journal, epoch) = fresh_journal(&format!("fault-{point}"));
+            set_fault_target(point, Some(DATA_FILE));
+            let result = journal.finish(
+                epoch,
+                "dispatch-1",
+                Ok(serde_json::json!({"accepted": true, "status": "completed"})),
+            );
+            clear_faults();
+            assert!(result.is_err(), "fault point {point} must propagate");
+            let disk = raw_entry(&root, "dispatch-1");
+            assert_eq!(
+                disk.state,
+                if point == 4 {
+                    "completed"
+                } else {
+                    "dispatching"
+                },
+                "disk state for fault point {point}"
+            );
+            assert!(
+                root.join(COMMIT_FILE).exists(),
+                "prepared marker must remain for point {point}"
+            );
+
+            // Reopen: a completed rename that was not directory-fsynced must be
+            // downgraded to unknown before any duplicate can read it.
+            let reopened = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+            let reopened_epoch = reopened
+                .initialize(Some(epoch), "connector-test")
+                .expect("reopen initialize");
+            assert_eq!(reopened_epoch, epoch);
+            let entry = reopened
+                .dispatch_status(epoch, "dispatch-1")
+                .expect("status")
+                .expect("entry");
+            assert_eq!(
+                entry.state,
+                if point == 4 { "unknown" } else { "dispatching" },
+                "reopened state for point {point}"
+            );
+            assert!(
+                entry.response.is_none(),
+                "no stale response for point {point}"
+            );
+            assert!(
+                !root.join(COMMIT_FILE).exists(),
+                "marker cleared after recovery for point {point}"
+            );
+            match reopened
+                .claim(epoch, "dispatch-1", "fingerprint-1")
+                .expect("duplicate claim")
+            {
+                Claim::Duplicate(entry) => {
+                    assert_ne!(entry.state, "completed");
+                    assert!(entry.response.is_none());
+                }
+                Claim::Claimed => panic!("duplicate identity must never be reclaimed"),
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn terminal_commit_cleanup_fault_fails_closed_and_reopen_downgrades() {
+        let (root, journal, epoch) = fresh_journal("cleanup-fault");
+        set_fault_target(5, Some(COMMIT_FILE));
+        let result = journal.finish(
+            epoch,
+            "dispatch-1",
+            Ok(serde_json::json!({"accepted": true, "status": "completed"})),
+        );
+        clear_faults();
+        assert!(result.is_err(), "marker cleanup failure must propagate");
+        assert_eq!(raw_entry(&root, "dispatch-1").state, "completed");
+        assert!(root.join(COMMIT_FILE).exists());
+
+        let reopened = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+        reopened
+            .initialize(Some(epoch), "connector-test")
+            .expect("reopen initialize");
+        let entry = reopened
+            .dispatch_status(epoch, "dispatch-1")
+            .expect("status")
+            .expect("entry");
+        assert_eq!(entry.state, "unknown");
+        assert!(entry.response.is_none());
+        assert!(!root.join(COMMIT_FILE).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_commit_marker_write_fault_keeps_pending_without_false_completed() {
+        let (root, journal, epoch) = fresh_journal("marker-write-fault");
+        set_fault_target(1, Some(COMMIT_FILE));
+        let result = journal.finish(
+            epoch,
+            "dispatch-1",
+            Ok(serde_json::json!({"accepted": true, "status": "completed"})),
+        );
+        clear_faults();
+        assert!(result.is_err(), "marker write failure must propagate");
+        assert_eq!(raw_entry(&root, "dispatch-1").state, "dispatching");
+        assert!(!root.join(COMMIT_FILE).exists());
+
+        let reopened = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+        reopened
+            .initialize(Some(epoch), "connector-test")
+            .expect("reopen initialize");
+        let entry = reopened
+            .dispatch_status(epoch, "dispatch-1")
+            .expect("status")
+            .expect("entry");
+        assert_eq!(entry.state, "dispatching");
+        assert!(entry.response.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_commit_marker_fails_closed_before_duplicate_lookup() {
+        let (root, _journal, epoch) = fresh_journal("corrupt-marker");
+        std::fs::write(root.join(COMMIT_FILE), b"not-json").expect("corrupt marker");
+        let reopened = Journal::new(root.clone(), 8, 16).expect("reopen journal");
+        let error = reopened
+            .initialize(Some(epoch), "connector-test")
+            .expect_err("corrupt marker must fail closed");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable);
+        let error = reopened
+            .dispatch_status(epoch, "dispatch-1")
+            .expect_err("corrupt marker must fail closed on status");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

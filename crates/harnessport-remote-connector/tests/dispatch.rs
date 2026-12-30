@@ -355,3 +355,56 @@ async fn initialize_fails_closed_when_journal_is_missing_one_half() {
 
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+#[tokio::test]
+async fn pending_terminal_commit_marker_on_reopen_downgrades_without_resend() {
+    let fixture = fixture("commit-marker", NORMAL_ADAPTER_PY, false);
+    let mut connector = Connector::load(fixture.config.clone()).expect("load connector");
+    initialize(&mut connector).await;
+    let dispatch_id = "9".repeat(64);
+    let fingerprint = "8".repeat(64);
+    let params = dispatch_params(&dispatch_id, &fingerprint, "req-1", "marker prompt");
+    let first = connector
+        .handle("adapter.dispatch", params.clone(), Some(scope()))
+        .await
+        .expect("first dispatch");
+    assert_eq!(first["accepted"], true);
+    assert_eq!(send_count(&fixture.counter), 1);
+    close_adapter(&mut connector).await;
+    drop(connector);
+
+    // Simulate a crash after the terminal journal rename but before marker
+    // cleanup: the durable file still says completed, the marker says the
+    // terminal commit was not confirmed.
+    let marker = fixture.state.join("journal.commit");
+    std::fs::write(
+        &marker,
+        serde_json::to_vec(&json!({
+            "version": "r8b/1",
+            "dispatches": [dispatch_id],
+        }))
+        .expect("marker json"),
+    )
+    .expect("write marker");
+
+    let mut reopened = Connector::load(fixture.config.clone()).expect("reopen connector");
+    initialize(&mut reopened).await;
+    assert!(
+        !marker.exists(),
+        "initialize must recover and clear the pending commit marker"
+    );
+    let duplicate = reopened
+        .handle("adapter.dispatch", params, Some(scope()))
+        .await
+        .expect("duplicate dispatch must be deduplicated, not resent");
+    assert_eq!(duplicate["accepted"], false);
+    assert_eq!(duplicate["deduplicated"], true);
+    assert_eq!(duplicate["status"], "outcome_unknown");
+    assert_eq!(
+        send_count(&fixture.counter),
+        1,
+        "recovered unknown entry must not cause a second adapter send"
+    );
+    close_adapter(&mut reopened).await;
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

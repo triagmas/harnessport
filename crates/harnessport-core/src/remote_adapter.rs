@@ -5,7 +5,8 @@ use crate::api::WatchBinding;
 use crate::events::now_rfc3339;
 use crate::grants::GrantScope;
 use crate::remote::{
-    DispatchRecord, R8bManager, RemoteAdapterBinding, RemoteHostConfig, sanitize_error,
+    DispatchClaim, DispatchRecord, R8bManager, RemoteAdapterBinding, RemoteHostConfig,
+    sanitize_error,
 };
 use harnessport_adapter_host::AdapterTransport;
 use harnessport_protocol::errors::{ErrorCode, PortError};
@@ -182,52 +183,8 @@ impl RemoteAdapterTransport {
         }
         let dispatch_id = Self::dispatch_id(&scope, &request_id);
         let fingerprint = Self::fingerprint("sendMessage", &params, &scope);
-        if let Some(existing) = self.manager.dispatch_record(&dispatch_id) {
-            if existing.fingerprint != fingerprint {
-                return Err(PortError::new(
-                    ErrorCode::Conflict,
-                    "dispatch_id уже использован с другим payload fingerprint",
-                ));
-            }
-            match existing.status.as_str() {
-                "completed" => {
-                    return existing.result.ok_or_else(|| {
-                        PortError::new(
-                            ErrorCode::NotVerified,
-                            "dispatch помечен completed без сохранённого результата",
-                        )
-                    });
-                }
-                "failed" => {
-                    return Err(match existing.error {
-                        Some(error) => PortError::new(error.code, error.message),
-                        None => PortError::new(
-                            ErrorCode::EngineError,
-                            "remote dispatch ранее завершился ошибкой",
-                        ),
-                    });
-                }
-                "dispatching" | "unknown" => {
-                    // Outcome is ambiguous: never resend blindly. Return the
-                    // connector's deduplicated/outcome_unknown contract.
-                    return Ok(json!({
-                        "accepted": false,
-                        "deduplicated": true,
-                        "duplicate": true,
-                        "status": "outcome_unknown",
-                        "requestId": request_id,
-                    }));
-                }
-                _ => {
-                    return Err(PortError::new(
-                        ErrorCode::NotVerified,
-                        "неизвестный статус durable dispatch record",
-                    ));
-                }
-            }
-        }
         let now_text = now_rfc3339();
-        self.manager.record_dispatch(
+        let claim = self.manager.claim_dispatch(
             DispatchRecord {
                 dispatch_id: dispatch_id.clone(),
                 fingerprint: fingerprint.clone(),
@@ -241,12 +198,66 @@ impl RemoteAdapterTransport {
                 status: "dispatching".to_string(),
                 result: None,
                 error: None,
+                grant_scope: Some(grant_scope.clone()),
                 created_at: now_text.clone(),
                 updated_at: now_text,
             },
             self.generation,
             &grant_scope,
         )?;
+        match claim {
+            DispatchClaim::Claimed => {}
+            DispatchClaim::Conflict => {
+                return Err(PortError::new(
+                    ErrorCode::Conflict,
+                    "dispatch_id уже использован с другим payload fingerprint",
+                ));
+            }
+            DispatchClaim::Duplicate(existing) => {
+                if existing.fingerprint != fingerprint {
+                    return Err(PortError::new(
+                        ErrorCode::Conflict,
+                        "dispatch_id уже использован с другим payload fingerprint",
+                    ));
+                }
+                match existing.status.as_str() {
+                    "completed" => {
+                        return existing.result.ok_or_else(|| {
+                            PortError::new(
+                                ErrorCode::NotVerified,
+                                "dispatch помечен completed без сохранённого результата",
+                            )
+                        });
+                    }
+                    "failed" => {
+                        return Err(match existing.error {
+                            Some(error) => PortError::new(error.code, error.message),
+                            None => PortError::new(
+                                ErrorCode::EngineError,
+                                "remote dispatch ранее завершился ошибкой",
+                            ),
+                        });
+                    }
+                    "dispatching" | "unknown" => {
+                        // Outcome is ambiguous: never resend blindly. Return the
+                        // connector's deduplicated/outcome_unknown contract.
+                        return Ok(json!({
+                            "accepted": false,
+                            "deduplicated": true,
+                            "duplicate": true,
+                            "status": "outcome_unknown",
+                            "requestId": request_id,
+                        }));
+                    }
+                    _ => {
+                        return Err(PortError::new(
+                            ErrorCode::NotVerified,
+                            "неизвестный статус durable dispatch record",
+                        ));
+                    }
+                }
+            }
+        }
         let call = self
             .manager
             .guarded_call(
