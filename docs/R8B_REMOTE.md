@@ -7,11 +7,13 @@ remote Docker/Podman call or remote engine adapter was executed. Those
 capabilities remain **BLOCKED / NOT VERIFIED** pending separate owner
 approval. R8a native runtime gate (Issue #18) stays OPEN; R9 was not started.
 
-Rework (2026-12-30) hardens local-path/file modes, durable writes, dispatch
-terminal outcomes, post-await authorization and channel-binding checks, detach
-ambiguity, and bounded stdio framing. Rework verification was run **F:-only**;
-POSIX-mode-dependent positive tests are **BLOCKED** on F: drvfs (details and
-exact suite counts in `docs/reviews/2026-12-30-r8b-evidence.md`).
+Two rework passes (2026-12-30) harden local-path/file modes, durable writes,
+dispatch terminal outcomes, post-await authorization and channel-binding
+checks, detach ambiguity, bounded stdio framing, atomic dispatch claims,
+reconciliation authority, connect config snapshots and post-rename commit
+recovery. Rework verification was run **F:-only**; POSIX-mode-dependent
+positive tests are **BLOCKED** on F: drvfs (details and exact suite counts in
+`docs/reviews/2026-12-30-r8b-evidence.md`).
 
 ## Architecture
 
@@ -254,7 +256,7 @@ validated at the boundary.
 | `container.inspect` | Sanitized detail for exact `runtime` + `container_id` from the latest inventory; daemon id derived from the runtime endpoint; no endpoint commands supplied by Core. |
 | `adapter.open` | Opens an allowlisted adapter (ref-counted share); returns `engine_id` for Core binding verification. |
 | `adapter.rpc` | Relays only the allowlisted deterministic R7 adapter methods (`detect`, `getCapabilities`, `listSessions`, `getHistory`, `attachSession`, `pollAttachment`, `detachAttachment`, `watchSession`, `sendCount`) with scope checks and bounded params; unknown methods rejected. |
-| `adapter.dispatch` | Validates `dispatch_id`/`fingerprint` (64 hex), scope, sessionRef environment/engine and requestId; **atomically claims** the durable journal entry before one adapter `sendMessage`, then stores sanitized result/error. A failed claim makes zero adapter calls. Duplicate `dispatch_id`: same fingerprint returns stored status/result without adapter call; different fingerprint → `CONFLICT`. An ambiguous in-flight entry returns `outcome_unknown`/duplicate without blind resend. If the terminal journal save fails, the connector returns `JOURNAL_UNAVAILABLE`, shuts the adapter and never reports success; a corrupt/partial journal fails closed before any adapter call. |
+| `adapter.dispatch` | Validates `dispatch_id`/`fingerprint` (64 hex), scope, sessionRef environment/engine and requestId; **atomically claims** the durable journal entry before one adapter `sendMessage`, then stores sanitized result/error. A failed claim makes zero adapter calls. Duplicate `dispatch_id`: same fingerprint returns stored status/result without adapter call; different fingerprint → `CONFLICT`. An ambiguous in-flight entry returns `outcome_unknown`/duplicate without blind resend. Terminal writes use a two-phase `journal.commit` marker; a pending marker on reopen downgrades unconfirmed terminal entries to `unknown` before duplicate lookup. If the terminal journal save fails, the connector returns `JOURNAL_UNAVAILABLE`, shuts the adapter and never reports success; a corrupt/partial journal fails closed before any adapter call. |
 | `adapter.dispatch_status` | Read-only lookup by `dispatch_id`; absence of a record does not prove non-execution. |
 | `adapter.close` | Decrements handle reference; only closes/kills the adapter child when refcount reaches zero. |
 | `events.subscribe` | Validates stream name and returns the stream's current connector cursor and journal epoch (no mutation of Core cursor). |
@@ -268,8 +270,16 @@ bounded dispatch entries and bounded event streams. A journal that was
 initialized but is missing one of its files or corrupt fails closed with
 `JOURNAL_UNAVAILABLE`; a fresh journal is initialized once with an epoch.
 Check+claim is serialized with an exclusive OS file lock so two connector
-processes cannot both claim the same `dispatch_id`. On connector restart the
-journal survives; an absent record still never authorizes automatic resend.
+processes cannot both claim the same `dispatch_id`. Terminal writes use a
+two-phase `journal.commit` marker listing the affected dispatch ids: the marker
+is written and synced first, then journal data is written/renamed and its
+parent synced, then the marker is removed and the directory synced again. On
+reopen/initialize, any pending marker downgrades its listed terminal entries to
+`unknown` with response/error cleared before normal serving; corrupt markers or
+marker cleanup failure fail closed. A duplicate after recovery returns
+`outcome_unknown` and still performs no second adapter send. On connector
+restart the journal survives; an absent record still never authorizes
+automatic resend.
 
 ## Host lifecycle and reconnect
 
@@ -300,23 +310,42 @@ retry goes `offline`. Non-retryable failures map to `identity_mismatch`,
 
 ## Durable Core state and event replay
 
-Core stores `r8b-state.json` inside its state directory. Saves use a unique
-`create_new` temp file (never a fixed `.tmp` path), request mode `0600`,
-`fsync` the file, rename atomically and `fsync` the parent directory on Unix;
-open/write/permission/rename/sync errors are propagated, and only the temp file
-created by that save is removed on pre-rename failure. A failed save rolls back
-the in-memory mutation in the affected operation. The file contains version,
+Core stores `r8b-state.json` inside its state directory. Plain saves
+(including a new dispatch claim) use a unique `create_new` temp file (never a
+fixed `.tmp` path), request mode `0600`, `fsync` the file, rename atomically
+and `fsync` the parent directory on Unix; open/write/permission/rename/sync
+errors are propagated, and only the temp file created by that save is removed
+on pre-rename failure. Terminal state transitions add a two-phase marker
+`r8b-state.commit`: the marker lists affected dispatch ids and is written and
+fsynced first, then state is written, renamed and parent-synced, then the
+marker is removed and the directory synced again. On load, terminal records
+listed by a pending marker are downgraded to `unknown` with result/error
+cleared before the marker is cleared; a missing/corrupt marker or failed
+recovery fails Core startup closed. A failed plain save rolls back the
+in-memory mutation in the affected operation. The file contains version,
 per-host journal epoch, observe attachments, per-stream cursor/epoch, bounded
 seen-event ids (512) and bounded dispatch records (4096). Corrupt state or
 wrong version fails Core startup closed. On load, undetached observation
 attachments are marked `interrupted` and persisted.
 
-Dispatch outcomes are durable before/after the remote call: a failed claim
-save rolls back and makes zero adapter calls; a terminal save or
+Dispatch claims are serialized under `state`→`config` with config generation,
+live grant and captured grant scope verification. Existing same-fingerprint
+records are returned unchanged (never overwritten), a different fingerprint is
+a conflict, and the 4096 hard cap fails closed for new ids without evicting
+pending, unknown or terminal tombstones. A failed claim save rolls back and
+makes zero adapter calls; if the claim was in fact persisted after rename, it
+is retained in memory so a retry cannot resend. A terminal save or
 grant/config-generation recheck failure leaves the record `unknown` with no
-result and returns an error, never `completed`; ambiguous in-flight entries are
-reconciled read-only and never resent. At-most-once holds for in-flight calls:
-Core never retries a dispatch after an ambiguous failure.
+result and returns an error, never `completed`. Reconciliation on
+connect/reconnect only reads `adapter.dispatch_status`; it commits a terminal
+result only when the connector entry's dispatch id/fingerprint, the stored
+record snapshot, config generation, runtime/connection sequence, online state,
+exact current channel, host/binding identity and stored plus live grant scope
+all still match, under `state`→`hosts`→`config`. Ambiguous in-flight entries
+are never resent: Core never retries a dispatch after an ambiguous failure. A
+connect attempt captures host/config generation/runtime sequence together and
+revalidates before launch and after handshake/install, so a config change
+during launch cannot install a stale channel or persist the launched epoch.
 
 Post-await authorization: every channel call is bound to a captured config
 generation, `connect_seq` and exact channel `Arc`; before using or exposing a
@@ -358,7 +387,9 @@ resend), and its journal remains.
 ## Not verified / limits
 
 - Real OpenSSH transport, real remote host/account, real connector deployment
-  and network loss/reconnect are **NOT VERIFIED / BLOCKED**.
+  and network loss/reconnect are **NOT VERIFIED / BLOCKED**. Real power-loss
+  durability of commit markers is also **NOT VERIFIED**; only deterministic
+  fault-injection and reopen tests ran.
 - Real remote Docker/Podman inventory/inspect and remote engine adapters/Task
   E2E are **NOT VERIFIED / BLOCKED**; hermetic fake peers and fake executables
   are not production certification.

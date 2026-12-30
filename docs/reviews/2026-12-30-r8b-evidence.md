@@ -1,14 +1,17 @@
 # R8b evidence — 2026-12-30
 
 Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Rework (2026-12-30) was verified **F:-only** with no C: fallback and no
-weakened mode checks. Fixture/direct gaps: in-memory/direct unit suites pass,
-while mode-dependent fixtures and suites requiring 0700 state dirs or
-executable bits are **BLOCKED** on F: drvfs. **Real SSH/network/remote host,
-real remote Docker/Podman, real remote Engine Adapters/Tasks and Windows/macOS
-gates are BLOCKED / NOT VERIFIED**. This is not production certification and
-does not close the R8a runtime gate (Issue #18 remains OPEN). R9/UI was not
-started.
+yet**. Two rework passes (2026-12-30) were verified **F:-only** with no
+fallback outside F: or on C:, and no weakened mode checks. The second rework
+code commit `e176d2fde7022d2d10893e7fcd1a67285efc293c` hardens atomic dispatch
+claims/retention, reconciliation authority, connect config snapshots and
+post-rename commit recovery in Core and the remote connector. Fixture/direct
+gaps: in-memory/direct unit suites pass, while mode-dependent fixtures and
+suites requiring 0700 state dirs or executable bits are **BLOCKED** on F:
+drvfs. **Real SSH/network/remote host, real remote Docker/Podman, real remote
+Engine Adapters/Tasks and Windows/macOS gates are BLOCKED / NOT VERIFIED**.
+This is not production certification and does not close the R8a runtime gate
+(Issue #18 remains OPEN). R9/UI was not started.
 
 ## Scope and invariants
 
@@ -23,7 +26,7 @@ started.
   no Docker/Podman container/image operation, no WSL distro start, no
   QEMU/KVM, no C: writes, no system install/change, no paid CI. All rework
   work, test state and logs are on F:; the earlier pre-rework run used
-  ephemeral `/tmp` for hermetic test state only and is superseded.
+  ephemeral scratch outside F: for hermetic test state only and is superseded.
 - Environment: Ubuntu 26.04.1 LTS on Linux
   6.18.58.1-microsoft-standard-WSL2 x86_64. `rustc 1.100.1
   (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`,
@@ -31,56 +34,67 @@ started.
   server was used.
 - Rework worktree: same `impl/r8b-remote` worktree, base
   `f89234ae4f71acab9af00f1daa000ec77da833a6`, pre-rework branch tip
-  `ba33671b2f4f1aba572056322e16d11900f6e5e1`. Rework edits are committed
-  normally on top; no merge/force-push/Issue/PR changes beyond updating the
-  existing PR #24 and Issue #23 comment.
-- Log directory for rework: `/mnt/f/_tmp/r8b-rework-2026-12-30/logs/` (F:).
-  Earlier pre-rework logs remain in `/mnt/f/_tmp/r8b-impl-2026-12-30/logs/`
-  and are historical only.
-- Rework test state and `TMPDIR` are under
-  `/mnt/f/_tmp/r8b-rework-2026-12-30/tmp` (F:). No `/tmp` or C: build/test
-  fallback was used. F: 9p drvfs reports `0777 triag:triag` for every file/dir
-  after `chmod`; `fsync` on files/dirs succeeds but POSIX mode/executable bits
-  are not enforced. `mount -o loop` for an ext4 scratch image failed with rc
-  32; no remote runtime/WSL/QEMU/loop workaround was used, so mode-dependent
-  positive tests are honestly **BLOCKED** on F: rather than waived. The prior
-  pre-rework 385-pass run on ext4 `/tmp` is superseded by this F:-only
-  rework gate and is not reused as current evidence.
-- Rework RED/GREEN: the 15 new Core regression tests were first run against
-  the pre-rework code (`red-core-remote-tests.log`): **14 failed, 7 passed**
-  (6 pre-existing tests + 1 new test passed; the other 14 new tests failed).
-  After implementation (`core-lib-tests-all-1.log`): Core `remote::tests`
-  **15 passed, 6 failed**; all 6 remaining failures are F: drvfs mode blocks
-  (5 pre-existing + 1 new mode-gated ssh argv test), and the Core lib total is
-  **28 passed, 11 failed** where the other 5 failures are pre-existing 0700
-  state-dir checks. Connector journal/framing/dispatch tests were added
-  alongside their fixes; there is **no pre-fix RED run** for those connector
-  tests (they did not replace an earlier green test) and they are reported
-  GREEN only.
+  `ba33671b2f4f1aba572056322e16d11900f6e5e1`. The first rework produced code
+  commit `552698a6ab8b475fce7ce0a2de00600cb09398f6` and docs diagnostics commit
+  `7d430f13aaaac620665da20aaf9f23d9c3666d9e`; the second rework code commit is
+  `e176d2fde7022d2d10893e7fcd1a67285efc293c`, followed by docs/evidence
+  updates. Commits are normal; no merge/force-push/Issue/PR changes beyond
+  updating the existing PR #24 and Issue #23 comment.
+- Log directory for the rework runs is on the F: volume; log names in this
+  document are relative to that directory. Earlier pre-rework logs are kept
+  separately as historical only.
+- Rework test state and `TMPDIR` are in an F:-only scratch tree. No build/test
+  fallback outside F: or on C: was used. F: 9p drvfs reports `0777` for every
+  file/dir after `chmod`; `fsync` on files/dirs succeeds but POSIX
+  mode/executable bits are not enforced. `mount -o loop` for an ext4 scratch
+  image failed with rc 32; no remote runtime/WSL/QEMU/loop workaround was
+  used, so mode-dependent positive tests are honestly **BLOCKED** on F:
+  rather than waived. The earlier pre-rework 385-pass run on ephemeral ext4
+  scratch is superseded by the F:-only rework gates and is not reused as
+  current evidence.
+- Rework RED/GREEN: the first rework's 15 new Core regression tests were
+  first run against the pre-rework code (`red-core-remote-tests.log`): **14
+  failed, 7 passed** (6 pre-existing tests + 1 new test passed; the other 14
+  new tests failed). After first implementation (`core-lib-tests-all-1.log`):
+  Core `remote::tests` **15 passed, 6 failed**; all 6 remaining failures were
+  F: drvfs mode blocks (5 pre-existing + 1 new mode-gated ssh argv test), and
+  the Core lib total was **28 passed, 11 failed** where the other 5 failures
+  were pre-existing 0700 state-dir checks. The second rework adds **9 Core
+  `remote::tests` + 5 connector tests** (4 library + 1 direct dispatch) = 14
+  tests, all GREEN; they were written together with their fixes, so there is
+  **no separate pre-fix RED run** for the second pass. Final focused results
+  are Core `remote::tests` **24 passed, 6 failed**, connector `--lib` **9
+  passed, 0 failed** and direct dispatch **5 passed, 0 failed**.
 - SSH transport tests use fake `ssh` scripts or an in-process fake peer; the
   connector tests use fake adapter/runtime fixtures and temporary journals.
   No real host key, credential, prompt, history or user data was read or
   stored. `dispatch`/state/event journals contain only synthetic test data.
 
-## Executed gates (rework final runs, F:-only)
+## Executed gates (second rework final runs, F:-only)
 
 | Command | Exit | Result | Log |
 |---|---:|---|---|
-| `cargo fmt --all -- --check` | 0 | clean | `fmt-check-final.log` |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | clean | `clippy-workspace-final.log` |
-| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **256 passed, 151 failed, 0 ignored**, 54 suites; all 151 failures diagnostically attributed to F: drvfs environment blocks (table and per-test diagnostics below); **not a PASS gate** | `full-cargo-test-workspace-2.log` |
-| `node --test adapters/*/test/*.test.mjs tools/scan-secrets.test.mjs` | 1 | **83 passed, 1 failed, 0 skipped**; failure `PATH resolver skips directory and non-executable entries` because F: drvfs does not enforce executable bits (input `hp-dsh-noexec-*/dsh` was treated as executable) | `node-tests.log` |
-| `node daemon/test/catalog.mjs` | 0 | **8/8** | `node-catalog.log` |
-| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | **183 of 284 enumerated files scanned: 180 UTF-8 text + 3 PNG OCR; 101 skipped (100 other, including `.rs`/`.toml` and new `tests/dispatch.rs`, + 1 NUL-skipped `rollback.log`); no token/key-pattern matches in scanned content only** | `ocr-tracked.log` |
+| `cargo fmt --all -- --check` | 0 | clean | `rework2-fmt-check-final.log` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | clean | `rework2-clippy-final.log` |
+| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **270 passed, 151 failed, 0 ignored**, 54 suites; all 151 failures diagnostically attributed to F: drvfs environment blocks (table and per-test diagnostics below); **not a PASS gate** | `rework2-full-workspace.log` |
+| `node --test adapters/*/test/*.test.mjs tools/scan-secrets.test.mjs` | 1 | **83 passed, 1 failed, 0 skipped** (stable rerun); failure `PATH resolver skips directory and non-executable entries` because F: drvfs does not enforce executable bits (input `hp-dsh-noexec-*/dsh` was treated as executable) | `rework2-node-tests-retry.log` |
+| `node daemon/test/catalog.mjs` | 0 | **8/8** | `rework2-node-catalog-final.log` |
+| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | **183 of 284 enumerated files scanned: 180 UTF-8 text + 3 PNG OCR; 101 skipped (100 other, including `.rs`/`.toml`, + 1 NUL-skipped `rollback.log`); no token/key-pattern matches in scanned content only** | `rework2-ocr-tracked.log` |
+
+Node note: a first combined Node run that overlapped the full Rust workspace
+compile logged 84/84 (`rework2-node-tests-final.log`), but it was not
+reproducible: running the DSH test file alone and a quiet combined rerun both
+fail the exec-bit test as expected on F: drvfs. The conservative,
+reproducible Node result reported here is **83/84**.
 
 ### F: drvfs workspace failures (all environment-blocked)
 
 `cargo test --workspace` was run entirely on F:. Full test names are in
-`full-cargo-test-workspace-2.log`; suite breakdown:
+`rework2-full-workspace.log`; suite breakdown:
 
 | Package / target | Passed / failed | Cause on F: |
 |---|---:|---|
-| harnessport-core lib | 28 / 11 | 5 pre-existing 0700 state-dir checks; 6 `remote::tests` local file mode checks |
+| harnessport-core lib | 37 / 11 | 5 pre-existing 0700 state-dir checks; 6 `remote::tests` local file mode checks |
 | core tests `auth_security` | 2 / 4 | 0700 state dir rejected |
 | core tests `local_api` | 6 / 24 | 0700 state dir rejected |
 | core tests `r7_api` | 0 / 22 | 0700 state dir rejected |
@@ -102,7 +116,7 @@ No semantic assertion failure other than the expected mode-code displacement
 `PermissionRequired` first) was observed in these F: failures.
 
 **Diagnostic attribution of all 151 failures (not inferred from suite counts):**
-`failure-diagnostics.log` parses the 151 `test ... FAILED` lines and matches
+`rework2-failure-diagnostics.log` parses the 151 `test ... FAILED` lines and matches
 all 151 to their corresponding 151 `---- <name> stdout ----` panic blocks
 (sequence match per suite), yielding: **128** explicit 0700 state-dir checks
 (`небезопасные права каталога состояния / нужен доступ только владельцу`),
@@ -113,25 +127,25 @@ tests whose captured panic is `json response: EOF` because the test fixture
 suppresses child stderr, and **3** `watch_startup` tests whose captured panic
 is `daemon не сообщил адрес: Disconnected` because the daemon's stderr is piped
 but unread. The last two groups are indirect in the test output; both are
-resolved by direct reproduction on the exact fixture artifacts from that run
-(`diagnostic-repros.log`): all 4 connector configs have mode `777` and the
+resolved by direct reproduction on the exact fresh fixture artifacts from that run
+(`rework2-diagnostic-repros.log`): all 4 connector configs have mode `777` and the
 shipped binary exits 1 with `remote config не должен быть group/world-writable`;
 all 3 watch state dirs have mode `777` and `harnessportd` exits 1 with
 `небезопасные права каталога состояния: нужен доступ только владельцу (0700)`.
 These attributions sum to 128 + 13 + 1 + 2 + 4 + 3 = **151**; the confirmed
-gate result remains **256 passed, 151 failed, 0 ignored** (not a PASS).
+gate result remains **270 passed, 151 failed, 0 ignored** (not a PASS).
 
 ### Focused rework suites
 
 | Suite | Result | Log |
 |---|---|---|
-| `cargo test -p harnessport-core --lib remote::tests::` | **15 passed, 6 failed** (6 are F: mode blocks: config/ssh argv/pin/channel-exit); 14 of 15 new tests pass, the one new mode-gated positive ssh argv test is F:-blocked; `known_hosts` is the only pre-existing passing test on F: | `core-lib-tests-all-1.log`, pre-fix RED `red-core-remote-tests.log` |
-| `cargo test -p harnessport-remote-connector --lib` + `--test dispatch` | **5 passed, 0 failed** and **4 passed, 0 failed** (7 added connector tests: journal atomic-write fault injection, 2 framing, 4 dispatch; direct config/journal fixtures bypass config-file mode check; production `ConnectorConfig::load` remains fail-closed) | `connector-lib-dispatch-tests-2.log` |
+| `cargo test -p harnessport-core --lib remote::tests::` | **24 passed, 6 failed** (30 tests total; 6 are F: mode blocks: config rejection, ssh argv/profile/pin and channel-exit; all 9 second-pass tests pass; `known_hosts` is one of the pre-existing passing tests on F:) | `rework2-core-remote-tests-final.log`; first-pass pre-fix RED `red-core-remote-tests.log` |
+| `cargo test -p harnessport-remote-connector --lib` + `--test dispatch` | **9 passed, 0 failed** and **5 passed, 0 failed** (12 connector tests added across both reworks: journal atomic-write fault injection, 2 framing, terminal commit-marker recovery fault tests, 6 dispatch/direct tests; direct config/journal fixtures bypass the config-file mode check; production `ConnectorConfig::load` remains fail-closed) | `rework2-connector-lib-final.log`, `rework2-connector-dispatch-final.log` |
 
-Tracked-tree OCR method: `git archive HEAD` exported to an F: scratch
-directory (same method as prior R8a evidence; untracked nested worktrees/target
-are never scanned). The scanner's summary line `файлов всего: 284; текст: 181;
-PNG: 3; прочее: 101` sums to 285 because
+Tracked-tree OCR method: `git archive HEAD` of the second-rework final tree
+was exported to an F: scratch directory (same method as prior R8a evidence;
+untracked nested worktrees/target are never scanned). The scanner's summary
+line `файлов всего: 284; текст: 181; PNG: 3; прочее: 101` sums to 285 because
 `docs/reviews/2026-12-28-r8a-t3-attempt1/rollback.log` is classified as text
 but contains NUL, so it is appended to `skipped` without leaving `textFiles`.
 Distinct archive split is 181 text-classified (180 scanned as UTF-8 + 1
@@ -145,7 +159,7 @@ NUL-containing text file to `skipped` without removing it from `textFiles`;
 line 227 prints `textFiles.length` and `skipped.length`, yielding the
 285-element sum. The 100+1 breakdown is not printed by the scanner; a separate
 per-file recheck of the same 284-file archive (same basename/TEXT_EXT rules,
-saved as `ocr-split-check.log` with inline per-file classification output)
+saved as `rework2-ocr-split.log` with inline per-file classification output)
 found: total 284, text 181, PNG 3, initial other 100, NUL only
 `docs/reviews/2026-12-28-r8a-t3-attempt1/rollback.log`; scanned = 180 text + 3
 PNG = 183, skipped = 100 + 1 = 101, and 181 + 3 + 100 = 284.
@@ -161,39 +175,41 @@ actually scanned**, not across all 284 enumerated files. This is a pre-existing
 limitation of `tools/scan-secrets.mjs`, unchanged in R8b; Rust/Node tests and
 fmt/clippy cover code behavior but are not secret scanning.
 
-Scans were run on the rework implementation/docs commit `git archive HEAD`;
-the run exited 0 with no token/key-pattern matches in the scanned content. The
-pre-push history hook likewise reported its own text/PNG scan (with binary
-others reported separately) and no matches; that report covers only what the
-hook scanned and does not establish coverage of unscanned files.
+Scans were run on the second-rework final tracked-tree archive; the run exited
+0 with no token/key-pattern matches in the scanned content. Pre-push hooks
+were not bypassed; the hook's own text/PNG scan covers only what that hook
+scanned and does not establish coverage of unscanned files.
 
-Pre-rework focused suites (all exit 0 on ext4 `/tmp`; superseded by the
-F:-only rework table above and kept only as history) were: Core unit 6/0,
+Pre-rework focused suites (all exit 0 on ephemeral ext4 scratch; superseded by
+the F:-only rework table above and kept only as history) were: Core unit 6/0,
 Core integration 10/0, connector binary 4/0, shipped daemon 3/0. The workspace
 total then was 385 tests (25 new R8b implementation tests on the earlier
-360-test baseline). The rework adds 15 Core unit tests and 7 connector
+360-test baseline). The first rework added 15 Core unit tests and 7 connector
 unit/direct tests (journal atomic-write, 2 framing, 4 dispatch = 22 new;
-385 + 22 = 407 total enumerated by the F: workspace run, which reports 256
-passed/151 failed, and 54 suites).
+385 + 22 = 407 total enumerated by its F: run: **256 passed, 151 failed, 0
+ignored**, 54 suites). The second rework adds 9 Core unit tests and 5
+connector tests = 14 new, so the fresh F: run enumerates **421 tests: 270
+passed, 151 failed, 0 ignored**, 54 suites. All 14 new tests pass; the 151
+failures are the same F: environment-blocked tests as the first run.
 
 Schema snapshot: generated/updated `sdk/schema/v1/remote-host-status.json`,
 `remote-capabilities.json`, `remote-event.json`; additive enum/field changes
 are reflected in regenerated `environment-descriptor.json`,
-`jsonrpc-response.json`, `port-error.json`. In the F: rework run
-`harnessport-protocol` `tests/schema.rs` passed (2/0). `tools/scan-secrets.test.mjs`
-passed; Node tests are 83/84 with the one exec-bit test blocked on F: and
-catalog 8/8 passed.
+`jsonrpc-response.json`, `port-error.json`. In the fresh F: run
+`harnessport-protocol` `tests/schema.rs` passed (2/0). The scanner's own Node
+tests pass; the stable Node suite result is 83/84 with the one exec-bit test
+blocked on F: drvfs, and catalog is 8/8.
 
 ## What is covered by fixtures
 
-- **Core unit (`remote::tests`, 21; 15 pass / 6 F:-blocked):**
+- **Core unit (`remote::tests`, 30; 24 pass / 6 F:-blocked):**
   - original 6: exact pinned SSH argv and hardening options; active
     `ssh_config` rejected before spawn, comment-only config never passed to
     ssh; host key pin mismatches and unsafe paths rejected; `known_hosts`
     rejects hashed/wildcard/comma/multiple lines; strict config rejects
     unknown fields; `SshChannel` detects an already-exited ssh child before
     the next RPC.
-  - rework 15: no mode-probe canary/symlink clobber (mode checks unconditional);
+  - first rework 15: no mode-probe canary/symlink clobber (mode checks unconditional);
     local path ambiguity/spaces/escapes/OpenSSH `%` tokens rejected;
     exact `-i` identity and `UserKnownHostsFile` effective path argv
     (F: blocked by mode); Core state save ignores pre-existing fixed `.tmp`
@@ -207,6 +223,17 @@ catalog 8/8 passed.
     `daemon_id` fails closed without mutation; refresh inventory invalidates
     observe attachments when daemon changes; attach rejects candidate absent
     from latest inventory.
+  - second rework 9: dispatch hard-cap retains pending/unknown/terminal
+    tombstones and never evicts (same-fingerprint duplicates return the
+    stored record, conflicts fail, new identities fail closed at 4096);
+    concurrent claims over two transports send at most one channel RPC and
+    reject a changed fingerprint; reconcile commits only a matching proved
+    entry identity and exact record snapshot, and rejects revoked grant,
+    replaced binding, or a record changed after the await; terminal state
+    save faults at pre-rename and post-rename/pre-directory-sync points never
+    reopen as completed, and marker cleanup failure fails closed then recovers;
+    connect rejects a config change during launch and persists no launched
+    epoch.
 - **Core integration (`tests/remote.rs`, 10; all 10 F:-blocked by config
   mode):**
   - trusted peer: capabilities flags, configured→online with one launch,
@@ -245,7 +272,7 @@ catalog 8/8 passed.
   allowlist/handshake fail-closed; corrupt or missing expected journal fails
   closed; open/close refcounts share one adapter child; cross-process dispatch
   at-most-once with two connector processes and conflict rejection.
-- **Connector unit/direct rework (`--lib` 5/5, `tests/dispatch.rs` 4/4):**
+- **Connector unit/direct rework (`--lib` 9/9, `tests/dispatch.rs` 5/5):**
   token/runtime validation; dispatch result sanitization; journal atomic-write
   fault injection at write/file-sync/rename/parent-sync points propagates
   errors, cleans only its own temp and preserves previous target on pre-rename
@@ -255,7 +282,13 @@ catalog 8/8 passed.
   second send; terminal journal-save failure returns `JOURNAL_UNAVAILABLE`,
   keeps one send, duplicate/restart fail closed on corrupt journal; corrupt or
   partial journal and missing-half journal fail closed with zero adapter calls.
-  These direct tests construct `ConnectorConfig` in memory; production
+  The second rework adds 4 library tests for the terminal commit marker
+  (pre/post-rename and cleanup faults reopen as unproven; marker-write fault
+  keeps pending; corrupt marker fails closed before duplicate lookup) and 1
+  direct-dispatch integration test that leaves a commit marker on a completed
+  journal, reopens the connector, and verifies initialize clears the marker
+  while a duplicate returns `outcome_unknown` with send count still 1. These
+  direct tests construct `ConnectorConfig` in memory; production
   `ConnectorConfig::load` fail-closed mode path is blocked on F:.
 - **Shipped daemon (`r8b_daemon.rs`, 3; all 3 F:-blocked):** actual
   `harnessportd` binary rejects unsafe R8b config before spawning ssh;
@@ -272,7 +305,7 @@ catalog 8/8 passed.
   it locked `r7_config` twice in one iterator expression while resolving a
   binding. Fixed to one lock; the isolated R7 headless test and then the full
   workspace suite passed. The cancelled run before the fix is not presented
-  as evidence; the final clean pre-rework run on ext4 `/tmp` was
+  as evidence; the final clean pre-rework run on ephemeral ext4 scratch was
   `cargo-test-workspace.log` (superseded by the F:-only rework records).
 - Clippy caught collapsible `if`s, an unnecessary `format!`, a manual
   `contains`, `Vec::new`+pushes, `filter(...).last()/next_back()` lint, and an
@@ -312,6 +345,31 @@ catalog 8/8 passed.
   generation (test-only `GrantStore::expire_all_for_test`), so it exercises
   expiry during the awaited poll without wall-clock sleep; the full F: run
   completed with the fixed test.
+- Second rework closed crash-consistency and authority races left after the
+  first pass. Core dispatch claims serialize under `state`→`config`, verify
+  config generation, live grant and captured grant scope, return same-
+  fingerprint duplicates unchanged, treat different fingerprints as
+  conflicts, and fail closed at the 4096 cap without evicting pending,
+  unknown or terminal tombstones; the remote adapter makes at most one channel
+  RPC from the atomic claim outcome. Reconciliation validates connector entry
+  identity, exact record snapshot, config generation, runtime/connection
+  sequence, online state, exact current channel, host/binding identity and
+  stored plus live grant scope under `state`→`hosts`→`config` before
+  committing a terminal result; mismatches mutate nothing, and a failed save
+  leaves `unknown` with no result. Connect captures host, config generation and
+  runtime sequence under one lock and revalidates before launch and after
+  handshake/install, so a config change during launch cannot install a stale
+  channel or persist the launched epoch. Core terminal state writes and
+  connector terminal journal writes now use two-phase commit markers: the
+  marker lists dispatch ids, terminal state is written and parent-synced, then
+  the marker is removed with its own directory sync; on reopen, terminal
+  records listed by a pending marker are downgraded to `unknown` /
+  `outcome_unknown` with results/errors cleared, and corrupt markers fail
+  closed.
+- Second-rework clippy fixes: boxed the `DispatchClaim::Duplicate` variant,
+  grouped reconcile entry fields, reduced a test helper's argument count and
+  removed a needless `HostOs` clone; behavior is unchanged and workspace
+  clippy is clean.
 
 ## Not verified / blockers unchanged
 
@@ -324,6 +382,10 @@ catalog 8/8 passed.
 - **Real remote Engine Adapters/Tasks:** real remote R7 discovery/session/Task
   E2E, remote MCP (not implemented), remote cancel (not implemented/verified)
   and Task-in-container (not implemented) are **BLOCKED / NOT VERIFIED**.
+- **Real crash/power-loss durability:** commit-marker and atomic-write
+  protocols are exercised with deterministic fault injection and reopen tests,
+  not by a real power loss or filesystem reordering; real host crash/power-loss
+  behavior remains **BLOCKED / NOT VERIFIED**.
 - **R8a gate:** Issue #18 remains **OPEN**; R8a native runtime A/B/C and OCI
   build/run remain **BLOCKED / NOT VERIFIED** (R8b does not close them).
 - **Platforms:** Windows native and macOS gates were **NOT RUN / BLOCKED** in
@@ -336,7 +398,7 @@ catalog 8/8 passed.
   config/identity, executable ssh program, connector binary config check),
   Unix-socket daemon tests and the Node exec-bit test are **BLOCKED / NOT
   VERIFIED**; exact failing suites/counts are in the table above. No mode
-  check was weakened and no `/tmp` or C: fallback was used.
+  check was weakened and no build/test fallback outside F: or on C: was used.
 - **R9/UI:** not started; client `/v1/events` and UI were not changed.
 - **Merge:** no merge is performed; the grouped PR awaits owner review.
 

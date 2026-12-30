@@ -17,26 +17,26 @@ Legend:
 - **NOT IMPLEMENTED** — no execution path exists in R8b.
 - **NOT RUN** — platform not available in this environment.
 
-Global gate status (2026-12-30 rework, **F:-only**, no C: fallback):
+Global gate status (second rework, **F:-only**, no C: fallback):
 `cargo fmt --check` 0; `cargo clippy --workspace --all-targets -- -D warnings`
-0; `cargo test --workspace --no-fail-fast` on F: **256 passed, 151 failed, 0
+0; `cargo test --workspace --no-fail-fast` on F: **270 passed, 151 failed, 0
 ignored** (54 suites). All 151 failures are environment blocks caused by F:
 drvfs reporting `0777` for state dirs/files and not enforcing executable/
 private bits (plus unix-socket `EOPNOTSUPP`); exact failing targets/counts are
 in the evidence doc and full log. Mode-dependent positive claims remain
-**BLOCKED** on F:. Focused rework suites that do not require mode-enforced
-state/config fixtures are green: Core `remote::tests` **15 passed, 6 failed
-(F: mode blocks)**, connector library **5/5**, direct connector dispatch
-**4/4**. Node tests **83/84** (the single failure is the PATH resolver
-non-executable-bit test, blocked on F: drvfs); catalog **8/8**; tracked-tree
-OCR scanned **183 of 284 enumerated files** (180 UTF-8 text + 3 PNG OCR) with
-**0 token/key-pattern matches in scanned content only**; 101 files were skipped
-(100 other, including `.rs`/`.toml`/new `dispatch.rs`, + 1 NUL `rollback.log`)
+**BLOCKED** on F:. Focused second-rework suites that do not require
+mode-enforced state/config fixtures are green: Core `remote::tests` **24
+passed, 6 failed (F: mode blocks)**, connector library **9/9**, direct
+connector dispatch **5/5**. Node tests **83/84** (the single failure is the
+PATH resolver non-executable-bit test, blocked on F: drvfs); catalog **8/8**;
+tracked-tree OCR scanned **183 of 284 enumerated files** (180 UTF-8 text + 3
+PNG OCR) with **0 token/key-pattern matches in scanned content only**; 101
+files were skipped (100 other, including `.rs`/`.toml`, + 1 NUL `rollback.log`)
 and are not covered by that gate (details in evidence). Environment: Ubuntu 26.04.1
 LTS on Linux 6.18.58.1-microsoft-standard-WSL2 x86_64; rustc/cargo 1.100.1;
 Node v22.23.5. Real SSH/network/Docker/Podman/remote engine operations were not
-performed. The earlier 385-pass ext4-`/tmp` run predates the rework and is not
-reused as current gate evidence.
+performed. The earlier 385-pass ext4-scratch run predates the reworks and is
+not reused as current gate evidence.
 
 ## Capability status
 
@@ -51,16 +51,17 @@ reused as current gate evidence.
 | Host lifecycle (connect/disconnect/offline) | **Fixture PASS on mode-enforcing FS; F: BLOCKED** | `tests/remote.rs::trusted_peer_inventory_container_attach_detach_is_observe_only`; `reconnect_is_bounded_and_ends_offline` | Real SSH/network lifecycle **BLOCKED / NOT VERIFIED** |
 | Bounded reconnect/backoff and non-retry identity failures | Fixture PASS (in-memory/unit) with integration blocked on F: | `tests/remote.rs::reconnect_is_bounded_and_ends_offline` (F: BLOCKED); `reconnect_stops_on_identity_mismatch` (F: BLOCKED); `remote::tests::ssh_channel_detects_exited_child_before_next_rpc` (F: BLOCKED by mode) | Real network loss/reconnect **BLOCKED / NOT VERIFIED** |
 | SSH child exit detected between RPCs | Fixture PASS unit logic; positive fixture blocked on F: | `remote::tests::ssh_channel_detects_exited_child_before_next_rpc` (F: BLOCKED at ssh_program mode) | Real process/network failure **BLOCKED / NOT VERIFIED** |
-| Read-only remote runtime inventory (Docker/Podman) | **Fixture PASS unit/in-memory; F: BLOCKED for binary/state-dir integration** | `remote::tests::refresh_inventory_invalidates_observe_attachments_on_daemon_change`; `attach_rejects_candidate_absent_from_latest_inventory`; connector lib 5/5; direct dispatch 4/4; binary `connector.rs` 0/4 on F: mode | Real remote Docker/Podman calls **BLOCKED / NOT VERIFIED** |
+| Read-only remote runtime inventory (Docker/Podman) | **Fixture PASS unit/in-memory; F: BLOCKED for binary/state-dir integration** | `remote::tests::refresh_inventory_invalidates_observe_attachments_on_daemon_change`; `attach_rejects_candidate_absent_from_latest_inventory`; connector lib 9/9; direct dispatch 5/5; binary `connector.rs` 0/4 on F: mode | Real remote Docker/Podman calls **BLOCKED / NOT VERIFIED** |
 | Sanitized exact remote container detail + full identity validation | Fixture PASS (in-memory unit + F:-blocked integration) | `remote::tests::attach_rejects_candidate_absent_from_latest_inventory`; `container_grants_and_exact_identity_fail_closed_without_mutation` (F: BLOCKED); `trusted_peer_inventory_container_attach_detach_is_observe_only` (F: BLOCKED) | Real remote inspect **BLOCKED / NOT VERIFIED** |
 | Observe-only attach/detach; detach offline with zero RPCs; no lifecycle mutation; daemon_id ambiguity fail-closed | Fixture PASS (in-memory detach ambiguity; integration F: BLOCKED) | `remote::tests::detach_without_daemon_id_fails_closed_when_multiple_daemons_match`; `attach_rejects_candidate_absent_from_latest_inventory`; `trusted_peer_inventory_container_attach_detach_is_observe_only` (F: BLOCKED) | Real remote container lifecycle untouched **BLOCKED / NOT VERIFIED** |
 | Remote container create/start/stop/remove/exec | **NOT IMPLEMENTED** | Capability flags fixed `false`; no route/handler | **NOT IMPLEMENTED** |
 | Remote owned sandbox / Task-in-container | **NOT IMPLEMENTED** | R8a sandbox code is local-only; R8b scope excludes it | **BLOCKED / NOT VERIFIED** (R8a Issue #18 OPEN) |
-| Adapter relay (`adapter.open`/`adapter.rpc`) and remote discovery | **Fixture PASS unit/direct; binary E2E blocked on F:** | `remote::tests::stale_adapter_transport_fails_closed_after_config_change_before_send`; direct `tests/dispatch.rs` 4/4; `remote_task_dispatch_is_at_most_once_and_survives_core_restart` (F: BLOCKED); `connector.rs::*` (F: BLOCKED) | Real remote Engine Adapter E2E **BLOCKED / NOT VERIFIED** |
+| Adapter relay (`adapter.open`/`adapter.rpc`) and remote discovery | **Fixture PASS unit/direct; binary E2E blocked on F:** | `remote::tests::stale_adapter_transport_fails_closed_after_config_change_before_send`; direct `tests/dispatch.rs` 5/5; `remote_task_dispatch_is_at_most_once_and_survives_core_restart` (F: BLOCKED); `connector.rs::*` (F: BLOCKED) | Real remote Engine Adapter E2E **BLOCKED / NOT VERIFIED** |
 | Remote R7 Task send with durable at-most-once dispatch | **Fixture PASS unit/direct; integration/binary blocked on F:** | `dispatch_config_change_during_await_is_unknown_and_returns_no_result`; `dispatch.rs::dispatch_is_sanitized_idempotent_and_rejects_changed_fingerprint`; `dispatch.rs::terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`; `remote_task_dispatch_...` (F: BLOCKED); `connector.rs::dispatch_is_at_most_once...` (F: BLOCKED) | Real remote Task E2E **BLOCKED / NOT VERIFIED** |
-| Durable connector journal claim/cross-process lock/no blind resend; terminal save failure | **Fixture PASS unit/direct; cross-process binary blocked on F:** | `journal::tests::atomic_write_propagates_faults_cleans_own_temp_and_keeps_previous_on_pre_rename_failure`; `dispatch.rs::corrupt_or_partial_journal_fails_closed_before_any_adapter_call`; `dispatch.rs::initialize_fails_closed_when_journal_is_missing_one_half`; `dispatch.rs::terminal_save_failure_...`; `connector.rs` (F: BLOCKED) | Real remote host power loss/disk corruption **BLOCKED / NOT VERIFIED** |
+| Atomic dispatch claim cap, reconciliation authority and connect snapshot | **Fixture PASS unit/in-memory** | `remote::tests::dispatch_claim_cap_preserves_pending_unknown_and_terminal_tombstones`; `concurrent_dispatch_claims_send_at_most_one_channel_rpc`; `reconcile_commits_only_matching_proved_result_and_rejects_bad_entry_identity`; `reconcile_revoked_grant_does_not_commit_terminal_result`; `reconcile_replaced_binding_does_not_commit_terminal_result`; `reconcile_does_not_overwrite_record_changed_after_await`; `connect_snapshot_rejects_config_change_during_launch` | Real host race/power loss **BLOCKED / NOT VERIFIED** |
+| Durable connector journal claim/cross-process lock/no blind resend; terminal save failure and commit-marker recovery | **Fixture PASS unit/direct; cross-process binary blocked on F:** | `journal::tests::atomic_write_propagates_faults_cleans_own_temp_and_keeps_previous_on_pre_rename_failure`; `terminal_commit_pre_and_post_rename_faults_reopen_as_unproven`; `terminal_commit_cleanup_fault_fails_closed_and_reopen_downgrades`; `terminal_commit_marker_write_fault_keeps_pending_without_false_completed`; `corrupt_commit_marker_fails_closed_before_duplicate_lookup`; `dispatch.rs::corrupt_or_partial_journal_fails_closed_before_any_adapter_call`; `dispatch.rs::initialize_fails_closed_when_journal_is_missing_one_half`; `dispatch.rs::terminal_save_failure_...`; `dispatch.rs::pending_terminal_commit_marker_on_reopen_downgrades_without_resend`; `connector.rs` (F: BLOCKED) | Real remote host power loss/disk corruption **BLOCKED / NOT VERIFIED** |
 | Bounded wire framing (`MAX_FRAME_BYTES` = 1 MiB) on Core and connector | Fixture PASS (normal frame + just-above-limit with/without newline) | `remote::tests::ssh_inner_read_line_bounds_oversized_frame_without_newline_and_keeps_normal_frame`; `lib.rs::tests::serve_io_processes_normal_frame_then_bounds_just_above_limit_frame`; `serve_io_bounds_oversized_payload_without_newline_and_terminates` | Real SSH/stdio transport **BLOCKED / NOT VERIFIED** |
-| Durable Core state atomic save (unique temp, fsync file+dir, permission errors) | Fixture PASS unit | `remote::tests::state_save_failure_cleans_only_its_own_temp_file`; `state_save_ignores_fixed_tmp_symlink_and_never_clobbers_canary`; `unix_mode_probe_never_clobbers_preexisting_canary_or_symlink` | Real host crash/power loss **BLOCKED / NOT VERIFIED** |
+| Durable Core state atomic save (unique temp, fsync file+dir, permission errors) and commit-marker recovery | Fixture PASS unit | `remote::tests::state_save_failure_cleans_only_its_own_temp_file`; `state_save_ignores_fixed_tmp_symlink_and_never_clobbers_canary`; `unix_mode_probe_never_clobbers_preexisting_canary_or_symlink`; `terminal_state_save_faults_never_survive_reload_as_completed`; `state_load_marker_cleanup_failure_fails_closed_then_recovers` | Real host crash/power loss **BLOCKED / NOT VERIFIED** |
 | Scoped event replay, epoch/cursor/gap, dedupe, persisted cursor | **Fixture PASS unit; integration blocked on F:** | `remote::tests::poll_events_revocation_during_await_...`; `poll_events_reconnect_...`; `events_are_scoped_deduped_and_epoch_checked` (F: BLOCKED) | Real remote event stream/network replay **BLOCKED / NOT VERIFIED** |
 | Event re-subscribe on connect/reconnect | **Fixture PASS in-memory/unit; integration blocked on F:** | `poll_events_reconnect_during_await_does_not_advance_cursor`; `events_are_scoped_deduped_and_epoch_checked` (F: BLOCKED) | Real connector restart/stream resume **BLOCKED / NOT VERIFIED** |
 | Remote MCP provisioning/tools | **NOT IMPLEMENTED** (`501 REMOTE_UNSUPPORTED` for remote bindings) | R7 MCP route guard | **NOT IMPLEMENTED** |
@@ -74,8 +75,8 @@ reused as current gate evidence.
 
 | Area | Linux/WSL2 F: drvfs (rework verification) | Windows native | macOS native |
 |---|---|---|---|
-| Rust workspace tests | **256 passed, 151 failed, 0 ignored (54 suites)**; all failures environment-blocked by F: drvfs mode/socket limits; mode-dependent positive gates BLOCKED | **NOT RUN / BLOCKED** | **NOT RUN / BLOCKED** |
-| Focused rework unit/direct suites | Core `remote::tests` 15 passed / 6 F:-blocked; connector lib 5/5; direct dispatch 4/4 | **NOT RUN / BLOCKED** | **NOT RUN / BLOCKED** |
+| Rust workspace tests | **270 passed, 151 failed, 0 ignored (54 suites)**; all failures environment-blocked by F: drvfs mode/socket limits; mode-dependent positive gates BLOCKED | **NOT RUN / BLOCKED** | **NOT RUN / BLOCKED** |
+| Focused rework unit/direct suites | Core `remote::tests` 24 passed / 6 F:-blocked; connector lib 9/9; direct dispatch 5/5 | **NOT RUN / BLOCKED** | **NOT RUN / BLOCKED** |
 | Node tests/catalog | **83/84** (1 exec-bit test BLOCKED on F:); catalog **8/8** | **NOT RUN / BLOCKED** | **NOT RUN / BLOCKED** |
 | SSH transport + real remote host | **BLOCKED / NOT VERIFIED** | **BLOCKED / NOT VERIFIED** | **BLOCKED / NOT VERIFIED** |
 | Remote Docker/Podman inventory | **BLOCKED / NOT VERIFIED** (fake peer only) | **BLOCKED / NOT VERIFIED** | **BLOCKED / NOT VERIFIED** |

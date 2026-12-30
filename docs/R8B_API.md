@@ -26,7 +26,9 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   exposing peer data, returning a response or persisting cursor/seen/attachment
   state. Channel calls capture config generation, `connect_seq` and the exact
   channel; a replaced/closed channel or changed generation fails closed and
-  never returns stale data. Container detail/attach require the exact daemon
+  never returns stale data. A connect attempt captures host/config
+  generation/runtime sequence under one lock and revalidates before launch and
+  after handshake/install. Container detail/attach require the exact daemon
   and full container id to still be present in the latest inventory. A config
   replacement also invalidates already-open remote adapter transports.
 - **Detach identity:** observe detach is local-only with zero remote RPCs.
@@ -43,13 +45,18 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   create/start/stop/remove/exec route exists in R8b.
 - **At-most-once dispatch:** remote `sendMessage` uses a deterministic
   `dispatch_id`, durable Core metadata in `r8b-state.json`, and the connector
-  journal claim before the adapter call. A failed claim persists nothing and
-  makes zero adapter calls. Duplicate Task POST / same request id / reconnect /
-  Core restart never resend; ambiguous outcomes, terminal save failures and
-  grant/config invalidation at save time are returned as
-  `outcome_unknown`/`unknown` or an error, never as success. The connector
-  returns `JOURNAL_UNAVAILABLE` and shuts the adapter if its terminal journal
-  save fails; corrupt/partial journals fail closed.
+  journal claim before the adapter call. Core claims under `state`→`config`
+  locks after verifying config generation, live grant and captured grant
+  scope; same-fingerprint duplicates never overwrite, and the 4096 hard cap
+  fails closed without evicting pending, unknown or terminal tombstones. A
+  failed claim persists nothing and makes zero adapter calls. Duplicate Task
+  POST / same request id / reconnect / Core restart never resend; ambiguous
+  outcomes, terminal save failures and grant/config invalidation at save time
+  are returned as `outcome_unknown`/`unknown` or an error, never as success.
+  Connector terminal writes use a `journal.commit` marker recovered on reopen
+  before duplicate lookup; the connector returns `JOURNAL_UNAVAILABLE` and
+  shuts the adapter if its terminal journal save fails, and corrupt/partial
+  journals fail closed.
 - **Scoped events:** Core verifies the connector journal epoch, filters foreign
   environment/epoch/stream events, overwrites `host_id` from Core config,
   deduplicates by `event_id`, and persists cursor/epoch across restarts. A
@@ -125,23 +132,33 @@ sanitized and never include stderr, key material or prompt/history.
 
 ## State and restart behavior
 
-- Durable Core metadata lives in `<state>/r8b-state.json` and is saved via a
-  unique `create_new` temp file, requested mode `0600`, file `fsync`, atomic
+- Durable Core metadata lives in `<state>/r8b-state.json` and plain saves use
+  a unique `create_new` temp file, requested mode `0600`, file `fsync`, atomic
   rename and parent-directory `fsync` (all errors propagated; previous target
-  preserved on pre-rename failure). It holds pinned journal epochs,
+  preserved on pre-rename failure). Terminal transitions add a two-phase
+  `r8b-state.commit` marker listing affected dispatch ids; it is written and
+  synced first, then state is written and parent-synced, then the marker is
+  removed and the directory synced again. On load, a pending marker downgrades
+  its listed terminal records to `unknown` with result/error cleared before
+  clearing the marker; a missing/corrupt marker or cleanup failure fails Core
+  startup closed (`JOURNAL_UNAVAILABLE`). State holds pinned journal epochs,
   observation attachments, stream cursors, bounded seen-event dedupe list (512
-  ids) and bounded dispatch metadata. Corrupt state fails Core startup closed
-  (`JOURNAL_UNAVAILABLE`).
+  ids) and bounded dispatch metadata. Corrupt state fails Core startup closed.
 - On state load, undetached observation records are marked `interrupted`
   (never adopted as live) and the state is re-saved.
-- Dispatch metadata survives Core restart: a `completed` record replays its
-  stored result, `failed` replays its error, `dispatching`/`unknown` returns
+- Dispatch metadata survives Core restart: a `completed` record whose commit
+  was confirmed replays its stored result, `failed` replays its error,
+  `dispatching`/`unknown` (including marker-downgraded terminal entries)
+  returns
   `{accepted:false, deduplicated:true, duplicate:true, status:"outcome_unknown"}`,
   a changed payload fingerprint returns `409 CONFLICT`, and a new `request_id`
   is a separate dispatch. Terminal save failure or grant/config invalidation
   at commit leaves `unknown` with no result and returns an error, never
   `completed`. Reconciliation on connect/reconnect only reads
-  `adapter.dispatch_status`; it never resends.
+  `adapter.dispatch_status`; it commits a terminal result only when connector
+  entry identity and the current record, config generation, connection/channel,
+  host/binding and stored plus live grant scope all still match, and it never
+  resends.
 
 ## Known limits (not implemented / not verified)
 

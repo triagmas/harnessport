@@ -11,8 +11,7 @@
 > База: `master` `cd2cb332cb8c9bcd0a3e631e702b275a89049e86` (PR #22 squash,
 > limited fixture/source acceptance). Связанные документы:
 > [SPEC.md](../../../SPEC.md), [ROADMAP.md](../../../ROADMAP.md),
-> [AGENTS.md](../../../AGENTS.md), ADR-0001/0002/0003. Issue:
-> <https://github.com/triagmas/harnessport/issues/23>.
+> [AGENTS.md](../../../AGENTS.md), ADR-0001/0002/0003, Issue #23.
 
 ## 1. Цель и границы
 
