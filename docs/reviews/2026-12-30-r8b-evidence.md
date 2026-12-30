@@ -1,8 +1,9 @@
 # R8b evidence — 2026-12-30
 
 Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Three narrow rework passes were verified **F:-only** with no fallback
-outside F: or on C:, and no weakened mode checks. The second rework code commit
+yet**. Three narrow rework passes plus one post-acceptance fix pass were
+verified **F:-only** with no fallback outside F: or on C:, and no weakened mode
+checks. The second rework code commit
 `e176d2fde7022d2d10893e7fcd1a67285efc293c` hardened atomic dispatch
 claims/retention, reconciliation authority, connect config snapshots and
 post-rename commit recovery in Core and the remote connector. The third rework
@@ -10,20 +11,45 @@ commit `0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d` closes the remaining connectio
 epoch+install under one `state`→`hosts`→`config` transition, exact captured
 binding across post-connect helpers and monitor lifecycle, no retarget/panic on
 replacement/removal, terminal dispatch updates that conflict instead of
-downgrading reconciliation, and post-unlink marker cleanup classification.
-**RED/GREEN status:** the first and third reworks have pre-fix RED runs; the 14
-second-rework tests were added together with their fixes, so **pre-fix RED for
-the second rework is OUTSTANDING / NOT PERFORMED** and those tests are
+downgrading reconciliation, and post-unlink marker cleanup classification. The
+fourth, post-acceptance fix commit
+`87b0b62da427e04e1fd00c218b07f566c325fcde` makes `disconnect` capture the
+exact generation/sequence and offline status, verify exact authority after
+channel close, and return typed `DISCONNECTED` (never a replacement/new
+connection's status or a panic); it also sets fixture-only Unix modes in
+`write_test_file` (0700 for shebang ssh stubs, 0600 otherwise) and hardens the
+negative argv test to require the intended `INVALID_INPUT`/field cause.
+Production validation was not changed.
+**Independent Linux acceptance reported by the owner at prior HEAD
+`b544f06d8d372d14518af746e461a0cbc078657a`** (not a local run by this
+workspace): 54 suites, **428 passed / 2 failed / 0 ignored**; workspace
+fmt/clippy all-targets and build bins exit 0; Node 84/84; catalog fixture 6/6
+plus real skipped (7/7 checks); 284/284 blobs scanned; OCR 3/3 and generic
+patterns no hits. That full gate is **428/2, NOT PASS**: one failure is the ssh
+fixture mode defect fixed here in the fourth pass; the other is
+`R8a certified_tests::mount_rejects_runtime_sockets_canonical_dirs_and_aliases`
+(`UnixListener::bind` `EPERM` in the cloud sandbox), which is an environment
+failure and was **not** fixed or worked around. The owner repeats the Linux
+fixture gate separately on this new HEAD; no result for the new HEAD is
+predicted here.
+**RED/GREEN status:** the first, third and fourth passes have pre-fix RED runs;
+the 14 second-rework tests were added together with their fixes, so **pre-fix
+RED for the second rework is OUTSTANDING / NOT PERFORMED** and those tests are
 GREEN-only. The third rework's 8 Core lifecycle tests have a recorded pre-fix
 RED (24 passed, 14 failed) and post-fix GREEN (32 passed, 6 failed; all 6
 remaining are pre-existing F: drvfs mode blocks); its one connector
-post-unlink cleanup test was added after the fix and is GREEN-only. Fixture/direct
-gaps: in-memory/direct unit suites pass, while mode-dependent fixtures and
-suites requiring 0700 state dirs or executable bits are **BLOCKED** on F:
-drvfs. **Real SSH/network/remote host, real remote Docker/Podman, real remote
-Engine Adapters/Tasks and Windows/macOS gates are BLOCKED / NOT VERIFIED**.
-This is not production certification and does not close the R8a runtime gate
-(Issue #18 remains OPEN). R9/UI was not started.
+post-unlink cleanup test was added after the fix and is GREEN-only. The fourth
+pass adds 2 Core `disconnect` tests with recorded pre-fix RED (0 passed, 2
+failed) and post-fix GREEN (2 passed, 0 failed); the fourth pass's `remote::tests`
+result on F: is **33 passed / 7 failed** of 40 (the same 6 pre-existing mode
+blocks plus the negative argv test, which now fails on F: for a mode reason
+instead of passing accidentally). Fixture/direct gaps: in-memory/direct unit
+suites pass, while mode-dependent fixtures and suites requiring 0700 state dirs
+or executable bits are **BLOCKED** on F: drvfs. **Real SSH/network/remote host,
+real remote Docker/Podman, real remote Engine Adapters/Tasks and Windows/macOS
+gates are BLOCKED / NOT VERIFIED**. This is not production certification and
+does not close the R8a runtime gate (Issue #18 remains OPEN). R9/UI was not
+started.
 
 ## Scope and invariants
 
@@ -51,9 +77,10 @@ This is not production certification and does not close the R8a runtime gate
   `7d430f13aaaac620665da20aaf9f23d9c3666d9e`; the second rework code commit is
   `e176d2fde7022d2d10893e7fcd1a67285efc293c`, followed by docs/evidence
   updates; the third rework code commit is
-  `0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d`. Commits are normal; no
-  merge/force-push/Issue/PR changes beyond updating the existing PR #24 and
-  Issue #23 comment.
+  `0b98cdd93f83b276c8b391e96a11bcf51b3e3e7d` and the fourth (post-acceptance)
+  code commit is `87b0b62da427e04e1fd00c218b07f566c325fcde`. Commits are
+  normal; no merge/force-push/Issue/PR changes beyond updating the existing PR
+  #24 and Issue #23 comment.
 - Log directory for the rework runs is on the F: volume; log names in this
   document are relative to that directory. Earlier pre-rework logs are kept
   separately as historical only.
@@ -88,8 +115,18 @@ This is not production certification and does not close the R8a runtime gate
   failed**, all 6 failures the same pre-existing F: drvfs mode blocks). The
   connector post-unlink dir-sync test was added after its fix and is
   GREEN-only; connector `--lib` is **10 passed, 0 failed** and direct dispatch
-  remains **5 passed, 0 failed**. The full F: workspace gate was not rerun
-  after the third rework and remains **BLOCKED**.
+  remains **5 passed, 0 failed**. The fourth pass adds 2 Core `disconnect`
+  lifecycle tests: pre-fix RED (`rework4-red-disconnect.log`: **0 passed, 2
+  failed**; removal panicked at the post-close `status` lookup, replacement
+  returned the new host's status) and post-fix GREEN
+  (`rework4-green-disconnect.log`: **2 passed, 0 failed**). On F: the full
+  `remote::tests` run is **33 passed, 7 failed** of 40; all 7 failures are F:
+  drvfs mode checks (the same 6 as before plus the hardened negative argv
+  test, which now fails on F: instead of passing accidentally because its valid
+  ssh stub is non-executable). Connector suites were not changed or rerun in
+  the fourth pass. The full F: workspace gate was not rerun after the third or
+  fourth rework and remains **BLOCKED**; the owner's independent Linux result
+  at prior HEAD `b544f06` was **428 passed / 2 failed** and is not a PASS.
 - SSH transport tests use fake `ssh` scripts or an in-process fake peer; the
   connector tests use fake adapter/runtime fixtures and temporary journals.
   No real host key, credential, prompt, history or user data was read or
@@ -188,6 +225,28 @@ Node/catalog suites were not changed by this rework and were not rerun. The
 tracked-tree OCR run below remains the second-rework archive result; no new
 full-archive OCR claim is made for the third rework.
 
+Fourth (post-acceptance) focused runs (F:-only, code commit
+`87b0b62da427e04e1fd00c218b07f566c325fcde`, base `b544f06`):
+
+| Command | Exit | Result | Log |
+|---|---:|---|---|
+| `cargo fmt --all -- --check` | 0 | clean | `rework4-fmt-check.log` |
+| `cargo clippy -p harnessport-core -p harnessport-remote-connector --all-targets -- -D warnings` | 0 | clean | `rework4-clippy.log` |
+| `cargo test -p harnessport-core --lib remote::tests::disconnect_ --no-fail-fast` | 0 | **2 passed, 0 failed** (post-fix GREEN) | `rework4-green-disconnect.log`; pre-fix RED `rework4-red-disconnect.log` (0 passed, 2 failed) |
+| `cargo test -p harnessport-core --lib remote::tests --no-fail-fast` | 101 | **33 passed, 7 failed, 0 ignored** (40 tests total; all 7 failures are F: drvfs mode blocks: 6 pre-existing + the hardened negative argv test) | `rework4-core-remote-final.log` |
+
+Connector tests and Node/catalog/OCR suites were not changed or rerun in the
+fourth pass. The full F: workspace gate was not rerun; the owner's independent
+Linux gate at prior HEAD `b544f06d8d372d14518af746e461a0cbc078657a` reported
+**54 suites, 428 passed / 2 failed / 0 ignored** (fmt/clippy workspace
+all-targets + build bins exit 0; Node 84/84; catalog 7/7 checks; 284/284 blobs;
+OCR 3/3 with no token/key-pattern hits). That gate is **NOT PASS**: one failure
+is the ssh fixture mode defect fixed in the fourth pass; the other is the R8a
+`mount_rejects_runtime_sockets_canonical_dirs_and_aliases` `UnixListener::bind`
+`EPERM` environment failure, left unfixed. The owner will repeat the Linux
+fixture gate separately on the new HEAD; this document does not predict that
+result.
+
 Tracked-tree OCR method: `git archive HEAD` of the second-rework final tree
 was exported to an F: scratch directory (same method as prior R8a evidence;
 untracked nested worktrees/target are never scanned). The scanner's summary
@@ -237,9 +296,9 @@ ignored**, 54 suites). The second rework adds 9 Core unit tests and 5
 connector tests = 14 new, so the fresh F: run enumerates **421 tests: 270
 passed, 151 failed, 0 ignored**, 54 suites. All 14 new tests pass; the 151
 failures are the same F: environment-blocked tests as the first run. The third
-rework adds 8 Core tests and 1 connector test = 9 new (a fresh full F: run
-would enumerate 430 tests, but it was not rerun; only the focused suites
-above were executed).
+rework adds 8 Core tests and 1 connector test = 9 new, and the fourth adds 2
+Core tests (a fresh full F: run would enumerate 432 tests, but it was not
+rerun; only the focused suites above were executed).
 
 Schema snapshot: generated/updated `sdk/schema/v1/remote-host-status.json`,
 `remote-capabilities.json`, `remote-event.json`; additive enum/field changes
@@ -251,7 +310,8 @@ blocked on F: drvfs, and catalog is 8/8.
 
 ## What is covered by fixtures
 
-- **Core unit (`remote::tests`, 30; 24 pass / 6 F:-blocked):**
+- **Core unit (`remote::tests`, 40; 33 pass / 7 F:-blocked on the final F:
+  run):**
   - original 6: exact pinned SSH argv and hardening options; active
     `ssh_config` rejected before spawn, comment-only config never passed to
     ssh; host key pin mismatches and unsafe paths rejected; `known_hosts`
@@ -283,6 +343,15 @@ blocked on F: drvfs, and catalog is 8/8.
     reopen as completed, and marker cleanup failure fails closed then recovers;
     connect rejects a config change during launch and persists no launched
     epoch.
+  - fourth rework 2 (both pre-fix RED, post-fix GREEN): `disconnect` concurrent
+    with config removal during channel close returns typed `DISCONNECTED`
+    without panicking and closes the captured channel with zero RPCs;
+    `disconnect` concurrent with replacement does not return the new host's
+    status, leaves the replacement channel empty, and closes the captured
+    channel with zero RPCs. The negative argv test now asserts `INVALID_INPUT`
+    plus the offending field for each ambiguous path, and test fixtures set
+    Unix mode 0700 for shebang ssh stubs and 0600 otherwise (test-only;
+    production validation unchanged).
 - **Core integration (`tests/remote.rs`, 10; all 10 F:-blocked by config
   mode):**
   - trusted peer: capabilities flags, configured→online with one launch,
@@ -440,6 +509,29 @@ blocked on F: drvfs, and catalog is 8/8.
   scoped test-only `persist_state`/`reconcile_dispatches` wrappers with
   `#[cfg(test)]`, allowed the single multi-argument private commit helper, and
   avoided a needless `Ok(...?)`; targeted clippy is clean with `-D warnings`.
+- Fourth (post-acceptance) fix pass addressed the two defects reported by the
+  owner's independent Linux acceptance at `b544f06` without widening scope.
+  (1) Test fixture only: `write_test_file` now sets Unix mode 0700 when content
+  starts with `#!` (executable ssh stub) and 0600 otherwise, and
+  `ssh_argv_rejects_ambiguous_spaces_escapes_and_open_ssh_tokens` now asserts
+  `InvalidInput` plus the offending field for each ambiguous path instead of
+  accepting any error; production validation is unchanged. On F: drvfs, which
+  does not enforce modes and reports `0777`, this makes the negative test fail
+  honestly for a mode reason rather than passing accidentally; the Linux owner
+  gate is expected to exercise the intended path-validation causes.
+  (2) `disconnect` now captures `(channel, generation, connect_seq,
+  offline_status)` under the hosts lock, awaits only the captured channel's
+  `close()`, and then rechecks under `hosts`→`config` that the exact config
+  generation and host still exist and the runtime is still at the same
+  generation/sequence, not desired online, and `Offline`. Otherwise it returns
+  typed `DISCONNECTED` (removal, replacement, or a new connect during close)
+  instead of resolving `status(host_id)` by id or returning a replacement
+  host's status; no `expect` remains on that path. The two deterministic
+  `CloseGateChannel` tests reproduce removal (pre-fix panic at `status`) and
+  replacement (pre-fix returned new status) and pass post-fix.
+- Third/fourth pass did not change the second-rework test evidence: pre-fix RED
+  for the 14 second-rework tests remains OUTSTANDING, and real power-loss
+  durability remains NOT VERIFIED.
 
 ## Not verified / blockers unchanged
 
@@ -457,7 +549,14 @@ blocked on F: drvfs, and catalog is 8/8.
   not by a real power loss or filesystem reordering; real host crash/power-loss
   behavior remains **BLOCKED / NOT VERIFIED**.
 - **R8a gate:** Issue #18 remains **OPEN**; R8a native runtime A/B/C and OCI
-  build/run remain **BLOCKED / NOT VERIFIED** (R8b does not close them).
+  build/run remain **BLOCKED / NOT VERIFIED** (R8b does not close them). The
+  owner's independent Linux gate at prior HEAD `b544f06` also hit
+  `certified_tests::mount_rejects_runtime_sockets_canonical_dirs_and_aliases`
+  (`UnixListener::bind` `EPERM` in the cloud sandbox); that is an environment
+  block, not a product/test defect, and it was **not fixed, waived or worked
+  around**. The two-failure full gate at `b544f06` is **428 passed / 2 failed,
+  NOT PASS**; the owner repeats the Linux fixture gate separately on the new
+  HEAD, and its result is not predicted here.
 - **Platforms:** Windows native and macOS gates were **NOT RUN / BLOCKED** in
   this Linux/WSL2 environment; F: drvfs POSIX ACL enforcement is **NOT
   VERIFIED**. Real remote host smoke requires separate exact owner approval

@@ -308,9 +308,15 @@ retry goes `offline`. Non-retryable failures map to `identity_mismatch`,
   confirmed cursor and resumes `events.poll` from it (the subscribe response
   is not used to overwrite the cursor). Unresolved dispatch records are
   reconciled read-only via `adapter.dispatch_status`; they are never resent.
-- `disconnect` sets `offline` immediately, closes the channel and performs no
-  retry. A later `connect` is explicit. Remote hosts that are offline are
-  skipped by R7 discovery; R7 Task/attach paths require online state.
+- `disconnect` sets `offline` immediately under the hosts lock, captures the
+  exact `(channel, generation, connect_seq, offline status)`, closes only that
+  captured channel and performs no retry. After the close await it rechecks
+  under `hosts`→`config` that the same config generation and host still exist
+  and the runtime is still at the captured generation/sequence, not desired
+  online, and `offline`; if the host was removed, replaced or reconnected during
+  close it returns typed `DISCONNECTED` and never resolves or returns the new
+  host's status. A later `connect` is explicit. Remote hosts that are offline
+  are skipped by R7 discovery; R7 Task/attach paths require online state.
 - Every connect/reconnect lifecycle step carries the captured exact
   `(generation, connect_seq, channel Arc)` binding. Connect commits the pinned
   epoch, durable save and runtime/channel install atomically under
