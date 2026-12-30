@@ -2331,7 +2331,7 @@ impl R8bManager {
         self: &Arc<Self>,
         host_id: &str,
     ) -> Result<RemoteHostStatus, PortError> {
-        let channel = {
+        let (channel, generation, seq, offline_status) = {
             let mut hosts = self.hosts.lock().expect("r8b hosts");
             let runtime = hosts.get_mut(host_id).ok_or_else(|| {
                 PortError::new(ErrorCode::NotFound, "remote host не сконфигурирован")
@@ -2343,12 +2343,41 @@ impl R8bManager {
             runtime.status.attempt = 0;
             runtime.status.next_retry_at = None;
             runtime.inventory = None;
-            runtime.channel.take()
+            let offline_status = runtime.status.clone();
+            (
+                runtime.channel.take(),
+                runtime.generation,
+                runtime.connect_seq,
+                offline_status,
+            )
         };
         if let Some(channel) = channel {
             channel.close().await;
         }
-        Ok(self.status(host_id).expect("status"))
+        // The host may be removed, replaced or explicitly reconnected while
+        // the captured channel closes. Never resolve status by host_id after
+        // the await or return a replacement/new connection's status. Lock
+        // order hosts→config matches set_config/connect_allowed.
+        let hosts = self.hosts.lock().expect("r8b hosts");
+        let config = self.config.lock().expect("r8b config");
+        let still_offline = config.generation == generation
+            && config.host(host_id).is_some()
+            && hosts
+                .get(host_id)
+                .map(|runtime| {
+                    runtime.generation == generation
+                        && runtime.connect_seq == seq
+                        && !runtime.desired_online
+                        && runtime.status.state == RemoteHostState::Offline
+                })
+                .unwrap_or(false);
+        if !still_offline {
+            return Err(PortError::new(
+                ErrorCode::Disconnected,
+                "remote host удалён, заменён или переподключён во время disconnect",
+            ));
+        }
+        Ok(offline_status)
     }
 
     pub async fn auto_connect(self: &Arc<Self>) {
@@ -5413,6 +5442,20 @@ mod tests {
     fn write_test_file(root: &FsPath, name: &str, content: &[u8]) -> PathBuf {
         let path = root.join(name);
         std::fs::write(&path, content).expect("write test file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Fixture-only modes: the shebang ssh stub must pass the
+            // executable-owner check, while identity/key/config fixtures must
+            // pass the owner-only check. Production validation is unchanged.
+            let mode = if content.starts_with(b"#!") {
+                0o700
+            } else {
+                0o600
+            };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod test file");
+        }
         path
     }
 
@@ -5809,6 +5852,54 @@ mod tests {
         }
     }
 
+    struct CloseGateChannel {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: AtomicUsize,
+        closed: AtomicBool,
+    }
+
+    impl CloseGateChannel {
+        fn new() -> Self {
+            Self {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteChannel for CloseGateChannel {
+        async fn call(
+            &self,
+            _method: &str,
+            _params: Value,
+            _scope: Option<RequestScope>,
+        ) -> Result<Value, PortError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(PortError::new(
+                ErrorCode::EngineError,
+                "CloseGate test channel не должен выполнять RPC",
+            ))
+        }
+
+        async fn close(&self) {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
     struct ScriptedChannel {
         responses: Mutex<HashMap<String, Value>>,
         calls: Mutex<Vec<String>>,
@@ -5971,52 +6062,55 @@ mod tests {
     #[test]
     fn ssh_argv_rejects_ambiguous_spaces_escapes_and_open_ssh_tokens() {
         let fixture = Fixture::new("argv-ambiguous");
+        let rejected_path = |host: &RemoteHostConfig, field: &str| {
+            let error = ssh_argv(host).expect_err("unsafe local path must fail closed");
+            assert_eq!(
+                error.code,
+                ErrorCode::InvalidInput,
+                "unexpected failure reason for {field}: {error:?}"
+            );
+            assert!(
+                error.message.contains(field),
+                "failure must be caused by {field}, got: {}",
+                error.message
+            );
+        };
+        let valid_ssh = write_test_file(&fixture.root, "ssh-ok", b"#!/bin/sh\n");
+        let valid_identity = write_test_file(&fixture.root, "id-ok", b"key");
+        let valid_known = write_test_file(&fixture.root, "known-ok", known_hosts_text().as_bytes());
 
         // Space in known_hosts path: OpenSSH option values split on whitespace.
         let known_space =
             write_test_file(&fixture.root, "known hosts", known_hosts_text().as_bytes());
         let host = remote_host_with_paths(
             "remote-env",
-            write_test_file(&fixture.root, "ssh-ok", b"#!/bin/sh\n"),
-            write_test_file(&fixture.root, "id-ok", b"key"),
+            valid_ssh.clone(),
+            valid_identity.clone(),
             known_space,
         );
-        assert!(
-            ssh_argv(&host).is_err(),
-            "known_hosts with a space must fail closed"
-        );
+        rejected_path(&host, "known_hosts");
 
         // Percent tokens are expanded by OpenSSH in config values; `%h` can
         // silently redirect the path to a different file than the verified one.
         let known_token = write_test_file(&fixture.root, "known_%h", known_hosts_text().as_bytes());
         let host = remote_host_with_paths(
             "remote-env",
-            write_test_file(&fixture.root, "ssh-ok2", b"#!/bin/sh\n"),
-            write_test_file(&fixture.root, "id-ok2", b"key"),
+            valid_ssh.clone(),
+            valid_identity.clone(),
             known_token,
         );
-        assert!(
-            ssh_argv(&host).is_err(),
-            "known_hosts with OpenSSH % token must fail closed"
-        );
+        rejected_path(&host, "known_hosts");
 
         // Variable-like and quote characters in the identity path.
         for name in ["id_$HOME", "id_'quoted'", "id-~tilde"] {
             let identity = write_test_file(&fixture.root, name, b"key");
             let host = remote_host_with_paths(
                 "remote-env",
-                write_test_file(&fixture.root, &format!("ssh-{name}"), b"#!/bin/sh\n"),
+                valid_ssh.clone(),
                 identity,
-                write_test_file(
-                    &fixture.root,
-                    &format!("known-{name}"),
-                    known_hosts_text().as_bytes(),
-                ),
+                valid_known.clone(),
             );
-            assert!(
-                ssh_argv(&host).is_err(),
-                "identity path `{name}` must fail closed"
-            );
+            rejected_path(&host, "identity_file");
         }
 
         // Space in ssh_program path is also rejected; argv must be unambiguous.
@@ -6024,13 +6118,10 @@ mod tests {
         let host = remote_host_with_paths(
             "remote-env",
             ssh_space,
-            write_test_file(&fixture.root, "id-ok3", b"key"),
-            write_test_file(&fixture.root, "known-ok3", known_hosts_text().as_bytes()),
+            valid_identity.clone(),
+            valid_known.clone(),
         );
-        assert!(
-            ssh_argv(&host).is_err(),
-            "ssh_program with a space must fail closed"
-        );
+        rejected_path(&host, "ssh_program");
     }
 
     #[test]
@@ -7600,6 +7691,77 @@ mod tests {
             "stale automatic reconnect left flags on replacement: {:?}",
             runtime.status.last_error
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_removal_during_close_returns_typed_error_without_panic() {
+        let fixture = Fixture::new("disconnect-remove");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let manager = manager_with(
+            &fixture,
+            test_config(host, Vec::new(), Vec::new(), Vec::new()),
+        );
+        let gate = Arc::new(CloseGateChannel::new());
+        install_online(&manager, "prod", 7, gate.clone(), 1);
+        let disconnect_manager = manager.clone();
+        let task = tokio::spawn(async move { disconnect_manager.disconnect("prod").await });
+        tokio::time::timeout(Duration::from_secs(3), gate.started.notified())
+            .await
+            .expect("disconnect must start closing captured channel");
+        manager.set_config(R8bConfig {
+            generation: 0,
+            hosts: Vec::new(),
+            bindings: Vec::new(),
+            grants: GrantStore::new(),
+            container_grants: Vec::new(),
+        });
+        gate.release.notify_one();
+        let error = task
+            .await
+            .expect("disconnect task must not panic on host removal")
+            .expect_err("removed host must return a typed error");
+        assert_eq!(error.code, ErrorCode::Disconnected);
+        assert_eq!(gate.calls(), 0, "disconnect must not issue RPCs");
+        assert!(gate.is_closed(), "captured channel close must complete");
+        assert!(
+            manager.host_config("prod").is_none(),
+            "removed host must stay removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_replacement_during_close_does_not_return_new_host_status() {
+        let fixture = Fixture::new("disconnect-replace");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let manager = manager_with(
+            &fixture,
+            test_config(host, Vec::new(), Vec::new(), Vec::new()),
+        );
+        let gate = Arc::new(CloseGateChannel::new());
+        install_online(&manager, "prod", 7, gate.clone(), 1);
+        let disconnect_manager = manager.clone();
+        let task = tokio::spawn(async move { disconnect_manager.disconnect("prod").await });
+        tokio::time::timeout(Duration::from_secs(3), gate.started.notified())
+            .await
+            .expect("disconnect must start closing captured channel");
+        let mut new_host = remote_host_config(&fixture.root, "env-b");
+        new_host.hostname = "new.example".to_string();
+        manager.set_config(test_config(new_host, Vec::new(), Vec::new(), Vec::new()));
+        gate.release.notify_one();
+        let error = task
+            .await
+            .expect("disconnect task must not panic on host replacement")
+            .expect_err("replaced host must not return the new host status");
+        assert_eq!(error.code, ErrorCode::Disconnected);
+        assert_eq!(gate.calls(), 0, "disconnect must not issue RPCs");
+        assert!(gate.is_closed(), "captured channel close must complete");
+        let hosts = manager.hosts.lock().expect("hosts");
+        let runtime = hosts.get("prod").expect("replacement runtime");
+        assert!(
+            runtime.channel.is_none(),
+            "replacement must not receive captured channel"
+        );
+        assert_eq!(runtime.status.state, RemoteHostState::Configured);
     }
 
     fn stdout_from_child(child: &mut Child) -> Option<ChildStdout> {
