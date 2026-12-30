@@ -5,7 +5,11 @@ yet**. Two rework passes (2026-12-30) were verified **F:-only** with no
 fallback outside F: or on C:, and no weakened mode checks. The second rework
 code commit `e176d2fde7022d2d10893e7fcd1a67285efc293c` hardens atomic dispatch
 claims/retention, reconciliation authority, connect config snapshots and
-post-rename commit recovery in Core and the remote connector. Fixture/direct
+post-rename commit recovery in Core and the remote connector. **RED/GREEN
+status:** the first rework has a pre-fix RED run; the 14 second-rework tests
+were added together with their fixes, so **pre-fix RED for the second rework is
+OUTSTANDING / NOT PERFORMED** and those tests are GREEN-only. They must not be
+presented as satisfying both RED and GREEN. Fixture/direct
 gaps: in-memory/direct unit suites pass, while mode-dependent fixtures and
 suites requiring 0700 state dirs or executable bits are **BLOCKED** on F:
 drvfs. **Real SSH/network/remote host, real remote Docker/Podman, real remote
@@ -61,10 +65,12 @@ This is not production certification and does not close the R8a runtime gate
   the Core lib total was **28 passed, 11 failed** where the other 5 failures
   were pre-existing 0700 state-dir checks. The second rework adds **9 Core
   `remote::tests` + 5 connector tests** (4 library + 1 direct dispatch) = 14
-  tests, all GREEN; they were written together with their fixes, so there is
-  **no separate pre-fix RED run** for the second pass. Final focused results
-  are Core `remote::tests` **24 passed, 6 failed**, connector `--lib` **9
-  passed, 0 failed** and direct dispatch **5 passed, 0 failed**.
+  tests, all GREEN. **Pre-fix RED for the second rework is OUTSTANDING / NOT
+  PERFORMED**: the tests were written together with their fixes, so only the
+  GREEN phase is evidenced and the second-pass RED/GREEN requirement is not
+  complete. Final focused results are Core `remote::tests` **24 passed, 6
+  failed**, connector `--lib` **9 passed, 0 failed** and direct dispatch **5
+  passed, 0 failed**.
 - SSH transport tests use fake `ssh` scripts or an in-process fake peer; the
   connector tests use fake adapter/runtime fixtures and temporary journals.
   No real host key, credential, prompt, history or user data was read or
@@ -139,8 +145,12 @@ gate result remains **270 passed, 151 failed, 0 ignored** (not a PASS).
 
 | Suite | Result | Log |
 |---|---|---|
-| `cargo test -p harnessport-core --lib remote::tests::` | **24 passed, 6 failed** (30 tests total; 6 are F: mode blocks: config rejection, ssh argv/profile/pin and channel-exit; all 9 second-pass tests pass; `known_hosts` is one of the pre-existing passing tests on F:) | `rework2-core-remote-tests-final.log`; first-pass pre-fix RED `red-core-remote-tests.log` |
-| `cargo test -p harnessport-remote-connector --lib` + `--test dispatch` | **9 passed, 0 failed** and **5 passed, 0 failed** (12 connector tests added across both reworks: journal atomic-write fault injection, 2 framing, terminal commit-marker recovery fault tests, 6 dispatch/direct tests; direct config/journal fixtures bypass the config-file mode check; production `ConnectorConfig::load` remains fail-closed) | `rework2-connector-lib-final.log`, `rework2-connector-dispatch-final.log` |
+| `cargo test -p harnessport-core --lib remote::tests::` | **24 passed, 6 failed** (30 tests total; 6 are F: mode blocks: config rejection, ssh argv/profile/pin and channel-exit; all 9 second-pass tests pass as GREEN-only (pre-fix RED outstanding); `known_hosts` is one of the pre-existing passing tests on F:) | `rework2-core-remote-tests-final.log`; first-pass pre-fix RED `red-core-remote-tests.log` |
+| `cargo test -p harnessport-remote-connector --lib` + `--test dispatch` | **9 passed, 0 failed** and **5 passed, 0 failed** (12 connector tests added across both reworks: journal atomic-write fault injection, 2 framing, terminal commit-marker recovery fault tests, 6 dispatch/direct tests; the 5 second-pass connector tests are GREEN-only with pre-fix RED outstanding; direct config/journal fixtures bypass the config-file mode check; production `ConnectorConfig::load` remains fail-closed) | `rework2-connector-lib-final.log`, `rework2-connector-dispatch-final.log` |
+
+**RED outstanding:** the 14 second-rework tests above are GREEN-only; no
+pre-fix RED run was performed for them, so the second-pass RED/GREEN gate is
+not complete.
 
 Tracked-tree OCR method: `git archive HEAD` of the second-rework final tree
 was exported to an F: scratch directory (same method as prior R8a evidence;
