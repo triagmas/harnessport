@@ -10,11 +10,13 @@ Legend:
   installed/available runtime; no claim of success.
 - **NOT IMPLEMENTED** — no execution path/feature exists.
 
-Global gate status: **Issue #18 remains OPEN**. No real Docker/Podman
+Global gate status: **PR #22 merged 2026-12-30 (squash `cd2cb332`) as limited
+fixture/source acceptance; Issue #18 remains OPEN**. No real Docker/Podman
 container/image operation, no container image build/run and no production
-certification was performed on this branch. `runtime_test_mode` is limited to
-disposable fixtures and is **NOT production certification**; production
-`allow_real_execution=true` remains default-deny (`NOT_VERIFIED`).
+certification was performed. `runtime_test_mode` is limited to disposable
+fixtures and is **NOT production certification**; production
+`allow_real_execution=true` remains default-deny (`NOT_VERIFIED`). R8b plan is
+PROPOSED in Issue #23; R8b/R9 implementation has not started.
 
 ## Scenario × runtime × platform
 

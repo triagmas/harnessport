@@ -1,12 +1,14 @@
 # R8a — local container runtimes API
 
-Status: **T3 fixture implementation, T4 container recipe (source-only), T5
-shipped-daemon portable fixture integration; T6 evidence/report**. T1 created
-the isolated `r8a-runtime` distro on F: with packages, but no real runtime
-operation has been executed on this branch: native gate **BLOCKED / NOT
-VERIFIED** and requires separate owner approval. Fixture coverage is not native
-evidence. Production real execution remains **default-deny**; the limited
-`runtime_test_mode` is **NOT production certification**.
+Status: **PR #22 merged in master 2026-12-30 (squash `cd2cb332`, PR HEAD
+`5478762`) as limited fixture/source acceptance**: T3 fixture implementation,
+T4 container recipe (source-only), T5 shipped-daemon portable fixture
+integration and T6 evidence/report are recorded; no real runtime operation was
+executed: native gate **BLOCKED / NOT VERIFIED** and requires separate owner
+approval. Fixture coverage is not native evidence. Production real execution
+remains **default-deny**; the limited `runtime_test_mode` is **NOT production
+certification**. Issue #18 remains OPEN; R8b plan is PROPOSED in Issue #23 and
+R8b/R9 implementation has not started.
 
 ## Security invariants
 
