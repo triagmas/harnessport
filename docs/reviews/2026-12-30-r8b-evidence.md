@@ -73,9 +73,9 @@ fmt/clippy cover code behavior but are not secret scanning.
 Scans were run on the implementation commit and re-run after the docs-only
 OCR qualification commit on `git archive HEAD`; all runs exited 0 with no
 token/key-pattern matches in the scanned content. The pre-push history hook
-likewise reported its own scan (1473 text, 11 PNG OCR, 2 binary others
-reported separately) with no matches; that report covers only what the hook
-scanned and does not establish coverage of unscanned files.
+likewise reported its own text/PNG scan (with binary others reported
+separately) and no matches; that report covers only what the hook scanned and
+does not establish coverage of unscanned files.
 
 Focused R8b suites (all exit 0; logs in `/mnt/f/_tmp/r8b-impl-2026-12-30/logs/`):
 
