@@ -49,7 +49,7 @@ started.
 | `cargo test --workspace` | 0 | **385 passed, 0 failed, 0 ignored**, 53 suites | `cargo-test-workspace.log` |
 | `node --test adapters/*/test/*.test.mjs tools/scan-secrets.test.mjs` | 0 | **84 passed, 0 failed, 0 skipped** | `node-tests.log` |
 | `node daemon/test/catalog.mjs` | 0 | **8/8** | `catalog.log` |
-| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | 283 unique files; 3 PNG OCR; no token matches / key patterns (181 text-classified = 180 scanned + 1 NUL-skipped `rollback.log`, 3 PNG, 99 other; scanner summary shows `прочее: 100` due the known double-count) | `ocr-tracked.log` |
+| `node tools/scan-secrets.mjs --ocr` on tracked-tree archive | 0 | **183 of 283 enumerated files scanned: 180 UTF-8 text + 3 PNG OCR; 100 skipped (99 other, including `.rs`/`.toml`, + 1 NUL-skipped `rollback.log`); no token/key-pattern matches in scanned content only** (scanner summary shows `прочее: 100` due the known double-count) | `ocr-tracked.log` |
 
 Tracked-tree OCR method: `git archive <tree>` exported to
 `/mnt/f/_tmp/r8b-impl-2026-12-30/tracked-tree/` (same method as prior R8a
@@ -58,9 +58,24 @@ summary line `файлов всего: 283; текст: 181; PNG: 3; проче�
 because `docs/reviews/2026-12-28-r8a-t3-attempt1/rollback.log` is classified as
 text but contains NUL, so it is appended to `skipped` without leaving
 `textFiles`. Distinct archive split is 181 text-classified (180 scanned as
-UTF-8 + 1 NUL-skipped), 3 PNG OCR, 99 other = 283 unique files. The scan was
-run on the exact staged tree containing this evidence file and re-run after
-commit on `git archive HEAD`; both runs exited 0 with no token/key matches.
+UTF-8 + 1 NUL-skipped), 3 PNG OCR, 99 other = 283 unique files.
+
+**Coverage limitation:** the scanner's `TEXT_EXT` list does not include
+`.rs`, `.toml`, `.py`, and other extensions, so the 99 "other" files
+(including Rust sources such as
+`crates/harnessport-adapter-host/src/lib.rs` and `Cargo.toml`) and the
+NUL-containing log were enumerated but **not scanned**. Therefore "0 matches"
+means **0 matches in the 180 UTF-8 text files + 3 PNG OCR that were actually
+scanned**, not across all 283 enumerated files. This is a pre-existing
+limitation of `tools/scan-secrets.mjs`, unchanged in R8b; Rust/Node tests and
+fmt/clippy cover code behavior but are not secret scanning.
+
+Scans were run on the implementation commit and re-run after the docs-only
+OCR qualification commit on `git archive HEAD`; all runs exited 0 with no
+token/key-pattern matches in the scanned content. The pre-push history hook
+likewise reported its own scan (1473 text, 11 PNG OCR, 2 binary others
+reported separately) with no matches; that report covers only what the hook
+scanned and does not establish coverage of unscanned files.
 
 Focused R8b suites (all exit 0; logs in `/mnt/f/_tmp/r8b-impl-2026-12-30/logs/`):
 

@@ -20,7 +20,10 @@ Legend:
 Global gate status: `cargo fmt --check` 0; `cargo clippy --workspace
 --all-targets -- -D warnings` 0; `cargo test --workspace` **385 passed, 0
 failed, 0 ignored** (53 suites); Node tests **84/84**; catalog **8/8**;
-tracked-tree OCR clean (exact count in evidence). Environment: Ubuntu 26.04.1
+tracked-tree OCR scanned **183 of 283 enumerated files** (180 UTF-8 text + 3
+PNG OCR) with **0 token/key-pattern matches in scanned content only**; 100
+files were skipped (99 other, including `.rs`/`.toml`, + 1 NUL `rollback.log`)
+and are not covered by that gate (details in evidence). Environment: Ubuntu 26.04.1
 LTS on Linux 6.18.58.1-microsoft-standard-WSL2 x86_64; rustc/cargo 1.100.1;
 Node v22.23.5. Real SSH/network/Docker/Podman/remote engine operations were not
 performed.
