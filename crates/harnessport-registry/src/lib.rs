@@ -1421,6 +1421,7 @@ fn kind_text(value: EnvironmentKind) -> &'static str {
         EnvironmentKind::Host => "host",
         EnvironmentKind::WslDistro => "wsl_distro",
         EnvironmentKind::Container => "container",
+        EnvironmentKind::RemoteHost => "remote_host",
     }
 }
 
@@ -1429,6 +1430,7 @@ fn kind_from(value: &str) -> Result<EnvironmentKind, RegistryError> {
         "host" => Ok(EnvironmentKind::Host),
         "wsl_distro" => Ok(EnvironmentKind::WslDistro),
         "container" => Ok(EnvironmentKind::Container),
+        "remote_host" => Ok(EnvironmentKind::RemoteHost),
         other => Err(RegistryError::Invalid(format!("kind {other}"))),
     }
 }

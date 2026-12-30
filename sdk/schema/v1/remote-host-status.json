@@ -1,0 +1,248 @@
+{
+  "$defs": {
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "ErrorCode": {
+      "description": "Унифицированные коды ошибок Core и Plugin IPC.",
+      "oneOf": [
+        {
+          "const": "NOT_INSTALLED",
+          "description": "Движок не установлен в выбранном окружении.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_AUTHENTICATED",
+          "description": "Движок установлен, но требует входа.",
+          "type": "string"
+        },
+        {
+          "const": "UNSUPPORTED",
+          "description": "Возможность не поддерживается адаптером.",
+          "type": "string"
+        },
+        {
+          "const": "INCOMPATIBLE_VERSION",
+          "description": "Версия несовместима с контрактом.",
+          "type": "string"
+        },
+        {
+          "const": "SESSION_NOT_FOUND",
+          "description": "Нативная сессия не найдена.",
+          "type": "string"
+        },
+        {
+          "const": "BUSY",
+          "description": "Ресурс занят другим владельцем.",
+          "type": "string"
+        },
+        {
+          "const": "DISCONNECTED",
+          "description": "Транспорт отключён.",
+          "type": "string"
+        },
+        {
+          "const": "PERMISSION_REQUIRED",
+          "description": "Нужен явный scoped grant.",
+          "type": "string"
+        },
+        {
+          "const": "ENGINE_ERROR",
+          "description": "Ошибка внутри движка.",
+          "type": "string"
+        },
+        {
+          "const": "CURSOR_GAP",
+          "description": "Запрошенный cursor старше доступной истории событий.",
+          "type": "string"
+        },
+        {
+          "const": "INVALID_INPUT",
+          "description": "Некорректный ввод клиента.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_FOUND",
+          "description": "Ресурс не найден.",
+          "type": "string"
+        },
+        {
+          "const": "CONFLICT",
+          "description": "Конфликт состояния/идемпотентности.",
+          "type": "string"
+        },
+        {
+          "const": "TIMEOUT",
+          "description": "Истёк deadline операции.",
+          "type": "string"
+        },
+        {
+          "const": "NOT_VERIFIED",
+          "description": "Возможность существует, но не подтверждена.",
+          "type": "string"
+        },
+        {
+          "const": "APPROVAL_REQUIRED",
+          "description": "Действие требует отдельного явного согласования владельца.",
+          "type": "string"
+        },
+        {
+          "const": "IDENTITY_MISMATCH",
+          "description": "Удалённый peer не совпал с закреплённой identity.",
+          "type": "string"
+        },
+        {
+          "const": "REMOTE_UNAVAILABLE",
+          "description": "Удалённый хост/транспорт недоступен.",
+          "type": "string"
+        },
+        {
+          "const": "JOURNAL_UNAVAILABLE",
+          "description": "Durable журнал удалённого connector отсутствует или повреждён.",
+          "type": "string"
+        },
+        {
+          "const": "REMOTE_UNSUPPORTED",
+          "description": "Удалённая операция не поддержана в R8b (например cancel).",
+          "type": "string"
+        }
+      ]
+    },
+    "RemoteError": {
+      "description": "Sanitized typed error attached to host status/events.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Machine code."
+        },
+        "message": {
+          "description": "Sanitized human-readable explanation (no paths, credentials or stderr).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "RemoteHostState": {
+      "description": "Explicit lifecycle state of an operator-configured remote host.",
+      "oneOf": [
+        {
+          "const": "configured",
+          "description": "Configured but never explicitly connected.",
+          "type": "string"
+        },
+        {
+          "const": "connecting",
+          "description": "SSH/connector process is being launched.",
+          "type": "string"
+        },
+        {
+          "const": "authenticating",
+          "description": "Handshake and pinned peer identity are being verified.",
+          "type": "string"
+        },
+        {
+          "const": "online",
+          "description": "Verified online session is available.",
+          "type": "string"
+        },
+        {
+          "const": "reconnecting",
+          "description": "Active session was lost and bounded backoff is running.",
+          "type": "string"
+        },
+        {
+          "const": "offline",
+          "description": "Explicitly disconnected or reconnect attempts exhausted.",
+          "type": "string"
+        },
+        {
+          "const": "identity_mismatch",
+          "description": "Pinned host key or connector identity did not match.",
+          "type": "string"
+        },
+        {
+          "const": "auth_failed",
+          "description": "SSH authentication failed.",
+          "type": "string"
+        },
+        {
+          "const": "incompatible",
+          "description": "Protocol version is not compatible.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Other bounded failure without automatic retry.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Status of one configured remote host.",
+  "properties": {
+    "attempt": {
+      "description": "Current reconnect attempt (1-based while reconnecting).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "connected_since": {
+      "description": "Start of the current online period in RFC 3339 UTC.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "environment_id": {
+      "$ref": "#/$defs/EnvironmentId",
+      "description": "Environment id bound to the host."
+    },
+    "host_id": {
+      "description": "Operator host id.",
+      "type": "string"
+    },
+    "last_error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RemoteError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Sanitized last error."
+    },
+    "last_seen_at": {
+      "description": "Last successful peer contact in RFC 3339 UTC.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "next_retry_at": {
+      "description": "Next bounded reconnect time in RFC 3339 UTC.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/$defs/RemoteHostState",
+      "description": "Explicit state."
+    }
+  },
+  "required": [
+    "host_id",
+    "environment_id",
+    "state",
+    "attempt"
+  ],
+  "title": "RemoteHostStatus",
+  "type": "object"
+}

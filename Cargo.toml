@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/harnessport-protocol", "crates/harnessport-core", "crates/harnessport-mock-adapter", "crates/harnessport-registry", "crates/harnessportd", "crates/harnessport-environments", "crates/harnessport-runtimes", "crates/harnessport-connector"]
+members = ["crates/harnessport-protocol", "crates/harnessport-adapter-host", "crates/harnessport-core", "crates/harnessport-mock-adapter", "crates/harnessport-registry", "crates/harnessportd", "crates/harnessport-environments", "crates/harnessport-runtimes", "crates/harnessport-connector", "crates/harnessport-remote-connector"]
 resolver = "3"
 
 [workspace.package]
@@ -14,3 +14,4 @@ thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "macros", "time", "process", "io-util"] }
 async-trait = "0.1.89"
 sha2 = "0.10.9"
+libc = "0.2.177"

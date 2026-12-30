@@ -55,18 +55,28 @@ pub struct R7State {
 #[derive(Debug, Default)]
 pub struct R7Config {
     pub bindings: Vec<WatchBinding>,
+    /// Remote bindings derived from `--r8b-config` (synthetic r8b:// manifest).
+    pub remote_bindings: Vec<WatchBinding>,
     pub environments: Vec<EnvironmentDescriptor>,
     pub grants: GrantStore,
+    /// R8b operator grants (scoped by environment/installation/session/task).
+    pub remote_grants: GrantStore,
     pub mcp_server: Option<PathBuf>,
     pub fixture_approvals: bool,
     pub generation: u64,
 }
 
 #[derive(Debug, Clone)]
-struct DiscoveredEngine {
-    binding: WatchBinding,
-    capabilities: Vec<harnessport_protocol::capability::Capability>,
-    sessions: Vec<SessionRef>,
+pub(crate) struct DiscoveredEngine {
+    pub(crate) binding: WatchBinding,
+    pub(crate) capabilities: Vec<harnessport_protocol::capability::Capability>,
+    pub(crate) sessions: Vec<SessionRef>,
+}
+
+impl R7State {
+    pub(crate) fn discovered_snapshot(&self) -> Vec<DiscoveredEngine> {
+        self.discovered.clone()
+    }
 }
 
 /// Retained R6 observer adapter used by attach/poll/detach routes.
@@ -359,7 +369,12 @@ impl CoreState {
         let (bindings, environments, generation) = {
             let config = self.r7_config.lock().expect("r7 config");
             (
-                config.bindings.clone(),
+                config
+                    .bindings
+                    .iter()
+                    .chain(config.remote_bindings.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 config.environments.clone(),
                 config.generation,
             )
@@ -373,6 +388,12 @@ impl CoreState {
                     "policy discovery изменился до запуска адаптера; binding отклонён",
                 ));
             }
+            let is_remote = CoreState::r8b_binding_for_manifest(&binding.manifest).is_some();
+            if is_remote && self.r8b_ensure_binding_online(&binding).is_err() {
+                // Offline remote hosts are omitted from discovery instead of
+                // failing local discovery; remote tasks recheck online state.
+                continue;
+            }
             let snapshot = binding_snapshot(self, &binding, "session.read")?;
             if snapshot.generation != generation || !snapshot_valid(self, &snapshot) {
                 return Err(PortError::permission_required(
@@ -380,9 +401,7 @@ impl CoreState {
                 ));
             }
             let binding = snapshot.binding.clone();
-            let mut adapter = self
-                .start_adapter_from_manifest_path(&binding.manifest)
-                .await?;
+            let mut adapter = self.start_adapter_for_binding(&binding).await?;
             // Запуск адаптера — await: policy могла измениться между стартом
             // процесса и detect.
             if !snapshot_valid(self, &snapshot) {
@@ -645,6 +664,7 @@ async fn engines(State(state): State<CoreState>, headers: HeaderMap) -> Response
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     let items: Vec<Value> = discovered
         .iter()
+        .filter(|engine| CoreState::r8b_binding_for_manifest(&engine.binding.manifest).is_none())
         .map(|engine| {
             json!({
                 "environment_id": engine.binding.environment_id,
@@ -835,6 +855,7 @@ fn policy_snapshot(
     let Some(binding) = config
         .bindings
         .iter()
+        .chain(config.remote_bindings.iter())
         .find(|binding| {
             binding.environment_id == scope.environment_id
                 && scope
@@ -854,7 +875,11 @@ fn policy_snapshot(
             "operator binding для этой установки не сконфигурирован",
         ));
     };
-    let Some(expires_at) = config.grants.expiry_for(permission, scope, now) else {
+    let Some(expires_at) = config
+        .grants
+        .expiry_for(permission, scope, now)
+        .or_else(|| config.remote_grants.expiry_for(permission, scope, now))
+    else {
         return Err(PortError::permission_required(format!(
             "нет действующего scoped grant {permission}"
         )));
@@ -899,6 +924,7 @@ fn binding_snapshot(
     let Some(exact) = config
         .bindings
         .iter()
+        .chain(config.remote_bindings.iter())
         .find(|candidate| same_binding(candidate, binding))
         .cloned()
     else {
@@ -906,7 +932,11 @@ fn binding_snapshot(
             "discovery binding устарел/заменён; установка не запускалась",
         ));
     };
-    let Some(expires_at) = config.grants.expiry_for(permission, &scope, now) else {
+    let Some(expires_at) = config
+        .grants
+        .expiry_for(permission, &scope, now)
+        .or_else(|| config.remote_grants.expiry_for(permission, &scope, now))
+    else {
         return Err(PortError::permission_required(format!(
             "нет действующего scoped grant {permission}"
         )));
@@ -948,10 +978,14 @@ fn snapshot_valid_locked(config: &R7Config, snapshot: &PolicySnapshot, now: Syst
         && config
             .bindings
             .iter()
+            .chain(config.remote_bindings.iter())
             .any(|binding| same_binding(binding, &snapshot.binding))
-        && config
+        && (config
             .grants
             .allows(&snapshot.grant.permission, &snapshot.grant.scope, now)
+            || config
+                .remote_grants
+                .allows(&snapshot.grant.permission, &snapshot.grant.scope, now))
 }
 
 fn grant_live(state: &CoreState, grant: &Grant) -> bool {
@@ -1029,6 +1063,9 @@ async fn create_task(
     };
     let binding = snapshot.binding.clone();
     let grant = snapshot.grant.clone();
+    if let Err(error) = state.r8b_ensure_binding_online(&binding) {
+        return fail(error);
+    }
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -1125,10 +1162,7 @@ async fn create_task(
     }
     append_task_event(&state, &record);
 
-    let mut adapter = match state
-        .start_adapter_from_manifest_path(&binding.manifest)
-        .await
-    {
+    let mut adapter = match state.start_adapter_for_binding(&binding).await {
         Ok(adapter) => adapter,
         Err(error) => {
             let failure = fail_task_transition(&state, &record.task, &error);
@@ -1480,10 +1514,7 @@ async fn session_history(
     };
     let grant = snapshot.grant.clone();
     let binding = snapshot.binding.clone();
-    let mut adapter = match state
-        .start_adapter_from_manifest_path(&binding.manifest)
-        .await
-    {
+    let mut adapter = match state.start_adapter_for_binding(&binding).await {
         Ok(adapter) => adapter,
         Err(error) => return fail_adapter(error),
     };
@@ -1596,6 +1627,12 @@ async fn attach_session(
         Err(error) => return fail_adapter(error),
     };
     let binding = snapshot.binding.clone();
+    if CoreState::r8b_binding_for_manifest(&binding.manifest).is_some() {
+        return fail(PortError::new(
+            ErrorCode::RemoteUnsupported,
+            "remote MCP provisioning не поддержан в R8b",
+        ));
+    }
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
@@ -1622,10 +1659,7 @@ async fn attach_session(
             ));
         }
     };
-    let mut adapter = match state
-        .start_adapter_from_manifest_path(&binding.manifest)
-        .await
-    {
+    let mut adapter = match state.start_adapter_for_binding(&binding).await {
         Ok(adapter) => adapter,
         Err(error) => return fail_adapter(error),
     };

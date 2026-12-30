@@ -1,0 +1,64 @@
+{
+  "$defs": {
+    "EnvironmentId": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One sanitized remote event from a bounded connector journal.",
+  "properties": {
+    "cursor": {
+      "description": "Monotonic cursor within the connector epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "data": {
+      "description": "Sanitized bounded data (never prompt/history/secrets)."
+    },
+    "environment_id": {
+      "$ref": "#/$defs/EnvironmentId",
+      "description": "Environment bound to the event."
+    },
+    "event_id": {
+      "description": "Stable event id used for dedupe.",
+      "type": "string"
+    },
+    "host_id": {
+      "description": "Operator host id.",
+      "type": "string"
+    },
+    "journal_epoch": {
+      "description": "Connector journal epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "kind": {
+      "description": "Normalized event kind.",
+      "type": "string"
+    },
+    "protocol_version": {
+      "description": "Event protocol version.",
+      "type": "string"
+    },
+    "stream": {
+      "description": "Logical stream: `host`, `runtime` or `adapter:<id>`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "event_id",
+    "stream",
+    "cursor",
+    "journal_epoch",
+    "environment_id",
+    "host_id",
+    "kind",
+    "data"
+  ],
+  "title": "RemoteEvent",
+  "type": "object"
+}

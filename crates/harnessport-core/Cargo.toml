@@ -7,6 +7,8 @@ description = "HarnessPort Core: scoped grants, event log, registry, plugin host
 
 [dependencies]
 harnessport-protocol = { path = "../harnessport-protocol" }
+harnessport-adapter-host = { path = "../harnessport-adapter-host" }
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Capability flags reported by `/v1/r8b`.",
+  "properties": {
+    "multi_user": {
+      "description": "Multi-user access (always false in R8b).",
+      "type": "boolean"
+    },
+    "public_listener": {
+      "description": "Public listener (always false in R8b).",
+      "type": "boolean"
+    },
+    "reconnect": {
+      "description": "Bounded reconnect with explicit states.",
+      "type": "boolean"
+    },
+    "remote_adapter_relay": {
+      "description": "Remote engine adapter relay.",
+      "type": "boolean"
+    },
+    "remote_container_mutation": {
+      "description": "Remote container mutation (always false in R8b).",
+      "type": "boolean"
+    },
+    "remote_container_observe": {
+      "description": "Core-side observe attach/detach records for remote containers.",
+      "type": "boolean"
+    },
+    "remote_dispatch_journal": {
+      "description": "Durable at-most-once dispatch journal.",
+      "type": "boolean"
+    },
+    "remote_hosts": {
+      "description": "Remote host registry and explicit lifecycle.",
+      "type": "boolean"
+    },
+    "remote_mcp": {
+      "description": "Remote MCP provisioning/tools (always false in R8b).",
+      "type": "boolean"
+    },
+    "remote_probe_exec": {
+      "description": "Remote probe exec (always false in R8b).",
+      "type": "boolean"
+    },
+    "remote_runtime_inventory": {
+      "description": "Read-only remote runtime inventory.",
+      "type": "boolean"
+    },
+    "remote_subscriptions": {
+      "description": "Scoped remote event subscriptions.",
+      "type": "boolean"
+    },
+    "ssh_transport": {
+      "description": "Pinned outbound SSH transport.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "remote_hosts",
+    "ssh_transport",
+    "remote_runtime_inventory",
+    "remote_container_observe",
+    "remote_adapter_relay",
+    "remote_dispatch_journal",
+    "remote_subscriptions",
+    "reconnect",
+    "remote_container_mutation",
+    "remote_probe_exec",
+    "remote_mcp",
+    "multi_user",
+    "public_listener"
+  ],
+  "title": "RemoteCapabilities",
+  "type": "object"
+}
