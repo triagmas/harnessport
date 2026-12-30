@@ -47,8 +47,14 @@ Key focused suites inside `cargo test --workspace`:
   bounded inspect/executor timeouts, new detail/inspect routes, Podman flags,
   strict unknown-field rejection).
 - `harnessportd --test r8a_daemon`: **4 passed, 0 failed** (shipped binary +
-  fake `docker`/`podman` on PATH, Docker/Podman lifecycle, A/B/C observe-only,
-  restart → interrupted → reconcile, missing-grant denial before runtime call).
+  fake `docker`/`podman` on PATH). Actual scenario/provider coverage:
+  Docker — inventory of both providers, C detail/attach/probe-plan/detach
+  observe-only, full B create/start/inspect/stop/remove, restart → interrupted
+  → reconcile, missing-grant denial; Podman — B create/start/inspect with
+  `--url`/flags, Podman inventory discovery, negative wrong-runtime
+  plan-only/approve denial and wrong-env attach denial. Podman stop/remove,
+  Podman restart/reconcile, and successful Podman C attach/probe-plan/detach
+  are **not covered** by this shipped-daemon fixture.
 - `harnessportd --test r8a_packaging`: **4 passed, 0 failed** (source-level
   container recipe contract; no image built/run).
 - `cargo fmt` was run after the first formatting failure (`FMT_RC=1` on

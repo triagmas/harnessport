@@ -25,8 +25,10 @@ contract, not the runtime.
   `approve` executes the exact saved plan (`planned→created→running`), bounded
   owned inspect precedes `stop`/`remove`, `interrupted` is reconciled only
   after matching owned inspect, and Task terminal-state checks gate create.
-  Shipped-daemon hermetic fixture covers actual create/start/stop/rm argv for
-  Docker and Podman. Real Docker/Podman execution: **NOT VERIFIED**.
+  Shipped-daemon hermetic fixture covers actual Docker create/start/stop/rm
+  argv and Podman create/start argv (`--url`/flags); Podman stop/remove and
+  Podman restart/reconcile are not covered by that fixture. Real
+  Docker/Podman execution: **NOT VERIFIED**.
 - **C — external container.** Read-only inventory + candidate detail,
   observe-only attach/detach, bounded probe plan (running, exact id, local
   endpoint, plan only). No stop/remove path exists; probe `exec` is not
@@ -277,10 +279,16 @@ the recipe and contract tests are **source PASS, runtime NOT VERIFIED/BLOCKED**.
 - Task lifecycle: Task must exist, belong to the environment and be
   non-terminal (`409` for all terminal states); active Task allows create;
   completion does not block cleanup.
-- Reviewer scan / shipped-daemon hermetic fixture: actual `harnessportd` binary
-  with fake `docker`/`podman` on PATH, both providers, A/B/C lifecycle,
-  attach/probe/detach observe-only, negative auth/no-grant, restart →
-  interrupted → reconcile, actual create/start/stop/rm argv and flags.
+- Shipped-daemon hermetic fixture: actual `harnessportd` binary with fake
+  `docker`/`podman` on PATH. Docker fixture covers both-provider inventory,
+  Docker C detail/attach/probe-plan/detach observe-only, full Docker B
+  create/start/inspect/stop/remove, restart → interrupted → reconcile, actual
+  `-H`/create/start/stop/rm argv and flags, negative auth/no-grant. Podman
+  fixture covers B create/start/inspect with `--url`/flags, Podman inventory
+  discovery, wrong-runtime plan-only/approve denial and wrong-env attach
+  denial. Podman stop/remove, Podman restart/reconcile and successful Podman C
+  attach/probe-plan/detach are **not covered**; scenario A is source contract
+  only (`r8a_packaging`), not a runtime fixture.
 - Approval: atomic create, tombstone, claim/parallel approve, ambiguous create
   → interrupted, restart Executing → interrupted, grant/env mismatch denials,
   observe-only attach/detach, probe without execution, remote endpoint refusal.

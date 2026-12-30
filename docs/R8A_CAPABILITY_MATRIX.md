@@ -20,13 +20,25 @@ disposable fixtures and is **NOT production certification**; production
 
 | Scenario | Docker fixture | Podman fixture | Linux native | WSL2 Linux | Windows native | macOS native |
 |---|---|---|---|---|---|---|
-| A — Core in container (recipe) | Source-only PASS | N/A (Dockerfile/compose use Docker build) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
-| B — owned sandbox lifecycle (`create`/`start`/`stop`/`remove`) | Fixture PASS (shipped daemon, fake CLI) | Fixture PASS (shipped daemon, fake CLI) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
-| C — external inventory + attach/detach + probe plan (no probe execution) | Fixture PASS (shipped daemon, fake CLI) | Fixture PASS (shipped daemon, fake CLI) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| A — Core in container (recipe) | Source-only PASS (`r8a_packaging`; image not built/run) | N/A (recipe is Docker build/compose only) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| B — owned sandbox (`create`/`start`) | Fixture PASS (shipped daemon fake CLI: create+start, GET, inspect, `-H`/flags) | Fixture PASS (shipped daemon fake CLI: create+start, GET, inspect, `--url`/flags, wrong-runtime approve denied) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| B — `stop`/`remove` | Fixture PASS (plans + approve, pre-mutation inspect, `rm`) | NOT COVERED by Podman fixture | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| B — restart → `interrupted` → reconcile | Fixture PASS (separate shipped-daemon test) | NOT COVERED by Podman fixture (core API reconcile covered provider-independently) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| C — inventory/detail | Fixture PASS (both-provider inventory in Docker test; Docker detail) | Fixture PASS (podman inventory asserted in Docker test; no Podman detail assertion) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| C — attach/detach + probe plan | Fixture PASS (shipped daemon fake CLI Docker: attach 200, probe-plan 200, detach 200, observe-only log, wrong-env 403) | Partial negative only (Podman wrong-env attach 403); successful Podman attach/probe-plan/detach NOT COVERED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
 | C — probe `exec` execution | NOT IMPLEMENTED | NOT IMPLEMENTED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
 | R8a event payload stream | NOT IMPLEMENTED / NOT VERIFIED | NOT IMPLEMENTED / NOT VERIFIED | NOT IMPLEMENTED / NOT VERIFIED | NOT IMPLEMENTED / NOT VERIFIED | NOT IMPLEMENTED / NOT VERIFIED | NOT IMPLEMENTED / NOT VERIFIED |
-| Owned inspect + reconcile | Fixture PASS | Fixture PASS | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
-| Task terminal-state gate at create | Fixture PASS | Fixture PASS | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| Owned inspect + reconcile | Fixture PASS (inspect route; stop/remove pre-inspect; restart reconcile) | Partial fixture PASS (inspect route only; pre-stop/remove inspect and reconcile NOT COVERED in Podman fixture) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+| Task terminal-state gate at create | Fixture PASS (core API, provider-independent) | Fixture PASS (core API, provider-independent) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
+
+**Shipped-daemon fixture mapping (actual tests, no extrapolation):** Docker
+covers open inventory (both providers), Docker C attach/probe-plan/detach, full
+Docker B lifecycle including stop/remove and restart→reconcile. Podman covers
+Podman B create/start/inspect and `--url`/flags, Podman inventory discovery,
+and negative wrong-runtime/wrong-env checks; Podman stop/remove,
+Podman attach/probe-plan/detach success, and Podman restart/reconcile are
+**NOT COVERED** by the shipped-daemon fixture. Scenario A is source-level
+recipe contract only, not a runtime fixture.
 
 ## Docker vs Podman provider support
 
@@ -34,8 +46,8 @@ disposable fixtures and is **NOT production certification**; production
 |---|---|---|
 | Local provider discovery / sanitized inventory | Fixture PASS | Fixture PASS |
 | Plan binding (`-H <unix>` / `--url <unix>`) | Fixture PASS | Fixture PASS |
-| Create flags (`--network none`, `--pull never`, `--cap-drop ALL`, `--no-new-privileges`, limits, non-root) | Fixture PASS | Fixture PASS |
-| Bounded execution timeouts / pre-mutation inspect | Fixture PASS | Fixture PASS |
+| Create flags (`--network none`, `--pull never`, `--cap-drop ALL`, `--no-new-privileges`, limits, non-root) | Fixture PASS (actual fake CLI argv, full flag set) | Fixture PASS (plan full flags; actual fake CLI argv subset checked) |
+| Bounded execution timeouts / pre-mutation inspect | Fixture PASS (core API + Docker stop/remove pre-inspect) | Partial (inspect route PASS; pre-stop/remove timeout path NOT COVERED in Podman fixture) |
 | Real daemon smoke (A/B/C) | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED (Podman 4.9.3 is installed only as a test candidate, not certified) |
 | Production certification | BLOCKED / NOT VERIFIED | BLOCKED / NOT VERIFIED |
 | Host loopback access for scenario A | Linux/WSL2 override path documented; actual run BLOCKED / NOT VERIFIED | N/A |
