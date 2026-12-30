@@ -60,6 +60,18 @@ text but contains NUL, so it is appended to `skipped` without leaving
 `textFiles`. Distinct archive split is 181 text-classified (180 scanned as
 UTF-8 + 1 NUL-skipped), 3 PNG OCR, 99 other = 283 unique files.
 
+Scanner source confirms the overlap: `tools/scan-secrets.mjs:109-118` classifies
+text by `TEXT_EXT`, seeds `skipped` with non-text/non-PNG files, then appends a
+NUL-containing text file to `skipped` without removing it from `textFiles`;
+line 227 prints `textFiles.length` and `skipped.length`, yielding the
+284-element sum. The 99+1 breakdown is not printed by the scanner; a separate
+per-file recheck of the same 283-file archive (same basename/TEXT_EXT rules,
+saved as `logs/ocr-split-check.log`) found: total 283, text 181, PNG 3,
+initial other 99, NUL only `docs/reviews/2026-12-28-r8a-t3-attempt1/rollback.log`;
+scanned = 180 text + 3 PNG = 183, skipped = 99 + 1 = 100, and
+181 + 3 + 99 = 283. Thus the 100 skipped entries consist of 99 "other" files
+plus the one NUL text file.
+
 **Coverage limitation:** the scanner's `TEXT_EXT` list does not include
 `.rs`, `.toml`, `.py`, and other extensions, so the 99 "other" files
 (including Rust sources such as
