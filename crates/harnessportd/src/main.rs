@@ -73,6 +73,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
     let mut r7_config: Option<PathBuf> = None;
     let mut r8a_config: Option<PathBuf> = None;
     let mut r8b_config: Option<PathBuf> = None;
+    let mut r9_ui = false;
     let mut arguments = std::iter::once(first)
         .chain(rest)
         .filter(|item| !item.is_empty());
@@ -164,10 +165,13 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
                 })?;
                 watch_engine = Some(value);
             }
+            "--r9-ui" => {
+                r9_ui = true;
+            }
             "--help" | "-h" => {
                 println!(
                     "harnessportd --bind 127.0.0.1:41801 --state <каталог> \
-                     [--watch-manifest <manifest.json> --watch-environment <env> \
+                     [--r9-ui] [--watch-manifest <manifest.json> --watch-environment <env> \
                      --watch-installation <id> [--watch-engine dsh]] \
                      [--r7-config <operator.json>] [--r8b-config <operator.json>]"
                 );
@@ -269,10 +273,11 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         "harnessportd listening http://{address}/v1 (state={})",
         state_dir.display()
     );
-    let router = harnessportd::daemon_router(
+    let router = harnessportd::daemon_router_with_ui(
         state,
         harnessportd::http::trusted_helper_roots_from_env(),
         std::env::var("HARNESSPORT_ALLOW_BOOT").is_ok_and(|value| value == "1"),
+        r9_ui,
     );
     axum::serve(listener, router).await.map_err(|error| {
         PortError::new(

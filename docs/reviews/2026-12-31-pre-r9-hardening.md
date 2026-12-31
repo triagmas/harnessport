@@ -1,7 +1,9 @@
 # Pre-R9 hardening evidence — 2026-12-31
 
 Status: **implementation branch `impl/pre-r9-hardening` for Issue #25; one
-review PR, not merged; no release; R9 not started.** Base is master
+review PR, not merged at the time of the original pass; no release; R9 not
+started then.** PR #26 was subsequently merged at exact `82d56ed` — see
+"Post-merge update" below. Base is master
 `35a3529a647f51a14255094de6139376f9818c33` (tree
 `63d38a1fdc9efd158328b67e2859511a06daf0af`, R8b PR #24). Local verification was
 **F:-only** on a mode-non-enforcing drvfs workspace; no semantics/security
@@ -393,11 +395,15 @@ rework; local F: remains narrow compile/static only):
 - `fmt`/`fetch`/`clippy` workspace all-targets/build bins: rc 0.
 - Rust: 54 suites, **446 passed / 2 failed / 0 ignored**.
 - `r7_api`: **26 passed / 1 failed**. Passed
-  `r7_history_fails_closed_on_noncanonical_documents`,
-  `r7_dsh_mixed_sdk_web_reports_history_unsupported_not_empty_success`, and
-  `terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`.
+  `r7_history_fails_closed_on_noncanonical_documents` and
+  `r7_dsh_mixed_sdk_web_reports_history_unsupported_not_empty_success`.
   Failed `r7_discovery_two_installations_in_one_environment_are_distinct` at
   `r7_api.rs:1764` with `PermissionRequired` `"discovery вернул сессию чужого binding"`.
+- `dispatch` (remote connector): **5/5**, including
+  `terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`.
+  That test belongs to `crates/harnessport-remote-connector/tests/dispatch.rs`,
+  not to `r7_api`; the earlier attribution was corrected here without changing
+  the historical gate result.
 - Node: **92/92**; catalog: 6 fixture + 1 real skip; gateway:
   **7/7 + 4/4 + 40/40**.
 - Actual synthetic web response with contradictory IDs was rejected with
@@ -440,6 +446,28 @@ target, no cleanup, no C: builds/tmp, no runtime/SSH/paid API.
 Core state-dir setup. The Linux coordinator must repeat the exact independent
 full gate on the final Rework #2 head and record actual results; local
 compiled-only checks are not a runtime PASS.
+
+## Post-merge update: PR #26 accepted and merged
+
+PR #26 merged as exact
+`82d56ed97fc2512876d24ab90bdc7c0935cc6e0c` (tree
+`a68e9032329bdd0b3010a3bf05d1a75902aa6599`), parent
+`35a3529a647f51a14255094de6139376f9818c33`. Final independent fixture/source
+acceptance was recorded at exact head
+`22d000871a4da89c525a72421ac8ed3c9a304b24`: Rust **447 passed, 1 pre-existing
+R8a Unix-socket EPERM, 0 ignored**; Node **92/92**; R7 **27/27**; dispatch
+**5/5**; gateway **51/51**; build, fmt and clippy passed. The full workspace
+gate remains non-green only because of the documented Issue #18 environment
+limitation; Issue #18 stays OPEN and real runtime/remote/native platform
+acceptance remains outstanding. R9 was not started at PR #26 merge.
+
+The Rework #2 fixture fix above is what moved the independent R7 result from
+26/1 to 27/27. R9 is a separate phase: design was approved 2026-12-31 18:25
+Vladivostok, plan approved 18:28:57 (Sentinel
+`7dc0f651ef488191b2b907b9b10635c0`), and the R9 implementation is Issue #27 on
+a separate branch/PR. R9 results are recorded in
+`docs/reviews/2026-12-31-r9-frontend.md` and are not added to or reused as
+pre-R9 counts.
 
 ## Open review items / next step
 

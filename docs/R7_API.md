@@ -249,5 +249,9 @@ R8a/R8b/R9 are separate phases with their own evidence; native controller/Bridge
 native cancel/approval writes, native model discovery, native MCP installation,
 and native live send/attach against real agents remain out of scope here. The
 real adapter path is fixture-certified; no native agent/config/profile was
-changed, no paid request was made, and remote access was not enabled. This
-document does not open R9 or certify R8 runtime/remote execution.
+changed, no paid request was made, and remote access was not enabled.
+
+R9 (new frontend) is a separate opt-in UI on top of this API. Its approved design
+and implementation are on the Issue #27 branch/PR (not merged); R9 adds no `/v1`
+route, grant or domain state and does not change the contracts above. This
+document certifies neither R8 runtime/remote execution nor R9 UI acceptance.

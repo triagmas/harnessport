@@ -1,0 +1,655 @@
+// R9 Task, approval/question and activity logic. Every mutation is explicit,
+// single-shot and correlated to the exact selected SessionRef. Logical request
+// ambiguity is tracked per exact SessionRef + payload digest, independent of
+// the current selection, so switching or aborting never loses a possible
+// dispatch and typing a different task never erases an unresolved one.
+
+import {
+  blockerForDraft,
+  canSendTask,
+  clearSessionData,
+  isUnresolvedRequest,
+  logicalRequestKey,
+  normalizeSessionRef,
+  sameSession,
+  sessionKey,
+  syncBlockedRequests,
+} from './state.mjs'
+
+export { logicalRequestKey } from './state.mjs'
+
+export const VERIFIED_TERMINAL = new Set(['completed', 'failed', 'canceled'])
+export const VERIFIED_OUTCOMES = new Set(['completed', 'failed', 'canceled', 'unknown', 'disconnected'])
+
+export function newRequestId(idFactory = defaultIdFactory) {
+  let value
+  try { value = idFactory() } catch { value = '' }
+  if (typeof value !== 'string' || !value || value.length > 128 || /[^A-Za-z0-9._:-]/.test(value)) {
+    return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  }
+  return value
+}
+
+function defaultIdFactory() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') return globalThis.crypto.randomUUID()
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+export function ensureRequestId(state, ref, text, idFactory = defaultIdFactory) {
+  const logical = logicalRequestKey(ref, text)
+  if (!logical) return ''
+  const existing = state.logicalRequests?.[logical]
+  if (existing && isUnresolvedRequest(existing) && existing.requestId) {
+    state.requestKey = logical
+    state.requestId = existing.requestId
+    return existing.requestId
+  }
+  if (state.requestKey === logical && state.requestId) return state.requestId
+  state.requestKey = logical
+  state.requestId = newRequestId(idFactory)
+  return state.requestId
+}
+
+export function upsertTask(tasks, record) {
+  const id = record?.task?.task_id
+  if (typeof id !== 'string' || !id) return tasks
+  const filtered = (tasks || []).filter(item => item?.task?.task_id !== id)
+  return [record, ...filtered].slice(0, 100)
+}
+
+export function validTaskRecord(record, ref, requestId) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false
+  const task = record.task
+  if (!task || typeof task !== 'object' || typeof task.task_id !== 'string' || !task.task_id) return false
+  if (typeof task.request_id !== 'string' || task.request_id !== requestId) return false
+  if (!sameSession(task.session_ref, ref)) return false
+  return typeof record.state === 'string' && record.state.length > 0
+}
+
+export function taskOutcome(record) {
+  const status = typeof record?.state === 'string' ? record.state : 'unknown'
+  if (VERIFIED_TERMINAL.has(status)) return { kind: 'terminal', status }
+  if (status === 'unknown') return { kind: 'unknown', status }
+  if (status === 'disconnected') return { kind: 'disconnected', status }
+  if (status === 'working' || status === 'accepted') return { kind: 'pending', status }
+  return { kind: 'unknown', status: 'unknown' }
+}
+
+function taskError(record, fallback) {
+  const message = typeof record?.error_message === 'string' && record.error_message
+    ? record.error_message
+    : fallback
+  return {
+    code: typeof record?.error_code === 'string' ? record.error_code : 'TASK_UNKNOWN',
+    message,
+  }
+}
+
+function sameAuth(state, authEpoch) {
+  return (state.authEpoch ?? 0) === authEpoch
+}
+
+function sameSelection(state, key, epoch) {
+  return state.selectedKey === key && state.selectionEpoch === epoch
+}
+
+function syncSubmitting(state) {
+  state.submitting = Boolean(state.inFlightRequests?.[state.selectedKey])
+}
+
+function setSessionSubmit(state, key, submit) {
+  if (!state.sessionSubmits || typeof state.sessionSubmits !== 'object') state.sessionSubmits = {}
+  state.sessionSubmits[key] = submit
+  if (state.selectedKey === key) state.lastSubmit = submit
+}
+
+function setRegistry(state, logical, patch) {
+  if (!state.logicalRequests || typeof state.logicalRequests !== 'object') state.logicalRequests = {}
+  const previous = state.logicalRequests[logical] ?? {}
+  state.requestSeq = (state.requestSeq ?? 0) + 1
+  const next = { ...previous, ...patch, updatedSeq: state.requestSeq }
+  state.logicalRequests[logical] = next
+  syncBlockedRequests(state)
+  return next
+}
+
+function settleInFlight(state, key, requestId) {
+  const current = state.inFlightRequests?.[key]
+  if (current && current.requestId === requestId) delete state.inFlightRequests[key]
+  syncSubmitting(state)
+}
+
+function markPending(state, { logical, ref, key, requestId }) {
+  if (!state.inFlightRequests || typeof state.inFlightRequests !== 'object') state.inFlightRequests = {}
+  state.logicalRequests = state.logicalRequests ?? {}
+  state.requestSeq = (state.requestSeq ?? 0) + 1
+  const record = {
+    requestId,
+    sessionKey: key,
+    ref,
+    status: 'pending',
+    reason: 'Запрос отправлен; подтверждение ещё не получено',
+    taskId: null,
+    task: null,
+    updatedSeq: state.requestSeq,
+  }
+  state.logicalRequests[logical] = record
+  state.inFlightRequests[key] = { requestId, logicalKey: logical }
+  syncBlockedRequests(state)
+  return record
+}
+
+function isTaskLikeRecord(value) {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && value.task
+    && typeof value.task === 'object'
+    && !Array.isArray(value.task),
+  )
+}
+
+// Exact TaskRecord validation must happen before any bare HTTP status mapping:
+// Core can return a TaskRecord with a non-2xx status (e.g. failed 502/501) and a
+// bare 403 can mean TASK_UNKNOWN was persisted after possible adapter dispatch.
+function classifyTaskResult(result, ref, requestId) {
+  const data = result?.data
+  if (!isTaskLikeRecord(data)) return { kind: 'none' }
+  if (validTaskRecord(data, ref, requestId)) return { kind: 'record', record: data }
+  return { kind: 'invalid-record' }
+}
+
+function bareUiStatus(result) {
+  const status = result?.status ?? 0
+  const code = result?.error?.code ?? ''
+  if (result?.kind === 'aborted' || code === 'ABORTED') return 'aborted'
+  if (status === 401) return 'auth'
+  if (status === 403) return 'denied'
+  if (status === 501 || code === 'UNSUPPORTED') return 'unsupported'
+  if (status === 409) return 'conflict'
+  if (status >= 400 && status < 500) return 'error'
+  return 'unknown'
+}
+
+// A bare status is never proof that Core did not dispatch. Only transport/parse
+// and 5xx classes keep the historical 'unknown' registry label; other bare
+// failures are explicitly 'ambiguous'. Both remain unresolved and fail-closed.
+function bareRegistryStatus(result, uiStatus) {
+  const status = result?.status ?? 0
+  if (
+    uiStatus === 'aborted'
+    || uiStatus === 'unknown'
+    || result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || status === 0
+    || (status >= 500 && status !== 501)
+  ) return 'unknown'
+  return 'ambiguous'
+}
+
+function bareError(result) {
+  const status = result?.status ?? 0
+  const code = typeof result?.error?.code === 'string' && result.error.code
+    ? result.error.code
+    : status ? `HTTP_${status}` : 'UNKNOWN'
+  const message = typeof result?.error?.message === 'string' && result.error.message
+    ? result.error.message
+    : 'Запрос не выполнен'
+  return { code, message }
+}
+
+function bareReason(result, uiStatus) {
+  const error = bareError(result)
+  if (uiStatus === 'aborted') return 'Запрос отменён; подтверждения нет'
+  if (
+    result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || (result?.status ?? 0) === 0
+  ) return `Исход не подтверждён: ${error.message}`
+  if (uiStatus === 'denied') return `Отправка отклонена Core (403); исход не подтверждён: ${error.message}`
+  if (uiStatus === 'unsupported') return `Core вернул unsupported (501); исход не подтверждён: ${error.message}`
+  if ((result?.status ?? 0) >= 500) return `Исход не подтверждён: ${error.message}`
+  return `Исход не подтверждён (${result?.status ?? 0}): ${error.message}`
+}
+
+function markBareFailure(state, { logical, key, requestId, text, result }) {
+  const status = result?.status ?? 0
+  const uiStatus = bareUiStatus(result)
+  const error = bareError(result)
+  const prefix = result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || status === 0
+    || (status >= 500 && status !== 501)
+  const submitError = uiStatus === 'aborted'
+    ? { code: 'ABORTED', message: 'Запрос отменён' }
+    : prefix
+      ? { code: error.code, message: bareReason(result, uiStatus) }
+      : error
+  const registryStatus = bareRegistryStatus(result, uiStatus)
+  setRegistry(state, logical, {
+    status: registryStatus,
+    reason: bareReason(result, uiStatus),
+    uiStatus,
+    httpStatus: status,
+    errorCode: submitError.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, {
+    status: uiStatus,
+    requestId,
+    text,
+    task: null,
+    error: submitError,
+  })
+  return { uiStatus, error: submitError, registryStatus }
+}
+
+function markInvalidRecord(state, { logical, key, requestId, text }) {
+  const reason = 'Core вернул Task с чужой или неполной identity; результат не показан'
+  const error = { code: 'NOT_VERIFIED', message: reason }
+  setRegistry(state, logical, {
+    status: 'unknown',
+    reason,
+    uiStatus: 'unknown',
+    errorCode: error.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error })
+  return { error }
+}
+
+function markInvalidResult(state, { logical, key, requestId, text }) {
+  const reason = 'Core вернул некорректный результат; исход не подтверждён'
+  const error = { code: 'NOT_VERIFIED', message: reason }
+  setRegistry(state, logical, {
+    status: 'unknown',
+    reason,
+    uiStatus: 'unknown',
+    errorCode: error.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error })
+  return { error }
+}
+
+function applyExactRecord(state, { logical, key, requestId, text, record, result, stale = false }) {
+  const outcome = taskOutcome(record)
+  const fallback = typeof result?.error?.message === 'string' ? result.error.message : ''
+  const error = taskError(record, fallback || 'Исход не подтверждён; повтор запроса не выполняется')
+  reconcileTaskRecord(state, record)
+  if (stale) {
+    // Old-selection reply: reconcile only the original exact session's registry
+    // and submit metadata, never the current view or selection.
+    return { ok: false, kind: 'stale', requestId, error: { code: 'STALE', message: 'Ответ устарел после смены сессии' } }
+  }
+  state.tasks = upsertTask(state.tasks, record)
+  state.selectedTask = record
+  // Keep the exact submit projection aligned with the validated TaskRecord,
+  // including accepted/working status and non-2xx terminal failures.
+  if (outcome.kind === 'terminal') {
+    setSessionSubmit(state, key, {
+      status: outcome.status,
+      requestId,
+      text,
+      task: record,
+      error: outcome.status === 'failed' ? error : null,
+    })
+    state.draft = ''
+    state.requestId = ''
+    state.requestKey = ''
+    const ok = result?.ok === true && outcome.status !== 'failed'
+    return {
+      ok,
+      kind: 'terminal',
+      status: outcome.status,
+      requestId,
+      task: record,
+      ...(ok ? {} : { error }),
+      outcome,
+    }
+  }
+  if (outcome.kind === 'pending') {
+    setSessionSubmit(state, key, {
+      status: outcome.status,
+      requestId,
+      text,
+      task: record,
+      error: result?.ok === true ? null : error,
+    })
+    state.draft = ''
+    state.requestId = ''
+    state.requestKey = ''
+    const ok = result?.ok === true
+    return {
+      ok,
+      kind: 'pending',
+      status: outcome.status,
+      requestId,
+      task: record,
+      ...(ok ? {} : { error }),
+      outcome,
+    }
+  }
+  setSessionSubmit(state, key, {
+    status: outcome.kind === 'disconnected' ? 'disconnected' : 'unknown',
+    requestId,
+    text,
+    task: record,
+    error,
+  })
+  return {
+    ok: false,
+    kind: outcome.kind,
+    status: outcome.status,
+    requestId,
+    task: record,
+    error,
+    outcome,
+  }
+}
+
+// Reconcile only a self-consistent TaskRecord whose exact full SessionRef and
+// request_id match a known logical request. Only a verified terminal state
+// resolves ambiguity; unknown/pending records keep fail-close blocking.
+export function reconcileTaskRecord(state, record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null
+  const task = record.task
+  if (!task || typeof task !== 'object') return null
+  const ref = normalizeSessionRef(task.session_ref)
+  if (!ref) return null
+  if (!validTaskRecord(record, ref, task.request_id)) return null
+  const key = sessionKey(ref)
+  const outcome = taskOutcome(record)
+  for (const [logical, entry] of Object.entries(state.logicalRequests ?? {})) {
+    if (!entry || entry.requestId !== task.request_id || entry.sessionKey !== key) continue
+    if (!entry.ref || !sameSession(entry.ref, ref)) continue
+    if (outcome.kind === 'terminal') {
+      setRegistry(state, logical, {
+        status: outcome.status,
+        reason: '',
+        taskId: task.task_id,
+        task: record,
+      })
+      const previous = state.sessionSubmits?.[key]
+      setSessionSubmit(state, key, {
+        status: outcome.status,
+        requestId: task.request_id,
+        text: previous?.text ?? '',
+        task: record,
+        error: null,
+      })
+      if (state.selectedKey === key) {
+        state.requestId = ''
+        state.requestKey = ''
+      }
+    } else if (outcome.kind === 'pending') {
+      setRegistry(state, logical, {
+        status: 'pending',
+        reason: `Task в состоянии ${outcome.status}; завершение не подтверждено`,
+        taskId: task.task_id,
+        task: record,
+      })
+      const previous = state.sessionSubmits?.[key]
+      setSessionSubmit(state, key, {
+        status: 'pending',
+        requestId: task.request_id,
+        text: previous?.text ?? '',
+        task: record,
+        error: null,
+      })
+    } else {
+      const error = taskError(record, 'Исход не подтверждён; повтор запроса не выполняется')
+      setRegistry(state, logical, {
+        status: outcome.status === 'disconnected' ? 'disconnected' : 'unknown',
+        reason: error.message,
+        taskId: task.task_id,
+        task: record,
+      })
+      const previous = state.sessionSubmits?.[key]
+      setSessionSubmit(state, key, {
+        status: outcome.status === 'disconnected' ? 'disconnected' : 'unknown',
+        requestId: task.request_id,
+        text: previous?.text ?? '',
+        task: record,
+        error,
+      })
+    }
+    return { reconciled: true, terminal: outcome.kind === 'terminal', status: outcome.status, entry }
+  }
+  return null
+}
+
+export async function submitCurrentTask(api, state, { entry, signal, idFactory = defaultIdFactory } = {}) {
+  const authEpoch = state.authEpoch ?? 0
+  const check = canSendTask(state, entry)
+  if (!check.allowed) {
+    return { ok: false, kind: 'blocked', error: { code: 'NOT_ALLOWED', message: check.reason } }
+  }
+  const ref = state.selectedRef
+  const key = state.selectedKey
+  const epoch = state.selectionEpoch
+  const text = state.draft.trim()
+  const logical = logicalRequestKey(ref, text)
+  if (isUnresolvedRequest(state.logicalRequests?.[logical])) {
+    return { ok: false, kind: 'blocked', error: { code: 'NOT_ALLOWED', message: 'Исход запроса неизвестен, повтор не выполняется' } }
+  }
+  const requestId = ensureRequestId(state, ref, text, idFactory)
+  if (!requestId || !ref || !key || !logical) {
+    return { ok: false, kind: 'blocked', error: { code: 'INVALID_REQUEST', message: 'Не удалось сформировать запрос' } }
+  }
+  // Mark ambiguity BEFORE any network await. Even an aborted/remote failure
+  // without a verified TaskRecord keeps this exact payload fail-closed.
+  markPending(state, { logical, ref, key, requestId })
+  state.submitting = true
+  const sending = { status: 'sending', requestId, text, task: null, error: null }
+  setSessionSubmit(state, key, sending)
+  state.toast = ''
+
+  let result
+  try {
+    result = await api.createTask({ sessionRef: ref, text, requestId }, { signal })
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') {
+      result = { ok: false, status: 0, kind: 'aborted', error: { code: 'ABORTED', message: 'Запрос отменён' } }
+    } else {
+      result = { ok: false, status: 0, kind: 'network', error: { code: 'NETWORK', message: 'Соединение с локальным Core потеряно' } }
+    }
+  }
+  if (!sameAuth(state, authEpoch)) {
+    // Logout/unauthorized reset already dismissed old private UI. Never touch
+    // the new view or new token state from this stale request.
+    return { ok: false, kind: 'stale', requestId, error: { code: 'STALE_AUTH', message: 'Сессия входа изменилась' } }
+  }
+  settleInFlight(state, key, requestId)
+  const classification = classifyTaskResult(result, ref, requestId)
+  if (!sameSelection(state, key, epoch)) {
+    // Selection changed while the request was pending. Keep ambiguity in the
+    // registry for the old exact session only; do not mutate the new view.
+    if (classification.kind === 'record') {
+      applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result, stale: true })
+    } else if (classification.kind === 'invalid-record') {
+      markInvalidRecord(state, { logical, key, requestId, text })
+    } else if (result?.ok) {
+      markInvalidResult(state, { logical, key, requestId, text })
+    } else {
+      markBareFailure(state, { logical, key, requestId, text, result })
+    }
+    syncSubmitting(state)
+    syncBlockedRequests(state)
+    return { ok: false, kind: 'stale', requestId, error: { code: 'STALE', message: 'Ответ устарел после смены сессии' } }
+  }
+
+  state.submitting = false
+  if (!result?.ok) {
+    if (classification.kind === 'record') {
+      // Exact TaskRecord is authoritative for every status, including 403/501.
+      return applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result })
+    }
+    if (classification.kind === 'invalid-record') {
+      const { error } = markInvalidRecord(state, { logical, key, requestId, text })
+      return { ok: false, kind: 'unknown', requestId, error }
+    }
+    // A bare HTTP status is not proof that Core did not dispatch: it stays
+    // unresolved per exact payload (independent from capability UI state).
+    const applied = markBareFailure(state, { logical, key, requestId, text, result })
+    if (applied.uiStatus === 'auth') {
+      clearSessionData(state)
+      state.lastSubmit = { status: 'auth', requestId, text, task: null, error: applied.error }
+      syncBlockedRequests(state)
+      return { ok: false, kind: 'auth', requestId, error: applied.error }
+    }
+    if (applied.uiStatus === 'aborted') {
+      return { ok: false, kind: 'aborted', requestId, error: applied.error }
+    }
+    return {
+      ok: false,
+      kind: applied.uiStatus,
+      status: result?.status ?? 0,
+      requestId,
+      error: applied.error,
+    }
+  }
+
+  if (classification.kind === 'record') {
+    return applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result })
+  }
+  const error = classification.kind === 'invalid-record'
+    ? markInvalidRecord(state, { logical, key, requestId, text }).error
+    : markInvalidResult(state, { logical, key, requestId, text }).error
+  return { ok: false, kind: 'unknown', requestId, error }
+}
+
+export function taskVisibleForRef(record, ref) {
+  const taskRef = record?.task?.session_ref
+  if (!taskRef || !ref) return false
+  return sameSession(taskRef, ref)
+}
+
+export async function refreshTasks(api, state, { signal, allowedKeys } = {}) {
+  const authEpoch = state.authEpoch ?? 0
+  const epoch = state.selectionEpoch
+  const key = state.selectedKey
+  const result = await api.listTasks(20, { signal })
+  if (!sameAuth(state, authEpoch)) return { ok: false, kind: 'stale' }
+  if (!sameSelection(state, key, epoch)) return { ok: false, kind: 'stale' }
+  if (!result?.ok) {
+    state.tasksError = result?.error ?? { code: 'UNKNOWN', message: 'Список задач недоступен' }
+    return { ok: false, error: state.tasksError }
+  }
+  const items = (Array.isArray(result.data?.items) ? result.data.items : [])
+    .filter(record => validTaskRecord(record, record?.task?.session_ref, record?.task?.request_id))
+    .filter(record => !allowedKeys || allowedKeys.has(sessionKey(record.task.session_ref)))
+  for (const record of items) reconcileTaskRecord(state, record)
+  state.tasks = items.slice(0, 100)
+  state.tasksError = null
+  const selected = state.selectedRef ? items.find(record => taskVisibleForRef(record, state.selectedRef)) : null
+  state.selectedTask = selected ?? null
+  syncBlockedRequests(state)
+  return { ok: true, items: state.tasks }
+}
+
+export async function refreshSelectedTask(api, state, taskId, { signal } = {}) {
+  if (!state.selectedRef || typeof taskId !== 'string' || !taskId) return { ok: false, kind: 'blocked' }
+  const authEpoch = state.authEpoch ?? 0
+  const epoch = state.selectionEpoch
+  const key = state.selectedKey
+  const result = await api.getTask(taskId, { signal })
+  if (!sameAuth(state, authEpoch)) return { ok: false, kind: 'stale' }
+  if (!sameSelection(state, key, epoch)) return { ok: false, kind: 'stale' }
+  if (!result?.ok) return { ok: false, error: result?.error ?? { code: 'UNKNOWN', message: 'Задача недоступна' } }
+  const record = result.data
+  if (!validTaskRecord(record, state.selectedRef, record?.task?.request_id)) {
+    return { ok: false, error: { code: 'NOT_VERIFIED', message: 'Task не принадлежит выбранной сессии' } }
+  }
+  reconcileTaskRecord(state, record)
+  state.tasks = upsertTask(state.tasks, record)
+  state.selectedTask = record
+  return { ok: true, task: record }
+}
+
+export async function refreshApprovals(api, state, { signal } = {}) {
+  if (!state.selectedRef) return { ok: false, kind: 'blocked' }
+  const authEpoch = state.authEpoch ?? 0
+  const epoch = state.selectionEpoch
+  const key = state.selectedKey
+  const ref = state.selectedRef
+  const nativeId = ref.native_session_id
+  state.approvals = { status: 'loading', items: [], error: null }
+  state.questions = { status: 'loading', items: [], error: null }
+  const [approvalsR, questionsR] = await Promise.all([
+    api.approvals(nativeId, { signal }),
+    api.questions(nativeId, { signal }),
+  ])
+  if (!sameAuth(state, authEpoch)) return { ok: false, kind: 'stale' }
+  if (!sameSelection(state, key, epoch)) return { ok: false, kind: 'stale' }
+  const apply = (result) => {
+    if (!result?.ok) {
+      return {
+        status: result?.status === 403 ? 'denied' : result?.status === 501 ? 'unsupported' : 'error',
+        items: [],
+        error: result?.error ?? { code: 'UNKNOWN', message: 'Список недоступен' },
+      }
+    }
+    const items = (Array.isArray(result.data?.items) ? result.data.items : [])
+      .filter(item => item && typeof item === 'object')
+      // Core filters by native_session_id; R9 must additionally enforce the
+      // exact full SessionRef so foreign installations never appear here.
+      .filter(item => sameSession(item.session_ref, ref))
+    return { status: items.length ? 'ready' : 'empty', items, error: null }
+  }
+  state.approvals = apply(approvalsR)
+  state.questions = apply(questionsR)
+  return { ok: true }
+}
+
+export async function refreshActivity(api, state, { signal, timeoutMs } = {}) {
+  if (!state.selectedRef) return { ok: false, kind: 'blocked' }
+  const authEpoch = state.authEpoch ?? 0
+  const epoch = state.selectionEpoch
+  const key = state.selectedKey
+  const ref = state.selectedRef
+  const i = ref.installation
+  state.activity = { status: 'loading', events: [], cursor: state.activity.cursor ?? 0, gap: false, error: null }
+  const result = await api.refreshEvents({
+    environmentId: i.environment_id,
+    installationId: i.installation_id,
+    sessionId: ref.native_session_id,
+    cursor: 0,
+    limit: 50,
+    signal,
+    timeoutMs,
+  })
+  if (!sameAuth(state, authEpoch)) return { ok: false, kind: 'stale' }
+  if (!sameSelection(state, key, epoch)) return { ok: false, kind: 'stale' }
+  if (!result?.ok) {
+    state.activity = {
+      status: result?.status === 403 ? 'denied' : result?.status === 501 ? 'unsupported' : 'error',
+      events: [],
+      cursor: 0,
+      gap: false,
+      error: result?.error ?? { code: 'UNKNOWN', message: 'События недоступны' },
+    }
+    return { ok: false, error: state.activity.error }
+  }
+  const events = (Array.isArray(result.data?.events) ? result.data.events : [])
+    .filter(event => event && typeof event === 'object')
+    // Only events carrying the exact selected SessionRef are displayed; owner-
+    // level metadata without identity is never attached to this session.
+    .filter(event => sameSession(event.session_ref, ref))
+  state.activity = {
+    status: events.length ? 'ready' : 'empty',
+    events: result.data.denied ? [] : events.slice(0, 50),
+    cursor: result.data.cursor ?? 0,
+    gap: Boolean(result.data.gap),
+    denied: Boolean(result.data.denied),
+    error: result.data.denied ? { code: 'PERMISSION_REQUIRED', message: 'Доступ к части событий изменён во время чтения' } : null,
+  }
+  return { ok: true }
+}

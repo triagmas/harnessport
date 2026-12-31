@@ -15,8 +15,10 @@ fixture/source acceptance; Issue #18 remains OPEN**. No real Docker/Podman
 container/image operation, no container image build/run and no production
 certification was performed. `runtime_test_mode` is limited to disposable
 fixtures and is **NOT production certification**; production
-`allow_real_execution=true` remains default-deny (`NOT_VERIFIED`). R8b plan is
-PROPOSED in Issue #23; R8b/R9 implementation has not started.
+`allow_real_execution=true` remains default-deny (`NOT_VERIFIED`). R8b was
+delivered separately (PR #24, merged in limited fixture/source scope); R9 is a
+separate Issue #27 PR on review (not merged) and does not close or change the
+R8a runtime gate. Issue #18 remains OPEN.
 
 ## Scenario × runtime × platform
 

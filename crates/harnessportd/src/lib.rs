@@ -398,18 +398,38 @@ pub async fn disconnect_environment(
 }
 
 pub mod http;
+pub mod r9_ui;
 
 /// Единая сборка роутера daemon: Core API + Connector lifecycle.
+///
+/// Signature preserved for existing callers/tests; R9 UI stays off by default.
 pub fn daemon_router(
     core: harnessport_core::api::CoreState,
     trusted_roots: Vec<PathBuf>,
     allow_boot: bool,
 ) -> axum::Router {
-    harnessport_core::api::build_router(core.clone()).merge(http::connector_router(
+    daemon_router_with_ui(core, trusted_roots, allow_boot, false)
+}
+
+/// Same router with an explicit opt-in for the compiled-in static R9 shell.
+/// It is merged into the existing loopback listener; no new bind, port, CORS or
+/// API auth change is introduced.
+pub fn daemon_router_with_ui(
+    core: harnessport_core::api::CoreState,
+    trusted_roots: Vec<PathBuf>,
+    allow_boot: bool,
+    r9_ui: bool,
+) -> axum::Router {
+    let router = harnessport_core::api::build_router(core.clone()).merge(http::connector_router(
         core,
         trusted_roots,
         allow_boot,
-    ))
+    ));
+    if r9_ui {
+        router.merge(r9_ui::router())
+    } else {
+        router
+    }
 }
 
 struct NoSpawner;
