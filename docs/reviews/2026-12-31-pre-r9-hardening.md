@@ -158,7 +158,7 @@ worktree; temporary state and target dirs were outside the repository.
 | `bash tools/ci.sh` | 0 | syntax loop + `build-gate` **56/56** + OCR scan **12/12** |
 | `node tools/scan-secrets.mjs --ocr` | 0 | 293 enumerated: 188 text files, 3 PNG OCR, 103 non-text-extension files skipped by exact-token text comparison (existing scanner limitation; key-pattern scan still walks them); 1 token compared; no token matches, no key patterns; 3/3 PNG OCR completed |
 | `git diff --check` | 0 | clean |
-| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **277 passed, 170 failed, 0 ignored**, 54 suites (37 ok, 17 failed); all 170 failure blocks inspected and attributed to F: environment (132 Core/daemon `0700` state-dir checks, 14 config/ssh group/world-writable checks, 11 connector `state_dir` owner-only checks, 2 connector `serve_io` fixture initialization rejected by the same `0777` state check, 4 connector integration EOF from `0777` config, 3 `watch_startup` daemon Disconnected from state mode, 2 mode-code displacements, 1 runtime Unix socket `SUN_LEN` path-too-long, 1 created-dir `777` mode); **not a PASS gate** |
+| `cargo test --workspace --no-fail-fast -- --test-threads=4` | 101 | **277 passed, 170 failed, 0 ignored**, 54 suites (37 ok, 17 failed); 159 failure blocks directly show local F: environment constraints (132 Core/daemon `0700` state-dir checks, 14 config/ssh group/world-writable checks, 11 connector `state_dir` owner-only checks, 1 created-dir `777` mode assertion, 1 runtime Unix socket `SUN_LEN` path-too-long); the remaining 11 show only indirect symptoms and are **suspected** F: mode causes pending child stderr/RPC payload or Linux rerun (4 connector integration JSON EOF, 3 `watch_startup` daemon `Disconnected`, 2 connector `serve_io` initialize-error assertions whose error payload is not printed, 2 `PermissionRequired` vs expected `IdentityMismatch`/`InvalidInput` displacements); **not a PASS gate** |
 
 `tools/ci.sh` and the Node tests use synthetic tokens/fixtures only and write
 their state under the isolated temporary directory. `scan-secrets.mjs` output
@@ -169,18 +169,30 @@ reports paths/counts only, never token values.
 - F: drvfs ignores `chmod` (directories/files report `0777`). Tests requiring
   `0700` state dirs, `0600` config/identity files or executable-bit fixtures fail
   closed at setup or on expected mode checks:
-  - full workspace: **277 passed, 170 failed, 0 ignored**, 54 suites; the
-    failure-block breakdown is in the table above (132 Core/daemon state-dir
-    `0700` checks, 14 config/ssh mode checks, 11 connector state-dir checks,
-    2 connector fixture initializations, 4 connector integration EOFs, 3
-    watch-startup disconnects, 2 mode-code displacements, 1 runtime socket path
-    length limit, 1 created-dir mode); every block was inspected, so no
-    unrelated semantic failure was observed;
+  - full workspace: **277 passed, 170 failed, 0 ignored**, 54 suites. **159**
+    failure blocks directly show local F: environment constraints: 132
+    Core/daemon state-dir `0700` checks, 14 config/ssh group/world-writable
+    checks, 11 connector state-dir checks, 1 created-dir `777` mode assertion,
+    1 runtime Unix socket `SUN_LEN` path-too-long. The remaining **11** blocks
+    show only indirect symptoms and are **suspected** F: mode causes, not
+    confirmed: 4 connector integration JSON EOF (child stderr suppressed), 3
+    `watch_startup` daemon `Disconnected` (daemon stderr unread), 2 connector
+    `serve_io` failures at the initialize-response assertion (the RPC error
+    payload is not printed), and 2 `PermissionRequired` vs expected
+    `IdentityMismatch`/`InvalidInput` code assertions (error message not
+    printed). An earlier R8b run directly reproduced the connector config-mode
+    EOF and watch-startup state-mode `Disconnected` classes, but this pass did
+    not repeat those probes, so these 11 remain unconfirmed until child
+    stderr/RPC payload or the Linux rerun resolves them. No unrelated semantic
+    assertion failure was directly observed in the 159 explicit blocks; the 11
+    indirect failures are not claimed as proven F: drvfs causes;
   - `r7_api`: 0/26 passed (all setup mode blocks);
   - `r7_daemon`: 0/2 passed (daemon startup mode block);
   - mock adapter: 11 failed at setup (10 `ipc_contract`, 1 `dsh_watch_events`);
-  - connector lib: 6 passed / 9 failed in the full run (all 9 journal fixtures
-    rejected by the owner-only `state_dir` check on `0777`); the two targeted
+  - connector lib: 6 passed / 9 failed in the full run: 6 journal fixtures
+    directly rejected by the owner-only `state_dir` check, 1 created-dir
+    `777` mode assertion, and 2 `serve_io` initialize-error assertions
+    (suspected mode, payload not printed); the two targeted
     symlink/insecure-mode rejection tests pass;
   - connector integration `connector`: 0/4; `dispatch`: 0/5; both fail before
     handshake because the fixture config is `0777`; the connector target compiled;
