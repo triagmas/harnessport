@@ -242,7 +242,7 @@ force-push was performed. Rework adds two files and modifies the DSH
 adapter/transports/tests, R7 fixture/tests, journal documentation comment,
 connector dispatch test and API docs; branch diff vs master is 49 files.
 
-### Fixes
+### Rework #1 changes (target-specific Rust runtime pending)
 
 1. **R7 noncanonical history fixture (`r7_api.rs`).**
    `manifest_with_env` now JSON-encodes every extra-env key and value
@@ -250,20 +250,23 @@ connector dispatch test and API docs; branch diff vs master is 49 files.
    identifiers for values `legacy`/`foreign`/`malformed`/`unsupported`.
    Numeric-string settings remain valid because the fixture uses `Number(...)`.
    The fixture records an optional `R7_FIXTURE_HISTORY_TRACE` startup/`getHistory`
-   marker; the four-mode test asserts each mode's fixture actually started,
-   that `legacy`/`foreign`/`malformed` reached `getHistory`, that `unsupported`
-   was rejected before `getHistory` by the capability pre-check, and that every
-   mode returned HTTP 501 with no fixture transcript text. No mode is skipped
-   and no server/route check was weakened.
+   marker. The four-mode test now contains assertions that each mode's fixture
+   actually started, that `legacy`/`foreign`/`malformed` reached `getHistory`,
+   that `unsupported` was rejected before `getHistory` by the capability
+   pre-check, and that every mode returned HTTP 501 with no fixture transcript
+   text. These Rust assertions were compiled only and have not been executed;
+   their runtime result is pending the Linux gate.
 2. **Terminal journal-save regression (`dispatch.rs`).**
    The production fail-close was preserved: `journal.json` is a directory after
    the gated overwrite, so `Connector::load` fails up front with typed
    `JournalUnavailable` instead of constructing a connector that only fails at
    initialize. The regression now asserts that typed load refusal, retained
    directory path, retained readable durable backup containing the dispatch id,
-   and `send_count == 1`. A duplicate dispatch through the stale connector also
-   fails closed without reaching the adapter. R8a's Unix-socket EPERM test was
-   not touched (#18 remains OPEN).
+   and `send_count == 1`; a duplicate dispatch through the stale connector is
+   also expected to fail closed without reaching the adapter. The updated
+   regression was compiled only and not executed locally; runtime confirmation
+   is pending the Linux gate. R8a's Unix-socket EPERM test was not touched (#18
+   remains OPEN).
 3. **DSH history capability truthfulness (`adapters/dsh/adapter.mjs`).**
    `history.read` is advertised as supported only for a standalone SDK-only
    adapter (`own_process_memory_only`). When a web transport is configured,
@@ -273,10 +276,13 @@ connector dispatch test and API docs; branch diff vs master is 49 files.
    returns typed `UNSUPPORTED`; explicit standalone SDK history remains, with
    no new native features, no retained adapter processes and no history
    storage. Rework adds an actual mixed SDK+web fixture (real `DshAdapter`,
-   `DshSdkTransport` and `DshWebTransport` with injected RPC) and R7 regression
-   asserting the discovered capability is false, the web session is listed,
-   and `/v1/sessions/history` returns HTTP 501 `UNSUPPORTED` instead of an
-   empty successful document.
+   `DshSdkTransport` and `DshWebTransport` with injected RPC) and an R7
+   regression that expects the discovered capability to be false, the web
+   session to be listed, and `/v1/sessions/history` to return HTTP 501
+   `UNSUPPORTED` instead of an empty successful document. A direct local Node
+   stdio smoke of the fixture confirmed only the fixture's own capability,
+   session-list and default-`getHistory` behavior; the Rust R7 route regression
+   itself was compiled only and not executed.
 4. **DSH prompt correlation (`adapters/dsh/transports/{web,sdk}.mjs`,
    `adapter.mjs`).**
    Transports no longer override upstream `sessionId` with the requested ref or
@@ -333,9 +339,13 @@ build was performed in rework #1.
 Local Node stdio smoke of the new mixed fixture (actual `DshAdapter` with
 actual SDK+Web transports, injected web RPC) also returned `history.read`
 `{supported:false, limits:null}`, listed `web-1`, and returned typed
-`UNSUPPORTED` from default `getHistory`. The new Rust R7 regression and the
-four-mode history test require the mode-enforcing Linux gate to execute; they
-were compiled locally but cannot run on F: due the `0700` Core state-dir check.
+`UNSUPPORTED` from default `getHistory`. That smoke checked only the mixed
+fixture's direct JSON-RPC behavior, not the Rust R7 HTTP route or the four-mode
+history fixture. Target-specific Rust regressions — `r7_api` (27 tests,
+including the four-mode history and mixed DSH route cases) and `dispatch`
+(5 tests, including terminal-save) — were compiled with `--no-run` only and
+produced no runtime pass/fail result locally. They require the mode-enforcing
+Linux gate; until it runs, no rework runtime PASS is claimed.
 
 ### Historical and external gate status (not valid as rework-head PASS)
 
