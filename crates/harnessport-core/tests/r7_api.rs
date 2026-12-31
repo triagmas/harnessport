@@ -71,6 +71,18 @@ fn session() -> SessionRef {
     }
 }
 
+fn dsh_session() -> SessionRef {
+    SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            engine_id: "dsh".to_string(),
+            installation_id: "dsh-install".to_string(),
+        },
+        native_session_id: "web-1".to_string(),
+        project_id: None,
+    }
+}
+
 fn environment_scope(permission: &str) -> Grant {
     Grant {
         id: format!("r7-env-{permission}"),
@@ -133,7 +145,13 @@ fn manifest_with_env(
         serde_json::to_string(&counter).expect("json"),
     );
     for (key, value) in extra_env {
-        lines.push_str(&format!("process.env.{key} = {value};\n"));
+        // JSON-кодируем и ключ, и значение: строки вроде legacy/foreign/
+        // malformed/unsupported не должны превращаться в JS-идентификаторы.
+        lines.push_str(&format!(
+            "process.env[{}] = {};\n",
+            serde_json::to_string(key).expect("json"),
+            serde_json::to_string(value).expect("json"),
+        ));
     }
     lines.push_str(&format!(
         "await import({});\n",
@@ -774,6 +792,8 @@ async fn r7_history_projection_is_bounded_and_marks_truncation() {
 async fn r7_history_fails_closed_on_noncanonical_documents() {
     for mode in ["legacy", "foreign", "malformed", "unsupported"] {
         let dir = TempDir::new();
+        let trace = dir.0.join(format!("history-{mode}.trace"));
+        let trace_text = trace.to_str().expect("trace path").to_string();
         let (address, token, _) = start_custom_env(
             &dir.0,
             GrantStore::from(vec![environment_scope("session.read")]),
@@ -781,7 +801,10 @@ async fn r7_history_fails_closed_on_noncanonical_documents() {
             false,
             None,
             None,
-            &[("R7_FIXTURE_HISTORY_MODE", mode)],
+            &[
+                ("R7_FIXTURE_HISTORY_MODE", mode),
+                ("R7_FIXTURE_HISTORY_TRACE", &trace_text),
+            ],
         )
         .await;
         let body_json = format!(
@@ -797,7 +820,112 @@ async fn r7_history_fails_closed_on_noncanonical_documents() {
             !response.contains("fixture question") && !response.contains("fixture answer"),
             "mode={mode}: история утекла: {response}"
         );
+        let trace_log = std::fs::read_to_string(&trace)
+            .unwrap_or_else(|error| panic!("mode={mode}: trace не создан: {error}"));
+        assert!(
+            trace_log
+                .lines()
+                .any(|line| line == format!("start:{mode}")),
+            "mode={mode}: fixture не выполнился с нужным режимом: {trace_log}"
+        );
+        if mode == "unsupported" {
+            assert!(
+                !trace_log.contains("getHistory:"),
+                "mode={mode}: getHistory не должен вызываться при неподдержанной capability: {trace_log}"
+            );
+        } else {
+            assert!(
+                trace_log
+                    .lines()
+                    .any(|line| line == format!("getHistory:{mode}")),
+                "mode={mode}: getHistory fixture не выполнился: {trace_log}"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn r7_dsh_mixed_sdk_web_reports_history_unsupported_not_empty_success() {
+    let dir = TempDir::new();
+    let manifest = dir.0.join("dsh-manifest.json");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/r7-dsh-mixed-adapter.mjs");
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"{{"id":"harnessport-dsh","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"dsh","entry":["node",{}],"permissions":["session.read","history.read","session.send"]}}"#,
+            serde_json::to_string(&fixture.display().to_string()).expect("json")
+        ),
+    )
+    .expect("manifest");
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "dsh-install".to_string(),
+        engine_id: "dsh".to_string(),
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7-dsh".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.set_r7_mcp_server(PathBuf::from(env!("CARGO_BIN_EXE_harnessport-mcp-echo")));
+    state.enable_r7_fixture_approvals();
+    state.recover_r7_tasks().expect("recover");
+    state.discover_r7().await.expect("discovery");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let engines_json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let engine = engines_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["engine_id"] == "dsh")
+        .expect("dsh engine");
+    let history_cap = engine["capabilities"]
+        .as_array()
+        .expect("capabilities")
+        .iter()
+        .find(|item| item["name"] == "history.read")
+        .expect("history.read capability");
+    assert_eq!(
+        history_cap["supported"], false,
+        "discovered web sessions must not advertise SDK own-process history: {history_cap}"
+    );
+    assert!(history_cap["limits"].is_null(), "{history_cap}");
+    assert_eq!(engine["sessions"][0]["native_session_id"], "web-1");
+
+    let history_body = format!(
+        r#"{{"session_ref":{}}}"#,
+        serde_json::to_string(&dsh_session()).expect("json")
+    );
+    let response = post(address, "/v1/sessions/history", &token, &history_body).await;
+    assert!(
+        response.starts_with("HTTP/1.1 501"),
+        "mixed DSH history must be explicit UNSUPPORTED: {response}"
+    );
+    assert!(body(&response).contains("UNSUPPORTED"), "{response}");
+    assert!(
+        !body(&response).contains("harnessport.history.v1"),
+        "must not return an empty canonical history as success: {response}"
+    );
 }
 
 #[tokio::test]

@@ -8,6 +8,13 @@ review PR, not merged; no release; R9 not started.** Base is master
 checks were weakened and no build/test fallback outside F: was used. Logs and
 build artifacts stay outside the repository and are not published.
 
+This document preserves the original pass measured at
+`f261388899681e3e802af9b480da9a0a3c758b53` and its docs-only qualification
+`093d6bbdf02ebacdaa00518577c4583707ab654c`. **Rework #1** is applied on top of
+those preserved commits (no rollback/rewrite); the full-workspace F: and cloud
+gate counts in the original sections are historical results for `f261388`
+only, not results for the rework head.
+
 This pass changes no native DSH/Pi/OpenCode/Codex installation, config,
 profile or session, runs no real provider, no real SSH/network target, no
 Docker/Podman container and no paid API. It does not open R9 and does not
@@ -62,9 +69,13 @@ are **not** reused as local results here.
    Codex adds missing `source`; OpenCode rejects empty user/assistant blocks;
    DSH normalizes its own SDK history to canonical blocks and reports web
    history as typed `UNSUPPORTED`; DSH SDK history is explicitly limited to
-   own-process memory. DSH send now requires explicit upstream `accepted: true`
-   and a matching session id and never fabricates acceptance; the adapter
-   returns full `session_ref` when supplied.
+   own-process memory. In the original pass DSH send required explicit
+   upstream `accepted: true` and a matching session id, and the adapter
+   returned full `session_ref` when supplied. Rework #1 below tightens this
+   further: DSH web/SDK transports surface explicit upstream `sessionId`/
+   `requestId` fields instead of overriding or falling back to requested
+   identity, and contradictory fields are rejected (accepted stays false,
+   never a completion). Omitted IDs are only RPC-envelope-correlated acks.
 3. **R7 Task docs/state.** Send correlation remains strict: `accepted` alone is
    `unknown` (HTTP 202) with no redispatch; `accepted:false`, missing/mismatched
    session, or corrupt correlation is `unknown` (HTTP 502) with no redispatch.
@@ -92,12 +103,17 @@ are **not** reused as local results here.
    executable, journal leaves, commit marker and lock reject symlinks/non-regular
    leaves (`O_NOFOLLOW`, regular-file check on Unix); Core `R8bState::load`
    rejects symlinked state dir/state file/marker without following them.
+   Rework #1 documents the residual state-path lifetime/ancestor assumption:
+   the preflight dirfds are closed and later operations reopen by string path,
+   so trusted owner-controlled ancestry is assumed and the exact TOCTOU limit
+   is recorded in `docs/R8B_REMOTE.md` (no anchored-lifetime, real power-loss
+   durability or native Windows ACL/reparse claim).
 6. **Docs.** `docs/R7_API.md` (route grant/capability split, Task
    accepted/correlation semantics, history contract), `docs/R8B_REMOTE.md`
    (state/config file checks), `README.md`/`ROADMAP.md` (R8b merged status and
    this pre-R9 pass, R9 still not started), and this evidence file.
 
-## Changed files (47)
+## Changed files (initial pass 47; rework adds 2 new files → 49 total)
 
 - Protocol/schema: `crates/harnessport-protocol/src/history.rs` (new),
   `crates/harnessport-protocol/src/lib.rs`,
@@ -124,8 +140,12 @@ are **not** reused as local results here.
   (`security.mjs`, `watcher.mjs` and the three pre-R9 test files are new).
 - Documentation: `README.md`, `ROADMAP.md`, `docs/R7_API.md`,
   `docs/R8B_REMOTE.md`, `docs/reviews/2026-12-31-pre-r9-hardening.md` (new).
+- Rework #1 adds `adapters/dsh/test/correlation.test.mjs` and
+  `crates/harnessport-core/tests/fixtures/r7-dsh-mixed-adapter.mjs`; it also
+  updates the DSH adapter/transports, R7 fixture/tests, journal comment and
+  connector dispatch test, and the two API docs listed in the rework section.
 
-## Executed gates (F:-only, this pass)
+## Executed gates at f261388 (pre-rework, F:-only)
 
 Environment: Linux `6.18.58.1-microsoft-standard-WSL2` x86_64, Node `v22.23.5`,
 `rustc/cargo 1.100.1`; repository on F: drvfs (mode bits not enforced); free
@@ -140,7 +160,7 @@ worktree; temporary state and target dirs were outside the repository.
 | `cargo test -p harnessport-protocol` | 0 | **41 passed** (15 lib incl. 5 history; 17 capability; 6 identity; 1 IPC; 2 schema/snapshot) |
 | `cargo test -p harnessport-mock-adapter` (runs per target) | 1 | **51 passed, 11 failed** — all 11 failures are F: mode setup blocks at Core state creation (`0700`), not semantic assertion failures: codex 14/0, dsh 6/0, node 7/0, pi 3/0, ipc_contract 21 passed/10 failed, dsh_watch_events 0 passed/1 failed |
 | `cargo test -p harnessport-core --test r7_api --no-run` | 0 | 26 tests compiled |
-| `cargo test -p harnessport-core --test r7_api` | 101 | **0 passed, 26 failed**; all fail before test bodies at `CoreState` setup because F: drvfs reports `0777` for the state dir (fail-closed check) |
+| `cargo test -p harnessport-core --test r7_api` | 101 | **0 passed, 26 failed**; all fail before test bodies at `CoreState` setup because F: drvfs reports `0777` for the state dir (fail-closed check). Rework #1 adds one test (27 compiled); not rerun on F: |
 | `cargo test -p harnessportd --test r7_daemon --no-run` | 0 | 2 tests compiled |
 | `cargo test -p harnessportd --test r7_daemon` | 101 | **0 passed, 2 failed**; daemon does not start because F: state dir mode is `0777` |
 | Targeted `cargo test -p harnessport-core --lib state_load_rejects_symlinked_dir_state_and_marker_without_following` | 0 | 1 passed |
@@ -186,7 +206,9 @@ reports paths/counts only, never token values.
     stderr/RPC payload or the Linux rerun resolves them. No unrelated semantic
     assertion failure was directly observed in the 159 explicit blocks; the 11
     indirect failures are not claimed as proven F: drvfs causes;
-  - `r7_api`: 0/26 passed (all setup mode blocks);
+  - `r7_api`: at `f261388`, 26 compiled and 0/26 passed (all setup mode blocks);
+  Rework #1 adds one test (27 compiled) and was not run on F: because every
+  test would still fail at `CoreState` setup mode check;
   - `r7_daemon`: 0/2 passed (daemon startup mode block);
   - mock adapter: 11 failed at setup (10 `ipc_contract`, 1 `dsh_watch_events`);
   - connector lib: 6 passed / 9 failed in the full run: 6 journal fixtures
@@ -201,14 +223,146 @@ reports paths/counts only, never token values.
   - remaining failures are the pre-existing environment blocks listed above
     (runtimes Unix socket path length, etc.).
 - **NOT RUN / REQUIRED NEXT:** a mode-enforcing Linux coordinator must run the
-  full Rust workspace, `r7_api` (26), `r7_daemon` (2), mode-dependent connector
-  tests and adapter Node suite on the exact PR head, plus repository CI/catalog
-  and full secret/OCR scan. Local F: results in this document are not a full
-  gate pass and must not be reported as one.
+  full Rust workspace, `r7_api` (27 after rework #1), `r7_daemon` (2),
+  mode-dependent connector tests including `dispatch` (5), adapter Node suite
+  and the new DSH mixed/correlation tests on the exact PR head, plus repository
+  CI/catalog and full secret/OCR scan. Local F: results in this document are not
+  a full gate pass and must not be reported as one.
 - **NOT VERIFIED:** real DSH/Pi/OpenCode/Codex runs, provider models, real
   SSH/remote hosts, remote Docker/Podman, container runtime, Windows/macOS,
   actual power-loss durability, and native history/transcript completeness.
   No R9/UI work, no merge/release, no force-push, no real install/API call.
+
+## Rework #1 (2026-12-31, applied on preserved 093d6bb)
+
+Rework base is the preserved local commit
+`093d6bbdf02ebacdaa00518577c4583707ab654c` (docs-only qualification; its parent
+is `f261388899681e3e802af9b480da9a0a3c758b53`). No rollback/rewrite or
+force-push was performed. Rework adds two files and modifies the DSH
+adapter/transports/tests, R7 fixture/tests, journal documentation comment,
+connector dispatch test and API docs; branch diff vs master is 49 files.
+
+### Fixes
+
+1. **R7 noncanonical history fixture (`r7_api.rs`).**
+   `manifest_with_env` now JSON-encodes every extra-env key and value
+   (`process.env[JSON_KEY] = JSON_VALUE`) instead of emitting unquoted JS
+   identifiers for values `legacy`/`foreign`/`malformed`/`unsupported`.
+   Numeric-string settings remain valid because the fixture uses `Number(...)`.
+   The fixture records an optional `R7_FIXTURE_HISTORY_TRACE` startup/`getHistory`
+   marker; the four-mode test asserts each mode's fixture actually started,
+   that `legacy`/`foreign`/`malformed` reached `getHistory`, that `unsupported`
+   was rejected before `getHistory` by the capability pre-check, and that every
+   mode returned HTTP 501 with no fixture transcript text. No mode is skipped
+   and no server/route check was weakened.
+2. **Terminal journal-save regression (`dispatch.rs`).**
+   The production fail-close was preserved: `journal.json` is a directory after
+   the gated overwrite, so `Connector::load` fails up front with typed
+   `JournalUnavailable` instead of constructing a connector that only fails at
+   initialize. The regression now asserts that typed load refusal, retained
+   directory path, retained readable durable backup containing the dispatch id,
+   and `send_count == 1`. A duplicate dispatch through the stale connector also
+   fails closed without reaching the adapter. R8a's Unix-socket EPERM test was
+   not touched (#18 remains OPEN).
+3. **DSH history capability truthfulness (`adapters/dsh/adapter.mjs`).**
+   `history.read` is advertised as supported only for a standalone SDK-only
+   adapter (`own_process_memory_only`). When a web transport is configured,
+   discovery lists web sessions; DSH now reports engine-level `history.read`
+   unsupported (no limits) with a reason explaining web sessions and
+   own-process SDK memory. Default `getHistory` for a discovered web session
+   returns typed `UNSUPPORTED`; explicit standalone SDK history remains, with
+   no new native features, no retained adapter processes and no history
+   storage. Rework adds an actual mixed SDK+web fixture (real `DshAdapter`,
+   `DshSdkTransport` and `DshWebTransport` with injected RPC) and R7 regression
+   asserting the discovered capability is false, the web session is listed,
+   and `/v1/sessions/history` returns HTTP 501 `UNSUPPORTED` instead of an
+   empty successful document.
+4. **DSH prompt correlation (`adapters/dsh/transports/{web,sdk}.mjs`,
+   `adapter.mjs`).**
+   Transports no longer override upstream `sessionId` with the requested ref or
+   fall back to requested identity on missing fields; explicit upstream
+   `sessionId`/`requestId` fields are surfaced (or `null` when omitted) with
+   upstream acceptance derived from explicit `accepted:true` or the documented
+   `messageId` ack shape. The adapter validates explicit fields: any
+   contradictory or malformed explicit `sessionId`/`requestId` yields
+   `accepted:false` with the actual upstream values, a mismatch correlation and
+   no claimed `session_ref`; omitted IDs use only `rpc_envelope` correlation,
+   never explicit identity proof. Derived `accepted` is never a terminal
+   status, so accepted-only remains unknown for R7; cached completion prevents
+   blind resend and ambiguous transport errors remain ambiguous. New
+   transport-backed tests cover the actual `DshWebTransport` with injected
+   fake RPC (`{accepted:true,sessionId:"different",requestId:"foreign"}`, single
+   field contradictions, `null` identity), actual `DshSdkTransport` with a fake
+   stdio process (`{messageId}`, omitted fields, contradictory fields), and
+   positive explicit/omitted semantics showing no invented `status`.
+5. **P2 state-path/documented limits.**
+   `docs/R8B_REMOTE.md` and `journal.rs` now state explicitly that the
+   anchored `openat`/`mkdirat` walk is a validation preflight only: all dirfds
+   close on return, `Journal` stores a `PathBuf`, and `inspect`, lock/action,
+   commit-marker and write operations reopen string paths. Security assumes
+   `state_dir` is under trusted owner-controlled ancestry; if an untrusted
+   party replaces an ancestor between preflight and a later reopen, locks/reads
+   can be redirected (residual TOCTOU). No anchored-lifetime rewrite was made
+   because rejecting writable shared temp roots would change existing/F:
+   behavior and a full dirfd-handle rewrite is out of scope. No real power-loss
+   durability or native Windows ACL/reparse-point protection is claimed;
+   Windows remains NOT VERIFIED. `docs/R7_API.md` now states that Core validates
+   `parent_id`/`ordinal` only (not `timestamp`; `timestamp` is not part of the
+   canonical schema/projection), matching `history.rs`.
+
+### Rework verification (F:-only, targeted; full workspace not rerun)
+
+Environment: WSL2 Linux `6.18.58.1-microsoft-standard-WSL2` x86_64, Node
+`v22.23.5`, `rustc/cargo 1.100.1`; F: drvfs; temporary files/TMPDIR under the
+F: scratch root; reused existing F: target directory; free space 11 GiB at
+completion (above the 8 GiB stop threshold). No full-workspace or new target
+build was performed in rework #1.
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | clean |
+| `cargo test -p harnessport-protocol` | 0 | **41 passed** (15 lib incl. history, 17 capability, 6 identity, 1 IPC, 2 schema) |
+| `cargo test -p harnessport-core --test r7_api --no-run` | 0 | 27 tests compiled (not run on F:; would fail `CoreState` 0700 setup) |
+| `cargo test -p harnessport-remote-connector --test dispatch --no-run` | 0 | 5 tests compiled (not run on F:; fixture config 0777 mode setup) |
+| `cargo clippy -p harnessport-core -p harnessport-remote-connector --tests -- -D warnings` | 0 | clean |
+| `cargo test -p harnessport-mock-adapter --test pi_adapter --test codex_adapter` | 0 | **17 passed** (codex 14/14, pi 3/3) through production `ProcessAdapter` |
+| `node --test adapters/dsh/test/adapter.test.mjs adapters/dsh/test/web.test.mjs adapters/dsh/test/correlation.test.mjs` (F: TMPDIR) | 0 | **35 passed** (includes 5 new transport-backed correlation/history tests); `sdk.test.mjs` still has the known F: executable-bit fixture limitation, and full Node suite was not rerun |
+| `node --test adapters/pi/test/*.test.mjs adapters/codex/test/*.test.mjs adapters/opencode/test/*.test.mjs` (F: TMPDIR) | 0 | **48 passed** |
+| `node --check` on changed/new JS/mjs files | 0 | syntax clean |
+
+Local Node stdio smoke of the new mixed fixture (actual `DshAdapter` with
+actual SDK+Web transports, injected web RPC) also returned `history.read`
+`{supported:false, limits:null}`, listed `web-1`, and returned typed
+`UNSUPPORTED` from default `getHistory`. The new Rust R7 regression and the
+four-mode history test require the mode-enforcing Linux gate to execute; they
+were compiled locally but cannot run on F: due the `0700` Core state-dir check.
+
+### Historical and external gate status (not valid as rework-head PASS)
+
+- **Original local F: full workspace at exact `f261388`:** 277 passed, 170
+  failed, 0 ignored (54 suites); 159 failure blocks directly show F: mode/path
+  constraints and 11 are *suspected* F: causes pending child stderr/RPC payload
+  or Linux rerun (see original section). Not a PASS gate and not repeated for
+  rework #1.
+- **`093d6bb`:** only `docs/reviews/2026-12-31-pre-r9-hardening.md` qualification
+  changed relative to `f261388`; code was identical.
+- **Independent cloud/Linux gate at exact `f261388` (reported by owner):**
+  444 passed, 3 failed, 0 ignored across 54 suites; fmt/fetch/clippy
+  all-targets/build bins rc0; Node 87/87 including scanner; catalog 6+1
+  explicit skip; alignment/gateway/watcher checks and OCR/archive scans
+  reported green. **Cloud gate was NOT PASS (444/3)**: failures were
+  `r7_history_fails_closed_on_noncanonical_documents`,
+  `terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`,
+  and R8a `mount_rejects_runtime_sockets_canonical_dirs_and_aliases` (known
+  Unix socket environment, #18 OPEN). Rework #1 directly addresses the first
+  two; the third remains unchanged. The cloud result does not apply to the new
+  rework HEAD: the Linux coordinator must repeat the exact full gate on the new
+  HEAD, including 27 `r7_api`, 5 `dispatch`, the new DSH mixed regression and
+  the four history modes, and resolve any remaining failures.
+- **NOT VERIFIED:** real DSH/Pi/OpenCode/Codex runs, native history, real
+  SSH/remote/Docker/Podman, Windows/macOS (including native ACL/reparse
+  protection), real power-loss durability. No merge/release, no R9, no new
+  Issue/PR, no force-push.
 
 ## Open review items / next step
 

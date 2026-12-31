@@ -33,6 +33,45 @@ function scopedKey(parts) {
   return JSON.stringify(parts)
 }
 
+function hasOwn(value, key) {
+  return value !== null && typeof value === 'object'
+    && Object.prototype.hasOwnProperty.call(value, key)
+}
+
+function hasMessageId(value) {
+  return hasOwn(value, 'messageId')
+    && typeof value.messageId === 'string' && value.messageId.length > 0
+}
+
+/**
+ * Явное поле ответа upstream: raw имеет приоритет; wrapper-транспорта
+ * использует null только для «поле отсутствовало». Так null в raw остаётся
+ * явным (невалидным) значением, а не молча становится omitted.
+ */
+function explicitField(raw, result, field) {
+  if (hasOwn(raw, field)) return { present: true, value: raw[field] }
+  if (hasOwn(result, field) && result[field] !== null && result[field] !== undefined) {
+    return { present: true, value: result[field] }
+  }
+  return { present: false, value: undefined }
+}
+
+function upstreamAccepted(raw, result) {
+  if (hasOwn(raw, 'accepted')) return raw.accepted === true
+  if (hasOwn(result, 'accepted')) return result.accepted === true
+  return hasMessageId(raw) || hasMessageId(result)
+}
+
+function identityCorrelation(field, expected) {
+  if (!field.present) {
+    return { correlation: 'rpc_envelope', value: expected, mismatch: false }
+  }
+  if (typeof field.value !== 'string' || field.value.length === 0 || field.value !== expected) {
+    return { correlation: 'mismatch', value: field.value, mismatch: true }
+  }
+  return { correlation: 'explicit', value: field.value, mismatch: false }
+}
+
 function requireRef(params, scope, installationId) {
   const ref = params?.sessionRef
   if (!ref || typeof ref !== 'object') fail('ENGINE_ERROR', 'sessionRef обязателен')
@@ -105,7 +144,18 @@ export class DshAdapter {
   #capabilities() {
     const sdkReady = this.#sdkReady()
     const watchReady = Boolean(this.#web?.watch) || Boolean(sdkReady && this.#sdk?.watch)
-    const historyReady = Boolean(sdkReady && typeof this.#sdk?.getHistory === 'function')
+    // Если сконфигурирован web, discovery идёт по web-сессиям: SDK history
+    // хранит только собственные in-memory события процесса и не покрывает
+    // обнаруженные web-сессии. Поэтому engine-level history.read честно
+    // неподдержан для mixed sdk+web; standalone SDK-only история остаётся.
+    const historyReady = Boolean(
+      !this.#web && sdkReady && typeof this.#sdk?.getHistory === 'function',
+    )
+    const historyReason = historyReady
+      ? null
+      : this.#web
+        ? 'DSH web history не поддержана для обнаруженных web-сессий; SDK history — только собственные in-memory события процесса'
+        : 'DSH SDK history недоступна: SDK не готов или не предоставляет getHistory'
     return [
       {
         name: 'session.read',
@@ -116,9 +166,7 @@ export class DshAdapter {
       {
         name: 'history.read',
         supported: historyReady,
-        reason: historyReady
-          ? null
-          : 'DSH web history не поддержана; SDK history — только собственные in-memory события процесса',
+        reason: historyReason,
         limits: historyReady
           ? { schema: HISTORY_SCHEMA, transport: 'sdk', scope: 'own_process_memory_only' }
           : null,
@@ -262,18 +310,24 @@ export class DshAdapter {
 
     const promise = (async () => {
       const result = await transport.prompt(ref ?? { native_session_id: sessionId }, params.text, requestId)
-      const raw = result && Object.prototype.hasOwnProperty.call(result, 'raw') ? result.raw : result
-      const upstreamAccepted = raw?.accepted === true
-      const returnedSessionId = result?.sessionId ?? sessionId
-      // Принятие — только явное подтверждение upstream и совпавшая сессия.
-      // accepted !== completed; false/missing не превращаются в успех.
-      const accepted = upstreamAccepted && returnedSessionId === sessionId
+      const raw = result && hasOwn(result, 'raw') ? result.raw : result
+      const sessionField = explicitField(raw, result, 'sessionId')
+      const requestField = explicitField(raw, result, 'requestId')
+      const session = identityCorrelation(sessionField, sessionId)
+      const request = identityCorrelation(requestField, requestId)
+      // Принятие — только явный ack upstream и отсутствие противоречия в
+      // identity/requestId. Явное противоречие не подменяем ожидаемым
+      // значением; omitted identity остаётся RPC-envelope корреляцией, а не
+      // доказанной identity. accepted !== completed: terminal status не
+      // выдумывается, accepted-only остаётся unknown на стороне R7.
+      const accepted = upstreamAccepted(raw, result) && !session.mismatch && !request.mismatch
       return {
         accepted,
-        requestId,
+        requestId: request.value,
         transport: transportName,
-        sessionId: returnedSessionId,
-        ...(ref ? { session_ref: ref } : {}),
+        sessionId: session.value,
+        correlation: { session: session.correlation, request: request.correlation },
+        ...(ref && !session.mismatch ? { session_ref: ref } : {}),
       }
     })()
     const claim = { payload, state: 'pending', promise, value: null }

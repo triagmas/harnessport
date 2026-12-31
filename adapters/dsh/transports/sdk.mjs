@@ -186,9 +186,19 @@ export class DshSdkTransport {
       }
       throw error
     }
+    const upstream = result && typeof result === 'object' ? result : {}
+    const has = key => Object.prototype.hasOwnProperty.call(upstream, key)
+    // Никакого fallback на запрошенную identity: отсутствующее поле остаётся
+    // null и отличается от явного подтверждения. Документированный ответ
+    // native SDK — {messageId}; {accepted:true} также допустимый ack.
+    const accepted = upstream.accepted === true
+      || (upstream.accepted === undefined
+        && typeof upstream.messageId === 'string' && upstream.messageId.length > 0)
     return {
-      sessionId: result?.sessionId ?? sessionId,
-      accepted: result?.accepted === true,
+      sessionId: has('sessionId') ? upstream.sessionId : null,
+      requestId: has('requestId') ? upstream.requestId : null,
+      accepted,
+      correlation: 'rpc_envelope',
       raw: result,
     }
   }

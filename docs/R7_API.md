@@ -98,7 +98,10 @@ steps are not Tasks. `POST /v1/tasks`:
   or non-matching returned `session_ref`, or a corrupt correlation also leaves
   the Task `unknown` (HTTP 502). Only an explicit terminal fixture status becomes
   `completed`/`failed`/`canceled`; timeouts/disconnects become `unknown`/
-  `disconnected`.
+  `disconnected`. Adapters/transports reject explicit contradictory upstream
+  `sessionId`/`requestId` fields (including the documented DSH web/SDK prompt
+  response shapes); an omitted identity is only an RPC-envelope-correlated ack,
+  not explicit session proof, and never becomes a completion claim.
 - Task IDs are SHA-256-based (32 hex chars); authorization uses exact task-scoped
   grants and the DB-unique request key, not the display ID.
 - On daemon startup, incomplete Tasks owned by a dead/reused PID are recovered to
@@ -125,8 +128,10 @@ messages.
 - Every message, including messages beyond the projection cap, is validated
   before any output: unique non-empty `id`, `role` in `user|assistant`,
   non-empty `blocks`, and for text blocks a non-empty string `text`; optional
-  `parent_id`/`ordinal`/`timestamp` are validated when present. Malformed,
-  duplicate, foreign, or over-limit documents fail closed.
+  `parent_id` (`string|null`) and `ordinal` (non-negative integer or `null`)
+  are validated when present. `timestamp` is not validated by Core and is not
+  part of the canonical schema/projection. Malformed, duplicate, foreign, or
+  over-limit documents fail closed.
 - Projection is text-only and bounded: at most 64 messages, 4096 bytes per
   message and 64 KiB total. Tool-only messages and oversized messages are
   skipped; the result reports `message_count` and `truncated` instead of
@@ -135,10 +140,15 @@ messages.
   [{message_id, role, text}], message_count, truncated, persisted:false,
   native:"NOT_VERIFIED"}`. History is neither persisted nor logged by Core.
 - Adapter fixtures cover canonical, legacy, foreign/malformed, unsupported and
-  size/count boundary cases. DSH history is only its own-process SDK memory;
-  the DSH web transport returns typed `UNSUPPORTED` for history rather than
-  claiming a complete native transcript, and tool/status metadata is never
-  substituted for transcript messages.
+  size/count boundary cases. DSH `history.read` is truthful for discovery:
+  standalone SDK-only adapters may report `own_process_memory_only`, but with a
+  web transport configured the discovered sessions are web sessions and DSH
+  reports engine `history.read` unsupported (no `history.read` limits) rather
+  than claiming SDK memory covers them; default history for such a session is
+  typed `UNSUPPORTED`, never an empty success or a complete native transcript.
+  Explicit standalone SDK history remains; Core does not retain adapter
+  processes across R7 requests and never stores history, and tool/status
+  metadata is never substituted for transcript messages.
 
 ## Attachments
 

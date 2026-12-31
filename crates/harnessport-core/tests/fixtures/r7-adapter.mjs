@@ -17,6 +17,11 @@ const HISTORY_COUNT = Number(process.env.R7_FIXTURE_HISTORY_COUNT || 0)
 const HISTORY_TEXT_LEN = Number(process.env.R7_FIXTURE_HISTORY_TEXT_LEN || 0)
 const ACCEPTED_FALSE = process.env.R7_FIXTURE_ACCEPTED_FALSE === '1'
 const COUNTER = process.env.R7_SEND_COUNTER
+const HISTORY_TRACE = process.env.R7_FIXTURE_HISTORY_TRACE || ''
+const trace = label => {
+  if (HISTORY_TRACE) appendFileSync(HISTORY_TRACE, `${label}:${HISTORY_MODE}\n`)
+}
+trace('start')
 let sendCount = 0
 let attachmentCount = 0
 const attachments = new Map()
@@ -49,6 +54,7 @@ rl.on('line', (line) => {
     return respond(id, { result })
   }
   if (method === 'getHistory') {
+    trace('getHistory')
     if (HISTORY_MODE === 'unsupported') return error(id, 'UNSUPPORTED', 'fixture history disabled')
     let messages
     if (HISTORY_COUNT > 0) {

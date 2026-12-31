@@ -95,6 +95,14 @@ pub enum OpenState {
     Corrupt,
 }
 
+/// Journal handles a path under the operator-selected `state_dir`. The
+/// anchored walk in `prepare_state_dir` is a validation preflight only: all
+/// directory fds are closed when it returns, and every operation below reopens
+/// leaves relative to this stored `PathBuf`. Callers must keep `state_dir`
+/// under trusted owner-controlled ancestry; if an ancestor can be replaced by
+/// an untrusted party between validation and a later reopen, path resolution
+/// can redirect locks/reads/writes (residual TOCTOU). No anchored-fd lifetime
+/// is claimed here.
 #[derive(Debug)]
 pub struct Journal {
     state_dir: PathBuf,
@@ -551,7 +559,10 @@ fn prepare_state_dir(path: &Path) -> Result<(), PortError> {
         // Закреплённый обход от `/`: промежуточные компоненты не могут быть
         // симлинками/не-каталогами, отсутствующие создаются mkdirat(0700).
         // Владелец/режим проверяются только у конечного каталога; предки
-        // (`/`, `/home`, mount points) — доверенная часть пути.
+        // (`/`, `/home`, mount points) — доверенная часть пути. Это только
+        // preflight: после возврата все fd закрываются, а Journal далее
+        // reopen-ит пути по строке, поэтому замена доверенного предка между
+        // проверкой и использованием остаётся TOCTOU-границей (см. docs).
         let parts: Vec<&std::ffi::OsStr> = path
             .components()
             .map(|component| match component {
