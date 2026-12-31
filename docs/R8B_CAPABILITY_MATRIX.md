@@ -1,10 +1,13 @@
 # R8b capability matrix — 2026-12-30
 
-Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Base `f89234ae4f71acab9af00f1daa000ec77da833a6`. This matrix separates
-hermetic fixture evidence from native/remote claims. **Fixture PASS is not
-production certification** and does not close the R8a runtime gate (Issue #18
-OPEN). R9/UI was not started.
+Status: **PR #24 merged 2026-12-31** (squash
+`35a3529a647f51a14255094de6139376f9818c33`, tree
+`63d38a1fdc9efd158328b67e2859511a06daf0af`; accepted head
+`aeb0f7f3a88d6705b83ba7662bf98dda402342bf`). Base was
+`f89234ae4f71acab9af00f1daa000ec77da833a6`. This matrix separates hermetic
+fixture evidence from native/remote claims. **Fixture PASS is not production
+certification** and does not close the R8a runtime gate (Issue #18 OPEN).
+R9/UI was not part of R8b; it is a separate Issue #27 PR on review, not merged.
 
 Legend:
 
@@ -37,6 +40,14 @@ LTS on Linux 6.18.58.1-microsoft-standard-WSL2 x86_64; rustc/cargo 1.100.1;
 Node v22.23.5. Real SSH/network/Docker/Podman/remote engine operations were not
 performed. The earlier 385-pass ext4-scratch run predates the reworks and is
 not reused as current gate evidence.
+
+Post-merge note (2026-12-31): the independent Linux acceptance on exact head
+`aeb0f7f` recorded **431 passed, 1 blocked by the pre-existing R8a Unix-socket
+EPERM**, Node **84/84**, second rework **14 tests GREEN-only**, and
+build/fmt/clippy passed. The F:-only counts below describe the historical
+branch pass, not the post-merge gate. Real SSH/network/remote runtime,
+Windows/macOS and actual power-loss durability remain **NOT VERIFIED/BLOCKED**;
+Issue #18 remains OPEN. R9 does not change any R8b capability claim.
 
 ## Capability status
 
