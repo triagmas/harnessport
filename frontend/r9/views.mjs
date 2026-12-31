@@ -560,10 +560,10 @@ function taskStatusNode(doc, state) {
   else if (last?.status === 'unknown') { kind = 'warn'; text = `Исход неизвестен (unknown): ${last.error?.message || 'подтверждения нет'}. Автоматический повтор и повторная отправка заблокированы.` }
   else if (last?.status === 'disconnected') { kind = 'warn'; text = `Соединение прервано (disconnected): ${last.error?.message || 'исход не подтверждён'}. Автоматический повтор отключён.` }
   else if (last?.status === 'working' || last?.status === 'accepted') { text = `Task в состоянии ${last.status}; это не завершение.` }
-  else if (last?.status === 'denied') { kind = 'error'; text = `Отправка отклонена Core: ${last.error?.message || 'нет разрешения'}. Повтор не выполняется.` }
-  else if (last?.status === 'unsupported') { kind = 'warn'; text = `Отправка не поддерживается: ${last.error?.message || 'адаптер не заявил session.send'}` }
-  else if (last?.status === 'conflict') { kind = 'warn'; text = `Конфликт запроса: ${last.error?.message || 'request_id уже использован'}. Повтор не выполняется.` }
-  else if (last?.status === 'error') { kind = 'error'; text = `Ошибка отправки: ${last.error?.message || 'запрос не выполнен'}` }
+  else if (last?.status === 'denied') { kind = 'error'; text = `Отправка отклонена Core: ${last.error?.message || 'нет разрешения'}. Исход не подтверждён; повтор этого текста не выполняется.` }
+  else if (last?.status === 'unsupported') { kind = 'warn'; text = `Отправка не поддерживается: ${last.error?.message || 'адаптер не заявил session.send'}. Исход не подтверждён; повтор этого текста не выполняется.` }
+  else if (last?.status === 'conflict') { kind = 'warn'; text = `Конфликт запроса: ${last.error?.message || 'request_id уже использован'}. Исход не подтверждён; повтор этого текста не выполняется.` }
+  else if (last?.status === 'error') { kind = 'error'; text = `Ошибка отправки: ${last.error?.message || 'запрос не выполнен'}. Исход не подтверждён; повтор этого текста не выполняется.` }
   else if (last?.status === 'auth') { kind = 'error'; text = 'Требуется повторный вход: токен отклонён или очищен.' }
   else if (task && !last) {
     const stateName = task.state

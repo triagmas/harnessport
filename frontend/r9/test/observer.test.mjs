@@ -99,6 +99,55 @@ test('detach 404 is treated as already detached, not an error', async () => {
   assert.equal(state.observer.status, 'idle')
 })
 
+test('detachForLogout uses stale-auth guard, is bounded, keeps state and only releases the exact handle', async () => {
+  const state = stateFor(refA)
+  let calls = 0
+  const api = {
+    attachSession: async (ref) => ok({ attachment_id: 'http-att-own', session_ref: ref }),
+    pollAttachment: async () => ok({ events: [], closed: false }),
+    detachAttachment: async (id) => { calls += 1; return ok({ detached: true, attachment_id: id }) },
+  }
+  const observer = createObserver({ api })
+  await observer.attach(state, refA)
+  const before = state.observer
+  state.authEpoch += 1
+  const skipped = await observer.detachForLogout(state)
+  assert.equal(skipped.ok, false)
+  assert.equal(skipped.skipped, 'stale-auth')
+  assert.equal(skipped.attachmentId, 'http-att-own')
+  assert.equal(calls, 0, 'stale auth must not detach with a newer bearer')
+  assert.equal(observer.current, null)
+  assert.equal(state.observer, before, 'logout detach must not restore or overwrite private UI')
+
+  const state2 = stateFor(refA)
+  let seenSignal = null
+  let seenLogout = false
+  const api2 = {
+    attachSession: async (ref) => ok({ attachment_id: 'http-att-hang', session_ref: ref }),
+    pollAttachment: async () => ok({ events: [], closed: false }),
+    detachAttachment: (id, options) => {
+      seenSignal = options.signal
+      seenLogout = options.logoutDetach === true
+      return new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }, { once: true })
+      })
+    },
+  }
+  const observer2 = createObserver({ api: api2, detachTimeoutMs: 60 })
+  await observer2.attach(state2, refA)
+  const started = Date.now()
+  const result = await observer2.detachForLogout(state2, { timeoutMs: 60 })
+  const elapsed = Date.now() - started
+  assert.equal(seenLogout, true)
+  assert.equal(seenSignal.aborted, true)
+  assert.equal(result.ok, false)
+  assert.ok(elapsed < 1000, `logout detach must be bounded, took ${elapsed}ms`)
+  assert.equal(state2.observer.status, 'attached')
+  assert.equal(observer2.current, null)
+})
+
 test('foreign attach response or foreign poll event is rejected and handle detached', async () => {
   const state = stateFor(refA)
   const calls = []

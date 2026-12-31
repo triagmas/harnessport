@@ -497,12 +497,14 @@ export function createApp({
       void loadInventoryAndShow({ preserveSelection: true })
     },
     logout: () => {
-      // Abort streams/observer and bump the auth generation before releasing
-      // the token; never send a release with a subsequent login's bearer.
+      // Abort streams and start a bounded best-effort detach for our own known
+      // observer handle with the old bearer BEFORE clearing the token; never
+      // send a release with a subsequent login's bearer. The private UI is
+      // cleared immediately and the detach never delays logout.
       abortController(inventoryAbort)
       inventoryAbort = null
       abortSelectedWork()
-      observer.abort()
+      void observer.detachForLogout(state).catch(() => {})
       api.clearToken()
       resetForLogout()
       render()

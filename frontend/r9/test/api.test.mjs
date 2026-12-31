@@ -359,6 +359,59 @@ test('clearToken aborts an active fetch and a stale redirect is never followed',
   assert.equal(staleRedirect.kind, 'stale')
 })
 
+test('logout detach keeps its old bearer across clearToken, is not aborted, and a late result is stale without touching a new token', async () => {
+  let resolveDetach
+  let detachInit = null
+  const detachUrl = []
+  const api = createApi({
+    fetchImpl: (url, init) => {
+      detachUrl.push(url)
+      detachInit = init
+      return new Promise(resolve => { resolveDetach = resolve })
+    },
+  })
+  assert.equal(api.setToken('synthetic-old-logout-token'), true)
+  const pending = api.detachAttachment('http-att-old', { logoutDetach: true })
+  await Promise.resolve()
+  assert.equal(detachUrl.length, 1)
+  assert.equal(detachUrl[0], '/v1/sessions/http-att-old/detach')
+  assert.equal(detachInit.method, 'POST')
+  assert.equal(detachInit.headers.Authorization, 'Bearer synthetic-old-logout-token')
+  api.clearToken()
+  assert.equal(api.hasToken(), false)
+  assert.equal(detachInit.signal.aborted, false, 'logout detach must survive auth clearing')
+  assert.equal(api.setToken('synthetic-new-login-token'), true)
+  resolveDetach(response(200, { detached: true }))
+  const result = await pending
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'stale')
+  assert.equal(api.hasToken(), true)
+
+  // Ordinary requests are still aborted by clearToken/auth change.
+  let ordinaryInit = null
+  let ordinaryAborted = false
+  const ordinaryApi = createApi({
+    fetchImpl: (url, init) => {
+      ordinaryInit = init
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => {
+          ordinaryAborted = true
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }, { once: true })
+      })
+    },
+  })
+  ordinaryApi.setToken('synthetic-old-ordinary-token')
+  const ordinaryPending = ordinaryApi.health()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  ordinaryApi.clearToken()
+  assert.equal(ordinaryInit.signal.aborted, true)
+  assert.equal(ordinaryAborted, true)
+  const ordinaryResult = await ordinaryPending
+  assert.equal(ordinaryResult.ok, false)
+  assert.equal(ordinaryResult.kind, 'stale')
+})
+
 test('static client source never writes token to storage, URL, cookie or console', () => {
   const source = readFileSync(new URL('../api.mjs', import.meta.url), 'utf8')
   for (const forbidden of ['localStorage', 'sessionStorage', 'document.cookie', 'console.', 'history.pushState', 'location.href', 'innerHTML']) {

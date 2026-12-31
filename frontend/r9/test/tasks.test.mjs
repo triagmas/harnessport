@@ -12,10 +12,13 @@ import {
   upsertTask,
 } from '../tasks.mjs'
 import {
+  blockerForDraft,
   canSendTask,
   makeInitialState,
+  scrubLogicalRequests,
   selectSession,
   sessionKey,
+  syncBlockedRequests,
 } from '../state.mjs'
 
 const refA = {
@@ -160,7 +163,7 @@ test('disconnected outcome blocks repeat', async () => {
   assert.equal(canSendTask(state, entryA).allowed, false)
 })
 
-test('denied 403 shows reason, stops and never reaches a second submission', async () => {
+test('bare denied 403 shows reason, blocks only exact payload and never reaches a second submission', async () => {
   const state = stateWithSession()
   let calls = 0
   const api = {
@@ -172,11 +175,15 @@ test('denied 403 shows reason, stops and never reaches a second submission', asy
   const result = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-denied' })
   assert.equal(calls, 1)
   assert.equal(result.kind, 'denied')
-  assert.match(state.knownDenied[sessionKey(refA)], /session\.send/)
+  assert.match(result.error.message, /session\.send/)
+  assert.equal(state.knownDenied[sessionKey(refA)], undefined)
+  assert.ok(blockerForDraft(state, refA, 'hello'))
   assert.equal(canSendTask(state, entryA).allowed, false)
   const second = await submitCurrentTask(api, state, { entry: entryA })
   assert.equal(second.kind, 'blocked')
   assert.equal(calls, 1)
+  state.draft = 'different payload'
+  assert.equal(canSendTask(state, entryA).allowed, true)
 })
 
 test('missing session.send capability sends zero requests', async () => {
@@ -497,4 +504,182 @@ test('refreshSelectedTask reconciles only an exact terminal TaskRecord', async (
   const terminal = await refreshSelectedTask(terminalApi, state, 'task-3')
   assert.equal(terminal.ok, true)
   assert.equal(canSendTask(state, entryA).allowed, true)
+})
+
+test('bare 403 after possible dispatch stays ambiguous across logout/relogin, allows a different payload, and resolves only on exact durable proof', async () => {
+  const state = stateWithSession(refA, 'same')
+  const calls = []
+  const api = {
+    createTask: async (payload) => {
+      calls.push({ requestId: payload.requestId, text: payload.text })
+      return fail(403, 'PERMISSION_REQUIRED', 'synthetic permission expired after dispatch')
+    },
+  }
+  const first = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-one' })
+  assert.equal(calls.length, 1)
+  assert.equal(first.ok, false)
+  assert.equal(first.kind, 'denied')
+  assert.ok(blockerForDraft(state, refA, 'same'))
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  assert.equal(state.knownDenied[sessionKey(refA)], undefined, 'bare 403 must not become a session-wide capability denial')
+  assert.equal(state.knownUnsupported[sessionKey(refA)], undefined)
+
+  const sameAgain = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-should-not-happen' })
+  assert.equal(sameAgain.kind, 'blocked')
+  assert.equal(calls.length, 1)
+
+  state.draft = 'different'
+  assert.equal(canSendTask(state, entryA).allowed, true)
+  assert.equal(blockerForDraft(state, refA, 'different'), null)
+
+  // Logout/relogin keeps only scrubbed ambiguity, not plaintext.
+  const scrubbed = scrubLogicalRequests(state.logicalRequests)
+  const relogged = makeInitialState()
+  relogged.authEpoch = 2
+  selectSession(relogged, refA)
+  relogged.logicalRequests = scrubbed
+  syncBlockedRequests(relogged)
+  relogged.inventory.entries = [entryA]
+  relogged.draft = 'same'
+  assert.ok(blockerForDraft(relogged, refA, 'same'))
+  assert.equal(canSendTask(relogged, entryA).allowed, false)
+  const retry = await submitCurrentTask(api, relogged, { entry: entryA, idFactory: () => 'req-two' })
+  assert.equal(retry.kind, 'blocked')
+  assert.equal(calls.length, 1)
+
+  // Different payload uses a fresh request ID and is allowed.
+  relogged.draft = 'different'
+  const diffApi = {
+    createTask: async (payload) => {
+      calls.push({ requestId: payload.requestId, text: payload.text })
+      return ok(record({ state: 'completed', requestId: payload.requestId, ref: refA, taskId: 'task-diff' }), 202)
+    },
+  }
+  const diff = await submitCurrentTask(diffApi, relogged, { entry: entryA, idFactory: () => 'req-three' })
+  assert.equal(diff.ok, true)
+  assert.equal(calls.at(-1).requestId, 'req-three')
+  assert.equal(calls.at(-1).text, 'different')
+
+  // Scoped durable unknown TaskRecord keeps original payload blocked.
+  const durableApi = {
+    listTasks: async () => ok({
+      items: [record({ state: 'unknown', requestId: 'req-one', ref: refA, taskId: 'task-unknown' })],
+    }),
+  }
+  await refreshTasks(durableApi, relogged, { allowedKeys: new Set([sessionKey(refA)]) })
+  relogged.draft = 'same'
+  assert.ok(blockerForDraft(relogged, refA, 'same'))
+  assert.equal(canSendTask(relogged, entryA).allowed, false)
+
+  // Exact terminal TaskRecord is durable proof and reconciles.
+  const terminalApi = {
+    listTasks: async () => ok({
+      items: [record({ state: 'completed', requestId: 'req-one', ref: refA, taskId: 'task-proof' })],
+    }),
+  }
+  await refreshTasks(terminalApi, relogged, { allowedKeys: new Set([sessionKey(refA)]) })
+  assert.equal(blockerForDraft(relogged, refA, 'same'), null)
+  relogged.draft = 'same'
+  assert.equal(canSendTask(relogged, entryA).allowed, true)
+})
+
+test('switched delayed 403 stays ambiguous for the original session and blocks its repeat without logout', async () => {
+  const state = stateWithSession(refA, 'same')
+  state.inventory.entries = [entryA, entryB]
+  const calls = []
+  const pending = deferred()
+  const api = {
+    createTask: (payload) => {
+      calls.push(payload)
+      return pending.promise
+    },
+  }
+  const first = submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-one' })
+  selectSession(state, refB)
+  state.draft = 'same'
+  pending.resolve(fail(403, 'PERMISSION_REQUIRED', 'synthetic permission expired after dispatch'))
+  const result = await first
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'stale')
+  assert.ok(blockerForDraft(state, refA, 'same'))
+  assert.equal(blockerForDraft(state, refB, 'same'), null)
+  assert.equal(canSendTask(state, entryB).allowed, true)
+
+  selectSession(state, refA)
+  state.draft = 'same'
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  const blocked = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-two' })
+  assert.equal(blocked.kind, 'blocked')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].requestId, 'req-one')
+})
+
+test('unverified bare 4xx/5xx and invalid results stay fail-closed; exact TaskRecord is classified first for any status', async () => {
+  const cases = [
+    [400, 'BAD_REQUEST'],
+    [401, 'NOT_AUTHENTICATED'],
+    [404, 'NOT_FOUND'],
+    [409, 'CONFLICT'],
+    [422, 'INVALID_INPUT'],
+    [429, 'BUSY'],
+    [500, 'ENGINE_ERROR'],
+    [501, 'UNSUPPORTED'],
+    [503, 'ENGINE_ERROR'],
+  ]
+  for (const [status, code] of cases) {
+    const state = stateWithSession(refA, 'same')
+    let calls = 0
+    const api = {
+      createTask: async () => {
+        calls += 1
+        return fail(status, code, `synthetic ${status}`)
+      },
+    }
+    const first = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => `req-${status}` })
+    assert.equal(first.ok, false, `status ${status} must not look successful`)
+    assert.equal(calls, 1, `status ${status} must dispatch once`)
+    assert.ok(blockerForDraft(state, refA, 'same'), `status ${status} must block exact payload`)
+    assert.equal(blockerForDraft(state, refA, 'different'), null, `status ${status} must allow a different payload`)
+    assert.equal(state.knownDenied[sessionKey(refA)], undefined, `status ${status} must not set knownDenied`)
+    assert.equal(state.knownUnsupported[sessionKey(refA)], undefined, `status ${status} must not set knownUnsupported`)
+    const second = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => `req-${status}-two` })
+    assert.equal(second.kind, 'blocked', `status ${status} must block repeat`)
+    assert.equal(calls, 1, `status ${status} must not redispatch`)
+  }
+
+  const ambiguousBodies = [
+    { ok: true, status: 202, data: {} },
+    { ok: true, status: 202, data: null },
+    fail(403, 'PERMISSION_REQUIRED', 'synthetic', record({ state: 'completed', ref: refB, requestId: 'req-one' })),
+  ]
+  for (const result of ambiguousBodies) {
+    const state = stateWithSession(refA, 'same')
+    let calls = 0
+    const api = { createTask: async () => { calls += 1; return result } }
+    const first = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-one' })
+    assert.equal(first.ok, false)
+    assert.equal(calls, 1)
+    assert.ok(blockerForDraft(state, refA, 'same'))
+    assert.equal(state.tasks.length, 0, 'foreign or malformed TaskRecord must not be shown')
+    assert.equal(canSendTask(state, entryA).allowed, false)
+  }
+
+  for (const status of [403, 501, 502]) {
+    const state = stateWithSession(refA, 'same')
+    let calls = 0
+    const api = {
+      createTask: async (payload) => {
+        calls += 1
+        return fail(status, status === 403 ? 'PERMISSION_REQUIRED' : status === 501 ? 'UNSUPPORTED' : 'NOT_VERIFIED', 'synthetic',
+          record({ state: 'completed', requestId: payload.requestId, ref: refA, taskId: `task-${status}` }))
+      },
+    }
+    const res = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => `req-exact-${status}` })
+    assert.equal(calls, 1)
+    assert.equal(res.kind, 'terminal', `status ${status} with exact TaskRecord must be classified as terminal`)
+    assert.equal(res.status, 'completed')
+    assert.equal(blockerForDraft(state, refA, 'same'), null)
+    state.draft = 'same'
+    assert.equal(canSendTask(state, entryA).allowed, true)
+  }
 })

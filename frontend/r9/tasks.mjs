@@ -139,16 +139,220 @@ function markPending(state, { logical, ref, key, requestId }) {
   return record
 }
 
-function blockReasonFor(result) {
-  const code = result?.error?.code ?? `HTTP_${result?.status ?? 0}`
-  const message = result?.error?.message ?? 'Запрос не выполнен'
+function isTaskLikeRecord(value) {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && value.task
+    && typeof value.task === 'object'
+    && !Array.isArray(value.task),
+  )
+}
+
+// Exact TaskRecord validation must happen before any bare HTTP status mapping:
+// Core can return a TaskRecord with a non-2xx status (e.g. failed 502/501) and a
+// bare 403 can mean TASK_UNKNOWN was persisted after possible adapter dispatch.
+function classifyTaskResult(result, ref, requestId) {
+  const data = result?.data
+  if (!isTaskLikeRecord(data)) return { kind: 'none' }
+  if (validTaskRecord(data, ref, requestId)) return { kind: 'record', record: data }
+  return { kind: 'invalid-record' }
+}
+
+function bareUiStatus(result) {
   const status = result?.status ?? 0
-  if (result?.kind === 'aborted') return { code: 'ABORTED', message: 'Запрос отменён' }
-  if (status === 0 || result?.kind === 'network' || result?.kind === 'timeout' || result?.kind === 'redirect') {
-    return { code: code || 'UNKNOWN', message: `Исход не подтверждён: ${message}` }
-  }
-  if (status >= 500) return { code: code || 'UNKNOWN', message: `Исход не подтверждён: ${message}` }
+  const code = result?.error?.code ?? ''
+  if (result?.kind === 'aborted' || code === 'ABORTED') return 'aborted'
+  if (status === 401) return 'auth'
+  if (status === 403) return 'denied'
+  if (status === 501 || code === 'UNSUPPORTED') return 'unsupported'
+  if (status === 409) return 'conflict'
+  if (status >= 400 && status < 500) return 'error'
+  return 'unknown'
+}
+
+// A bare status is never proof that Core did not dispatch. Only transport/parse
+// and 5xx classes keep the historical 'unknown' registry label; other bare
+// failures are explicitly 'ambiguous'. Both remain unresolved and fail-closed.
+function bareRegistryStatus(result, uiStatus) {
+  const status = result?.status ?? 0
+  if (
+    uiStatus === 'aborted'
+    || uiStatus === 'unknown'
+    || result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || status === 0
+    || (status >= 500 && status !== 501)
+  ) return 'unknown'
+  return 'ambiguous'
+}
+
+function bareError(result) {
+  const status = result?.status ?? 0
+  const code = typeof result?.error?.code === 'string' && result.error.code
+    ? result.error.code
+    : status ? `HTTP_${status}` : 'UNKNOWN'
+  const message = typeof result?.error?.message === 'string' && result.error.message
+    ? result.error.message
+    : 'Запрос не выполнен'
   return { code, message }
+}
+
+function bareReason(result, uiStatus) {
+  const error = bareError(result)
+  if (uiStatus === 'aborted') return 'Запрос отменён; подтверждения нет'
+  if (
+    result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || (result?.status ?? 0) === 0
+  ) return `Исход не подтверждён: ${error.message}`
+  if (uiStatus === 'denied') return `Отправка отклонена Core (403); исход не подтверждён: ${error.message}`
+  if (uiStatus === 'unsupported') return `Core вернул unsupported (501); исход не подтверждён: ${error.message}`
+  if ((result?.status ?? 0) >= 500) return `Исход не подтверждён: ${error.message}`
+  return `Исход не подтверждён (${result?.status ?? 0}): ${error.message}`
+}
+
+function markBareFailure(state, { logical, key, requestId, text, result }) {
+  const status = result?.status ?? 0
+  const uiStatus = bareUiStatus(result)
+  const error = bareError(result)
+  const prefix = result?.kind === 'network'
+    || result?.kind === 'timeout'
+    || result?.kind === 'redirect'
+    || status === 0
+    || (status >= 500 && status !== 501)
+  const submitError = uiStatus === 'aborted'
+    ? { code: 'ABORTED', message: 'Запрос отменён' }
+    : prefix
+      ? { code: error.code, message: bareReason(result, uiStatus) }
+      : error
+  const registryStatus = bareRegistryStatus(result, uiStatus)
+  setRegistry(state, logical, {
+    status: registryStatus,
+    reason: bareReason(result, uiStatus),
+    uiStatus,
+    httpStatus: status,
+    errorCode: submitError.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, {
+    status: uiStatus,
+    requestId,
+    text,
+    task: null,
+    error: submitError,
+  })
+  return { uiStatus, error: submitError, registryStatus }
+}
+
+function markInvalidRecord(state, { logical, key, requestId, text }) {
+  const reason = 'Core вернул Task с чужой или неполной identity; результат не показан'
+  const error = { code: 'NOT_VERIFIED', message: reason }
+  setRegistry(state, logical, {
+    status: 'unknown',
+    reason,
+    uiStatus: 'unknown',
+    errorCode: error.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error })
+  return { error }
+}
+
+function markInvalidResult(state, { logical, key, requestId, text }) {
+  const reason = 'Core вернул некорректный результат; исход не подтверждён'
+  const error = { code: 'NOT_VERIFIED', message: reason }
+  setRegistry(state, logical, {
+    status: 'unknown',
+    reason,
+    uiStatus: 'unknown',
+    errorCode: error.code,
+    taskId: null,
+    task: null,
+  })
+  setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error })
+  return { error }
+}
+
+function applyExactRecord(state, { logical, key, requestId, text, record, result, stale = false }) {
+  const outcome = taskOutcome(record)
+  const fallback = typeof result?.error?.message === 'string' ? result.error.message : ''
+  const error = taskError(record, fallback || 'Исход не подтверждён; повтор запроса не выполняется')
+  reconcileTaskRecord(state, record)
+  if (stale) {
+    // Old-selection reply: reconcile only the original exact session's registry
+    // and submit metadata, never the current view or selection.
+    return { ok: false, kind: 'stale', requestId, error: { code: 'STALE', message: 'Ответ устарел после смены сессии' } }
+  }
+  state.tasks = upsertTask(state.tasks, record)
+  state.selectedTask = record
+  // Keep the exact submit projection aligned with the validated TaskRecord,
+  // including accepted/working status and non-2xx terminal failures.
+  if (outcome.kind === 'terminal') {
+    setSessionSubmit(state, key, {
+      status: outcome.status,
+      requestId,
+      text,
+      task: record,
+      error: outcome.status === 'failed' ? error : null,
+    })
+    state.draft = ''
+    state.requestId = ''
+    state.requestKey = ''
+    const ok = result?.ok === true && outcome.status !== 'failed'
+    return {
+      ok,
+      kind: 'terminal',
+      status: outcome.status,
+      requestId,
+      task: record,
+      ...(ok ? {} : { error }),
+      outcome,
+    }
+  }
+  if (outcome.kind === 'pending') {
+    setSessionSubmit(state, key, {
+      status: outcome.status,
+      requestId,
+      text,
+      task: record,
+      error: result?.ok === true ? null : error,
+    })
+    state.draft = ''
+    state.requestId = ''
+    state.requestKey = ''
+    const ok = result?.ok === true
+    return {
+      ok,
+      kind: 'pending',
+      status: outcome.status,
+      requestId,
+      task: record,
+      ...(ok ? {} : { error }),
+      outcome,
+    }
+  }
+  setSessionSubmit(state, key, {
+    status: outcome.kind === 'disconnected' ? 'disconnected' : 'unknown',
+    requestId,
+    text,
+    task: record,
+    error,
+  })
+  return {
+    ok: false,
+    kind: outcome.kind,
+    status: outcome.status,
+    requestId,
+    task: record,
+    error,
+    outcome,
+  }
 }
 
 // Reconcile only a self-consistent TaskRecord whose exact full SessionRef and
@@ -264,56 +468,18 @@ export async function submitCurrentTask(api, state, { entry, signal, idFactory =
     return { ok: false, kind: 'stale', requestId, error: { code: 'STALE_AUTH', message: 'Сессия входа изменилась' } }
   }
   settleInFlight(state, key, requestId)
+  const classification = classifyTaskResult(result, ref, requestId)
   if (!sameSelection(state, key, epoch)) {
     // Selection changed while the request was pending. Keep ambiguity in the
     // registry for the old exact session only; do not mutate the new view.
-    const exactRecord = result?.data && validTaskRecord(result.data, ref, requestId) ? result.data : null
-    if (exactRecord) {
-      reconcileTaskRecord(state, exactRecord)
-    } else if (!result?.ok) {
-      const status = result?.status ?? 0
-      const submitStatus = result?.kind === 'aborted'
-        ? 'unknown'
-        : status === 403 ? 'denied'
-          : status === 501 || result?.error?.code === 'UNSUPPORTED' ? 'unsupported'
-            : status === 401 ? 'auth'
-              : status === 409 ? 'conflict'
-                : status >= 400 && status < 500 ? 'error' : 'unknown'
-      const error = result?.error ?? null
-      setSessionSubmit(state, key, { status: submitStatus, requestId, text, task: null, error })
-      if (result?.status === 401) {
-        setRegistry(state, logical, { status: 'auth', reason: result?.error?.message ?? 'Требуется вход' })
-      } else if (result?.status === 403) {
-        setRegistry(state, logical, { status: 'denied', reason: result?.error?.message ?? 'Отправка запрещена Core' })
-      } else if (result?.status === 501 || result?.error?.code === 'UNSUPPORTED') {
-        setRegistry(state, logical, { status: 'unsupported', reason: result?.error?.message ?? 'Отправка не поддерживается' })
-      } else if (result?.status && result.status >= 400 && result.status < 500 && result.status !== 409) {
-        setRegistry(state, logical, { status: 'error', reason: result?.error?.message ?? 'Запрос не выполнен' })
-      } else {
-        const reason = blockReasonFor(result)
-        setRegistry(state, logical, { status: 'unknown', reason: reason.message })
-      }
-    } else if (result?.data) {
-      // Result body was present but did not carry a valid exact TaskRecord.
-      setRegistry(state, logical, {
-        status: 'unknown',
-        reason: 'Core вернул Task с чужой или неполной identity; результат не показан',
-      })
-      setSessionSubmit(state, key, {
-        status: 'unknown',
-        requestId,
-        text,
-        task: null,
-        error: { code: 'NOT_VERIFIED', message: 'Core вернул Task с чужой или неполной identity' },
-      })
+    if (classification.kind === 'record') {
+      applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result, stale: true })
+    } else if (classification.kind === 'invalid-record') {
+      markInvalidRecord(state, { logical, key, requestId, text })
+    } else if (result?.ok) {
+      markInvalidResult(state, { logical, key, requestId, text })
     } else {
-      setSessionSubmit(state, key, {
-        status: 'unknown',
-        requestId,
-        text,
-        task: null,
-        error: { code: 'UNKNOWN', message: 'Исход запроса не подтверждён' },
-      })
+      markBareFailure(state, { logical, key, requestId, text, result })
     }
     syncSubmitting(state)
     syncBlockedRequests(state)
@@ -322,118 +488,42 @@ export async function submitCurrentTask(api, state, { entry, signal, idFactory =
 
   state.submitting = false
   if (!result?.ok) {
-    const code = result?.error?.code ?? `HTTP_${result?.status ?? 0}`
-    const message = result?.error?.message ?? 'Запрос не выполнен'
-    const status = result?.status ?? 0
-    if (result?.kind === 'aborted') {
-      const error = { code: 'ABORTED', message: 'Запрос отменён' }
-      setRegistry(state, logical, { status: 'unknown', reason: 'Запрос отменён; подтверждения нет', taskId: null, task: null })
-      setSessionSubmit(state, key, { status: 'aborted', requestId, text, task: null, error })
-      return { ok: false, kind: 'aborted', requestId, error }
+    if (classification.kind === 'record') {
+      // Exact TaskRecord is authoritative for every status, including 403/501.
+      return applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result })
     }
-    if (status === 401) {
-      setRegistry(state, logical, { status: 'auth', reason: message || 'Требуется вход' })
+    if (classification.kind === 'invalid-record') {
+      const { error } = markInvalidRecord(state, { logical, key, requestId, text })
+      return { ok: false, kind: 'unknown', requestId, error }
+    }
+    // A bare HTTP status is not proof that Core did not dispatch: it stays
+    // unresolved per exact payload (independent from capability UI state).
+    const applied = markBareFailure(state, { logical, key, requestId, text, result })
+    if (applied.uiStatus === 'auth') {
       clearSessionData(state)
-      state.lastSubmit = { status: 'auth', requestId, text, task: null, error: { code, message } }
+      state.lastSubmit = { status: 'auth', requestId, text, task: null, error: applied.error }
       syncBlockedRequests(state)
-      return { ok: false, kind: 'auth', requestId, error: { code, message } }
+      return { ok: false, kind: 'auth', requestId, error: applied.error }
     }
-    if (status === 403) {
-      state.knownDenied[key] = message || 'Core отклонил session.send для этой сессии'
-      setRegistry(state, logical, { status: 'denied', reason: message || 'Отправка запрещена Core' })
-      setSessionSubmit(state, key, { status: 'denied', requestId, text, task: null, error: { code, message } })
-      return { ok: false, kind: 'denied', requestId, error: { code, message } }
+    if (applied.uiStatus === 'aborted') {
+      return { ok: false, kind: 'aborted', requestId, error: applied.error }
     }
-    if (status === 501 || code === 'UNSUPPORTED') {
-      state.knownUnsupported[key] = message || 'Отправка задач не поддерживается'
-      setRegistry(state, logical, { status: 'unsupported', reason: message || 'Отправка не поддерживается' })
-      setSessionSubmit(state, key, { status: 'unsupported', requestId, text, task: null, error: { code, message } })
-      return { ok: false, kind: 'unsupported', requestId, error: { code, message } }
+    return {
+      ok: false,
+      kind: applied.uiStatus,
+      status: result?.status ?? 0,
+      requestId,
+      error: applied.error,
     }
-    if (result?.data && validTaskRecord(result.data, ref, requestId)) {
-      const record = result.data
-      reconcileTaskRecord(state, record)
-      state.tasks = upsertTask(state.tasks, record)
-      state.selectedTask = record
-      const outcome = taskOutcome(record)
-      if (outcome.kind === 'terminal') {
-        setSessionSubmit(state, key, { status: outcome.status, requestId, text, task: record, error: taskError(record, message) })
-        state.draft = ''
-        state.requestId = ''
-        state.requestKey = ''
-        return { ok: false, kind: 'terminal', status: outcome.status, requestId, task: record, error: taskError(record, message), outcome }
-      }
-      if (outcome.kind === 'pending') {
-        setSessionSubmit(state, key, { status: outcome.status, requestId, text, task: record, error: taskError(record, message) })
-        state.draft = ''
-        state.requestId = ''
-        state.requestKey = ''
-        return { ok: false, kind: 'pending', status: outcome.status, requestId, task: record, error: taskError(record, message), outcome }
-      }
-      const reason = taskError(record, message).message
-      setSessionSubmit(state, key, { status: outcome.kind, requestId, text, task: record, error: taskError(record, reason) })
-      return { ok: false, kind: outcome.kind, status: outcome.status, requestId, task: record, error: taskError(record, reason) }
-    }
-    if (status === 0 || result?.kind === 'network' || result?.kind === 'timeout' || result?.kind === 'redirect' || status >= 500) {
-      const reason = blockReasonFor(result)
-      setRegistry(state, logical, { status: 'unknown', reason: reason.message, taskId: null, task: null })
-      setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error: reason })
-      return { ok: false, kind: 'unknown', requestId, error: reason }
-    }
-    if (status === 409) {
-      setRegistry(state, logical, { status: 'conflict', reason: message })
-      setSessionSubmit(state, key, { status: 'conflict', requestId, text, task: null, error: { code, message } })
-      return { ok: false, kind: 'conflict', requestId, error: { code, message } }
-    }
-    // Definite client validation rejection: no task was created; the user may
-    // correct the payload. It is not an ambiguous dispatch.
-    setRegistry(state, logical, { status: 'error', reason: message })
-    setSessionSubmit(state, key, { status: 'error', requestId, text, task: null, error: { code, message } })
-    return { ok: false, kind: 'error', status, requestId, error: { code, message } }
   }
 
-  const record = result.data
-  if (!validTaskRecord(record, ref, requestId)) {
-    const reason = 'Core вернул Task с чужой или неполной identity; результат не показан'
-    setRegistry(state, logical, { status: 'unknown', reason, taskId: null, task: null })
-    setSessionSubmit(state, key, { status: 'unknown', requestId, text, task: null, error: { code: 'NOT_VERIFIED', message: reason } })
-    return { ok: false, kind: 'unknown', requestId, error: { code: 'NOT_VERIFIED', message: reason } }
+  if (classification.kind === 'record') {
+    return applyExactRecord(state, { logical, key, requestId, text, record: classification.record, result })
   }
-  state.tasks = upsertTask(state.tasks, record)
-  state.selectedTask = record
-  const outcome = taskOutcome(record)
-  if (outcome.kind === 'terminal') {
-    reconcileTaskRecord(state, record)
-    setSessionSubmit(state, key, { status: outcome.status, requestId, text, task: record, error: null })
-    state.draft = ''
-    state.requestId = ''
-    state.requestKey = ''
-    return { ok: true, kind: 'terminal', status: outcome.status, requestId, task: record, outcome }
-  }
-  if (outcome.kind === 'pending') {
-    // Accepted/working is not completion. Keep exact-payload ambiguity so the
-    // same task is not blindly resent with a new request_id.
-    setRegistry(state, logical, {
-      status: 'pending',
-      reason: `Task в состоянии ${outcome.status}; завершение не подтверждено`,
-      taskId: record.task.task_id,
-      task: record,
-    })
-    setSessionSubmit(state, key, { status: outcome.status, requestId, text, task: record, error: null })
-    state.draft = ''
-    state.requestId = ''
-    state.requestKey = ''
-    return { ok: true, kind: 'pending', status: outcome.status, requestId, task: record, outcome }
-  }
-  const reason = taskError(record, 'Исход не подтверждён; повтор запроса не выполняется').message
-  setRegistry(state, logical, {
-    status: outcome.status === 'disconnected' ? 'disconnected' : 'unknown',
-    reason,
-    taskId: record.task.task_id,
-    task: record,
-  })
-  setSessionSubmit(state, key, { status: outcome.status, requestId, text, task: record, error: taskError(record, reason) })
-  return { ok: false, kind: outcome.kind, status: outcome.status, requestId, task: record, error: taskError(record, reason) }
+  const error = classification.kind === 'invalid-record'
+    ? markInvalidRecord(state, { logical, key, requestId, text }).error
+    : markInvalidResult(state, { logical, key, requestId, text }).error
+  return { ok: false, kind: 'unknown', requestId, error }
 }
 
 export function taskVisibleForRef(record, ref) {

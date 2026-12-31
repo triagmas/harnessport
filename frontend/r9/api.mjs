@@ -136,13 +136,13 @@ export function createApi({ fetchImpl = globalThis.fetch?.bind(globalThis), base
 
   function abortActive(except = null) {
     for (const entry of active) {
-      if (entry !== except) entry.controller.abort()
+      if (entry !== except && !entry.preserveOnAuthChange) entry.controller.abort()
     }
   }
 
-  function makeTracker(externalSignal) {
+  function makeTracker(externalSignal, { preserveOnAuthChange = false } = {}) {
     const controller = new AbortController()
-    const entry = { controller }
+    const entry = { controller, preserveOnAuthChange }
     const onAbort = () => controller.abort()
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort()
@@ -249,8 +249,10 @@ export function createApi({ fetchImpl = globalThis.fetch?.bind(globalThis), base
     return { ok: true, response }
   }
 
-  async function request(path, { method = 'GET', body, signal, headers = {} } = {}) {
-    const tracker = makeTracker(signal)
+  async function request(path, { method = 'GET', body, signal, headers = {}, logoutDetach = false } = {}) {
+    // Only an explicit bounded best-effort logout detach may outlive token
+    // clearing; it still carries the old bearer snapshot and becomes stale.
+    const tracker = makeTracker(signal, { preserveOnAuthChange: logoutDetach })
     const gen = authGeneration
     try {
       const raw = await rawFetch(path, { method, body, headers, gen, tracker, signal })

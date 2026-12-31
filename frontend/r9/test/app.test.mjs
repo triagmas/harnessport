@@ -509,7 +509,11 @@ test('observer poll from before logout is aborted and cannot overwrite a newer a
   app.refs.actions.logout[0].dispatch('click')
   assert.equal(app.observer.current, null)
   assert.equal(oldPollSignal.aborted, true)
-  assert.equal(harness.calls.filter(call => call.url.endsWith('/detach')).length, 0)
+  const logoutDetaches = harness.calls.filter(call => call.url.endsWith('/detach'))
+  assert.equal(logoutDetaches.length, 1)
+  assert.equal(logoutDetaches[0].url, '/v1/sessions/http-att-old/detach')
+  assert.equal(logoutDetaches[0].method, 'POST')
+  assert.equal(logoutDetaches[0].headers.Authorization, 'Bearer synthetic-token-1234567890')
 
   await loginReady(harness, 'synthetic-token-new-observer')
   await app.handlers.observerAttach()
@@ -576,3 +580,208 @@ test('inspector focus management and modal semantics adapt to narrow and desktop
   assert.equal(desktop.doc.activeElement, d.refs.headerInspectorButton)
   d.destroy()
 })
+
+test('current bare 403 after possible dispatch blocks same payload across logout/relogin, allows different payload, and reconciles only on exact terminal proof', async () => {
+  const harness = createHarness()
+  const { app } = harness
+  await loginReady(harness)
+  const requestIds = []
+  harness.routes.set('POST /v1/tasks', (call) => {
+    requestIds.push(call.body.request_id)
+    if (requestIds.length === 1) {
+      return { status: 403, body: { code: 'PERMISSION_REQUIRED', message: 'synthetic permission expired after dispatch' } }
+    }
+    return { status: 202, body: taskRecord(call.body.session_ref, call.body.request_id, 'completed') }
+  })
+  typeTask(harness, 'same')
+  const first = await app.submit()
+  assert.equal(first.kind, 'denied')
+  assert.equal(harness.postCalls().length, 1)
+  assert.equal(app.refs.composerInput.disabled, false, 'bare 403 must not lock the composer session-wide')
+  assert.equal(app.refs.sendButton.disabled, true)
+  assert.match(app.refs.permissionPill.textContent, /Повтор заблокирован/)
+  assert.match(app.refs.taskStatus.textContent, /Отправка отклонена Core/)
+
+  typeTask(harness, 'different')
+  assert.equal(app.refs.sendButton.disabled, false)
+  typeTask(harness, 'same')
+  assert.equal(app.refs.sendButton.disabled, true)
+
+  app.refs.actions.logout[0].dispatch('click')
+  assert.equal(app.api.hasToken(), false)
+  assert.equal(app.state.phase, 'login')
+  await loginReady(harness, 'synthetic-token-after-403-ambiguity')
+  assert.equal(app.api.hasToken(), true)
+  typeTask(harness, 'same')
+  assert.equal(app.refs.sendButton.disabled, true)
+  const blocked = await app.submit()
+  assert.equal(blocked.kind, 'blocked')
+  assert.equal(harness.postCalls().length, 1)
+
+  typeTask(harness, 'different')
+  const diff = await app.submit()
+  assert.equal(diff.ok, true)
+  assert.equal(harness.postCalls().length, 2)
+  assert.equal(harness.postCalls()[1].body.text, 'different')
+  assert.notEqual(requestIds[1], requestIds[0])
+
+  // A scoped durable unknown TaskRecord keeps the ambiguous payload blocked.
+  harness.routes.set('GET /v1/tasks', () => ({
+    body: { items: [taskRecord(refA, requestIds[0], 'unknown', 'task-unknown')] },
+  }))
+  await app.loadTasksForCurrent()
+  assert.equal(app.state.blockedRequests[sessionKey(refA)].requestId, requestIds[0])
+  typeTask(harness, 'same')
+  assert.equal(app.refs.sendButton.disabled, true)
+
+  // Exact verified terminal TaskRecord is durable proof and reconciles.
+  harness.routes.set('GET /v1/tasks', () => ({
+    body: { items: [taskRecord(refA, requestIds[0], 'completed', 'task-proof')] },
+  }))
+  await app.loadTasksForCurrent()
+  assert.equal(app.state.blockedRequests[sessionKey(refA)], undefined)
+  typeTask(harness, 'same')
+  const after = await app.submit()
+  assert.equal(after.ok, true)
+  assert.equal(harness.postCalls().length, 3)
+  assert.notEqual(requestIds[2], requestIds[0])
+  app.destroy()
+})
+
+test('delayed 403 after switching to B stays ambiguous on A and blocks same payload without logout', async () => {
+  const harness = createHarness()
+  const { app } = harness
+  await loginReady(harness)
+  const pending = deferred()
+  let firstRequestId = ''
+  harness.routes.set('POST /v1/tasks', (call) => {
+    firstRequestId = call.body.request_id
+    return pending.promise
+  })
+  typeTask(harness, 'same')
+  const pA = app.submit()
+  await waitFor(() => harness.postCalls().length === 1, 'first POST pending')
+  await app.selectAndLoad(refB)
+  pending.resolve({ status: 403, body: { code: 'PERMISSION_REQUIRED', message: 'synthetic late 403' } })
+  const result = await pA
+  assert.equal(result.kind, 'stale')
+  assert.equal(app.state.selectedKey, sessionKey(refB))
+  assert.equal(harness.postCalls().length, 1)
+
+  await app.selectAndLoad(refA)
+  typeTask(harness, 'same')
+  assert.equal(app.refs.sendButton.disabled, true)
+  const blocked = await app.submit()
+  assert.equal(blocked.kind, 'blocked')
+  assert.equal(harness.postCalls().length, 1)
+  typeTask(harness, 'different')
+  assert.equal(app.refs.sendButton.disabled, false)
+  assert.equal(requestIdsIn(app).includes(firstRequestId), true)
+  app.destroy()
+})
+
+test('explicit logout detaches own known observer handle with old auth, is bounded, and late result cannot affect re-login', async () => {
+  const harness = createHarness()
+  const { app } = harness
+  await loginReady(harness)
+  const poll = deferred()
+  const oldDetach = deferred()
+  let pollSignal = null
+  let detachCall = null
+  let otherDetachCalls = 0
+  harness.routes.set('POST /v1/sessions/http-att-1/poll', (call) => {
+    pollSignal = call.signal
+    return poll.promise
+  })
+  harness.routes.set('POST /v1/sessions/http-att-1/detach', (call) => {
+    detachCall = call
+    return oldDetach.promise
+  })
+  harness.routes.set('POST /v1/sessions/http-att-other/detach', () => {
+    otherDetachCalls += 1
+    return { body: { detached: true } }
+  })
+  await app.handlers.observerAttach()
+  await waitFor(() => Boolean(pollSignal), 'observer poll started')
+  assert.equal(app.observer.current?.attachmentId, 'http-att-1')
+
+  app.refs.actions.logout[0].dispatch('click')
+  assert.equal(app.api.hasToken(), false)
+  assert.equal(app.state.phase, 'login')
+  assert.equal(app.observer.current, null)
+  assert.equal(pollSignal.aborted, true)
+  assert.equal(app.state.history.messages.length, 0)
+  assert.equal(app.state.tasks.length, 0)
+  await waitFor(() => Boolean(detachCall), 'logout detach fetch started')
+  assert.equal(detachCall.url, '/v1/sessions/http-att-1/detach')
+  assert.equal(detachCall.method, 'POST')
+  assert.equal(detachCall.headers.Authorization, 'Bearer synthetic-token-1234567890')
+  assert.equal(detachCall.signal.aborted, false, 'logout detach keeps old auth and is not aborted by clearToken')
+
+  await loginReady(harness, 'synthetic-token-new-observer-login')
+  assert.equal(app.api.hasToken(), true)
+  assert.equal(app.state.phase, 'ready')
+  oldDetach.resolve({ status: 200, body: { detached: true } })
+  poll.resolve({ status: 200, body: { events: [], closed: false } })
+  await tick(10)
+  assert.equal(app.api.hasToken(), true)
+  assert.equal(app.state.phase, 'ready')
+  assert.equal(app.state.loginError, '')
+  assert.equal(otherDetachCalls, 0)
+  assert.equal(harness.calls.filter(call => call.url.endsWith('/detach')).length, 1)
+  app.destroy()
+})
+
+test('late attach response after logout is ignored and never detached with a newer bearer', async () => {
+  const harness = createHarness()
+  const { app } = harness
+  await loginReady(harness)
+  const attaching = deferred()
+  let attachCalls = 0
+  harness.routes.set('POST /v1/sessions/attach', (call) => {
+    attachCalls += 1
+    return attaching.promise.then(body => ({ body, status: 200 }))
+  })
+  const pendingAttach = app.handlers.observerAttach()
+  await waitFor(() => attachCalls === 1, 'attach pending')
+  app.refs.actions.logout[0].dispatch('click')
+  assert.equal(app.observer.current, null)
+  assert.equal(harness.calls.filter(call => call.url.endsWith('/detach')).length, 0)
+  await loginReady(harness, 'synthetic-token-after-late-attach')
+  attaching.resolve({
+    attachment_id: 'http-att-late',
+    session_ref: refA,
+    mode: 'observe',
+    native: 'NOT_VERIFIED',
+  })
+  await pendingAttach
+  await tick(10)
+  assert.equal(app.api.hasToken(), true)
+  assert.equal(app.state.phase, 'ready')
+  assert.equal(app.observer.current, null)
+  assert.equal(app.state.observer.attachmentId, '')
+  assert.equal(harness.calls.filter(call => call.url.endsWith('/detach')).length, 0)
+  app.destroy()
+})
+
+test('401 during observer poll drops the handle without an unauthenticated detach request', async () => {
+  const harness = createHarness()
+  const { app } = harness
+  await loginReady(harness)
+  harness.routes.set('POST /v1/sessions/http-att-1/poll', () => ({
+    status: 401,
+    body: { code: 'NOT_AUTHENTICATED', message: 'synthetic token expired' },
+  }))
+  await app.handlers.observerAttach()
+  await waitFor(() => app.state.phase === 'login', '401 auth reset')
+  await tick(10)
+  assert.equal(app.api.hasToken(), false)
+  assert.equal(app.observer.current, null)
+  assert.match(app.state.loginError, /Токен отклонён|истекла/)
+  assert.equal(harness.calls.filter(call => call.url.endsWith('/detach')).length, 0)
+  app.destroy()
+})
+
+function requestIdsIn(app) {
+  return Object.values(app.state.logicalRequests ?? {}).map(record => record.requestId)
+}

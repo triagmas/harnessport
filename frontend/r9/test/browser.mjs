@@ -368,14 +368,19 @@ async function main() {
     check('XSS-payload показан текстом без исполнения', await waitFor(`document.querySelector('.transcript')?.textContent.includes('Небезопасный текст')`))
     check('XSS: нет созданных img/script/b в истории', await evaluate(`document.querySelectorAll('.transcript img, .transcript script, .transcript b').length === 0 && document.querySelector('.transcript').textContent.includes('<img src=x onerror=alert(1)>') && document.querySelector('.transcript').textContent.includes('<script>alert(2)</script>')`))
 
-    // Explicit submit without a scoped grant: Core returns 403, UI stops.
+    // Explicit submit without a scoped grant: Core returns a bare 403 (no TaskRecord).
+    // A bare status is not proof of non-dispatch, so only this exact payload is blocked.
     await fillComposer('denied without grant')
     check('review: отправка доступна до проверки Core', await waitFor(`!document.querySelector('.send-btn').disabled`))
     await clickSelector('.send-btn')
-    check('403: UI показывает отказ и блокирует composer', await waitFor(`document.querySelector('#permission-pill')?.textContent.includes('Отправка запрещена Core') && document.querySelector('#composer-input').disabled === true && document.querySelector('.send-btn').disabled === true`, 15000))
-    check('403: показана причина без automatic retry', await evaluate(`document.querySelector('.task-status')?.textContent.includes('Отправка отклонена Core')`))
+    check('403: UI показывает отказ, блокирует только точный payload и оставляет composer доступным для другого текста', await waitFor(`document.querySelector('#permission-pill')?.textContent.includes('Повтор заблокирован') && document.querySelector('#composer-input').disabled === false && document.querySelector('.send-btn').disabled === true`, 15000))
+    check('403: показана причина и неподтверждённый исход без automatic retry', await evaluate(`document.querySelector('.task-status')?.textContent.includes('Отправка отклонена Core') && document.querySelector('.task-status')?.textContent.includes('Исход не подтверждён')`))
+    await fillComposer('different payload after 403')
+    check('403: genuinely different payload remains allowed', await waitFor(`!document.querySelector('.send-btn').disabled`))
+    await fillComposer('denied without grant')
+    check('403: exact payload is blocked again', await waitFor(`document.querySelector('.send-btn').disabled === true && document.querySelector('#permission-pill')?.textContent.includes('Повтор заблокирован')`))
     const tasksAfterDenied = await api(origin, token, 'GET', '/v1/tasks?limit=20')
-    check('403: Core не создал задачу и не запустил adapter', tasksAfterDenied.status === 200 && tasksAfterDenied.json.items.length === 1 && tasksAfterDenied.json.items[0].state === 'completed', `tasks=${tasksAfterDenied.status}/${tasksAfterDenied.json?.items?.length}`)
+    check('403 fixture: no TaskRecord persisted (UI still keeps exact payload fail-closed)', tasksAfterDenied.status === 200 && tasksAfterDenied.json.items.length === 1 && tasksAfterDenied.json.items[0].state === 'completed', `tasks=${tasksAfterDenied.status}/${tasksAfterDenied.json?.items?.length}`)
 
     // Read-only session with supported history.
     await clickRow('ses_pi · pi-fixture')

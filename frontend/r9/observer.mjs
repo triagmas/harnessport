@@ -68,7 +68,7 @@ export function createObserver({
     return apiGeneration() !== expected
   }
 
-  async function detachHandle(attachmentId, timeoutMs = detachTimeoutMs, guard = {}) {
+  async function detachHandle(attachmentId, timeoutMs = detachTimeoutMs, guard = {}, { logout = false } = {}) {
     if (!attachmentId) return { ok: true, alreadyDetached: true, skipped: 'empty' }
     // Never release an old handle with a newer bearer lifecycle.
     if (
@@ -80,7 +80,10 @@ export function createObserver({
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), Math.max(50, timeoutMs))
     try {
-      const result = await api.detachAttachment(attachmentId, { signal: controller.signal })
+      const result = await api.detachAttachment(attachmentId, {
+        signal: controller.signal,
+        ...(logout ? { logoutDetach: true } : {}),
+      })
       if (result?.ok) return { ok: true, detached: true }
       if (result?.status === 404) return { ok: true, alreadyDetached: true }
       return { ok: false, error: result?.error ?? { code: 'UNKNOWN', message: 'Не удалось отсоединить наблюдение' } }
@@ -339,6 +342,37 @@ export function createObserver({
     return { ...result, attachmentId: handle.attachmentId, detached: true }
   }
 
+  // Explicit logout: start a bounded best-effort detach for the one known own
+  // handle while the old bearer is still current. The clearToken call that
+  // follows must not abort this one request; a late reply cannot touch state.
+  // With no current auth (for example after 401) the handle is simply dropped
+  // and bounded by the server's idle reaper/expiry.
+  function detachForLogout(state = null, { timeoutMs = detachTimeoutMs } = {}) {
+    const handle = clearCurrent()
+    if (!handle) return Promise.resolve({ ok: true, detached: false, alreadyDetached: true })
+    const authEpoch = state ? authOf(state) : handle.authEpoch
+    const apiGen = apiGeneration()
+    if (
+      handle.authEpoch !== authEpoch
+      || (handle.apiGeneration !== null && apiGen !== null && handle.apiGeneration !== apiGen)
+      || (typeof api.hasToken === 'function' && !api.hasToken())
+    ) {
+      return Promise.resolve({ ok: false, skipped: 'stale-auth', detached: false, attachmentId: handle.attachmentId })
+    }
+    const guard = {
+      expectedApiGeneration: handle.apiGeneration,
+      ...(state ? { getAuthEpoch: () => authOf(state), authEpoch } : {}),
+    }
+    // detachHandle starts the API request synchronously before its first await,
+    // so the logout flow can clear the token immediately afterwards.
+    return detachHandle(handle.attachmentId, timeoutMs, guard, { logout: true }).then(result => {
+      if (result?.skipped === 'stale-auth') {
+        return { ok: false, skipped: 'stale-auth', detached: false, attachmentId: handle.attachmentId }
+      }
+      return { ...result, attachmentId: handle.attachmentId, detached: true }
+    })
+  }
+
   function abort() {
     const handle = clearCurrent()
     return { ok: true, aborted: Boolean(handle), attachmentId: handle?.attachmentId ?? '' }
@@ -349,6 +383,7 @@ export function createObserver({
     pollOnce,
     run,
     detach,
+    detachForLogout,
     abort,
     get current() { return current },
   }
