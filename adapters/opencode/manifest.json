@@ -5,5 +5,5 @@
   "sdk_api": "1",
   "engine": "opencode",
   "entry": ["node", "index.mjs"],
-  "permissions": []
+  "permissions": ["history.read"]
 }

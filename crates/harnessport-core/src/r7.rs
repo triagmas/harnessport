@@ -1528,14 +1528,16 @@ async fn session_history(
     if !snapshot_valid(&state, &snapshot)
         || !capabilities
             .iter()
-            .any(|capability| capability.name == "session.read" && capability.supported)
+            .any(|capability| capability.name == "history.read" && capability.supported)
     {
         adapter.shutdown().await;
-        return fail(PortError::unsupported("session.read не подтверждён/истёк"));
+        return fail(PortError::unsupported(
+            "history.read не подтверждён/истёк (list и history — разные capability)",
+        ));
     }
     adapter = adapter.with_policy(
         CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
-            "session.read",
+            "history.read",
         )]),
         GrantStore::from([grant.clone()]),
     );
@@ -1550,58 +1552,30 @@ async fn session_history(
         Ok(value) => value,
         Err(error) => return fail_adapter(error),
     };
-    let Some(identity) = value
-        .get("session_ref")
-        .cloned()
-        .and_then(|item| serde_json::from_value::<SessionRef>(item).ok())
-        .filter(|session| session.identity_key() == body.session_ref.identity_key())
-    else {
-        return fail(PortError::new(
-            ErrorCode::NotVerified,
-            "адаптер не вернул проверяемую identity; история не выдана",
-        ));
-    };
-    let Some(items) = value.get("messages").and_then(Value::as_array) else {
-        return fail(PortError::new(
-            ErrorCode::NotVerified,
-            "адаптер не вернул messages array; история не выдана",
-        ));
-    };
-    let mut messages = Vec::new();
-    let mut bytes = 0usize;
-    let mut truncated = false;
-    {
-        for item in items.iter().take(64) {
-            let role = item.get("role").and_then(Value::as_str).unwrap_or_default();
-            if role != "user" && role != "assistant" {
-                continue;
-            }
-            let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
-            if text.len() > 4096 {
-                truncated = true;
-                continue;
-            }
-            if bytes + text.len() > 64 * 1024 {
-                truncated = true;
-                break;
-            }
-            bytes += text.len();
-            messages.push(json!({
-                "message_id": item.get("id").and_then(Value::as_str).unwrap_or(""),
-                "role": role,
-                "text": text
-            }));
-        }
-        if items.len() > 64 {
-            truncated = true;
-        }
-    }
+    let validated =
+        match harnessport_protocol::history::validate_history_document(&value, &body.session_ref) {
+            Ok(validated) => validated,
+            Err(error) => return fail(error),
+        };
+    let projection = harnessport_protocol::history::project_history(&validated);
+    let messages: Vec<Value> = projection
+        .messages
+        .iter()
+        .map(|message| {
+            json!({
+                "message_id": message.message_id,
+                "role": message.role,
+                "text": message.text
+            })
+        })
+        .collect();
     Json(json!({
-        "session_ref": identity,
-        "source": value.get("source").and_then(Value::as_str).unwrap_or("adapter"),
+        "schema": projection.schema,
+        "session_ref": projection.session_ref,
+        "source": projection.source,
         "messages": messages,
         "message_count": messages.len(),
-        "truncated": truncated,
+        "truncated": projection.truncated,
         "persisted": false,
         "native": "NOT_VERIFIED"
     }))

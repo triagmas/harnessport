@@ -5,5 +5,5 @@
   "sdk_api": "1",
   "engine": "node-mock",
   "entry": ["node", "index.mjs"],
-  "permissions": ["session.read", "session.watch"]
+  "permissions": ["session.read", "history.read", "session.watch"]
 }

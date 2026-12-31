@@ -56,7 +56,7 @@ fn wrapper(
         serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
     )).unwrap();
     let m = dir.join("manifest.json");
-    std::fs::write(&m, format!(r#"{{"id":"harnessport-{engine}-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"{engine}","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}}"#)).unwrap();
+    std::fs::write(&m, format!(r#"{{"id":"harnessport-{engine}-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"{engine}","entry":["node","wrapper.mjs"],"permissions":["session.read","history.read","session.watch"]}}"#)).unwrap();
     m
 }
 fn opencode_wrapper(
@@ -81,7 +81,7 @@ fn opencode_wrapper(
         serde_json::to_string(&format!("file:///{}", index.display().to_string().replace('\\', "/"))).unwrap()
     )).unwrap();
     let m = dir.join("manifest.json");
-    std::fs::write(&m, r#"{"id":"harnessport-opencode-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
+    std::fs::write(&m, r#"{"id":"harnessport-opencode-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","history.read","session.watch"]}"#).unwrap();
     m
 }
 
@@ -184,7 +184,7 @@ async fn codex_typed_contract_detect_list_history_watch() {
         .await
         .unwrap()
         .with_policy(
-            caps(&["session.read", "session.watch"]),
+            caps(&["session.read", "history.read", "session.watch"]),
             GrantStore::from(vec![
                 grant_env("session.read", "env-codex"),
                 grant("session.read"),
@@ -284,7 +284,7 @@ async fn opencode_mock_http_typed_core_contract() {
         .await
         .unwrap()
         .with_policy(
-            caps(&["session.read", "session.watch"]),
+            caps(&["session.read", "history.read", "session.watch"]),
             GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
         );
     let env = EnvironmentId::new("env-opencode").unwrap();
@@ -385,7 +385,7 @@ async fn codex_oversized_history_is_typed_and_next_request_survives() {
         .await
         .unwrap()
         .with_policy(
-            caps(&["session.read", "session.watch"]),
+            caps(&["session.read", "history.read", "session.watch"]),
             GrantStore::from(vec![
                 grant_env("session.read", "env-codex"),
                 grant("session.read"),
@@ -433,7 +433,7 @@ async fn opencode_oversized_history_is_typed_and_next_request_survives() {
         .await
         .unwrap()
         .with_policy(
-            caps(&["session.read", "session.watch"]),
+            caps(&["session.read", "history.read", "session.watch"]),
             GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
         );
     let env = EnvironmentId::new("env-opencode").unwrap();
@@ -852,7 +852,7 @@ async fn opencode_post_ipc_expiry_denies_buffered_batch_without_events() {
     )
     .unwrap();
     let manifest = dir.join("manifest.json");
-    std::fs::write(&manifest, r#"{"id":"harnessport-delayed-attach","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","session.watch"]}"#).unwrap();
+    std::fs::write(&manifest, r#"{"id":"harnessport-delayed-attach","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"opencode","entry":["node","wrapper.mjs"],"permissions":["session.read","history.read","session.watch"]}"#).unwrap();
     let ledger = Arc::new(Mutex::new(RequestLedger::new()));
     let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
         .await

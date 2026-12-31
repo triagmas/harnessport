@@ -76,7 +76,11 @@ export class DshWebTransport {
         },
       },
     })
-    return { sessionId: ref?.native_session_id ?? null, raw: result }
+    return {
+      sessionId: ref?.native_session_id ?? null,
+      accepted: result?.accepted === true,
+      raw: result,
+    }
   }
 
   async getHistory() {

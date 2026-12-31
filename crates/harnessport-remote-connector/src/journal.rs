@@ -10,7 +10,7 @@ use harnessport_protocol::remote::RemoteEvent;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -115,11 +115,14 @@ impl Journal {
     pub fn inspect(&self) -> Result<OpenState, PortError> {
         let meta_path = self.state_dir.join(META_FILE);
         let data_path = self.state_dir.join(DATA_FILE);
-        let meta_exists = meta_path.exists();
-        let data_exists = data_path.exists();
-        let marker_exists = self.state_dir.join(COMMIT_FILE).exists();
+        let marker_path = self.state_dir.join(COMMIT_FILE);
+        let meta = read_regular_optional(&meta_path, META_FILE)?;
+        let data = read_regular_optional(&data_path, DATA_FILE)?;
+        let marker = read_regular_optional(&marker_path, COMMIT_FILE)?;
+        let meta_exists = meta.is_some();
+        let data_exists = data.is_some();
         if !meta_exists && !data_exists {
-            if marker_exists {
+            if marker.is_some() {
                 return Ok(OpenState::Corrupt);
             }
             return Ok(OpenState::Fresh);
@@ -127,16 +130,16 @@ impl Journal {
         if meta_exists != data_exists {
             return Ok(OpenState::Corrupt);
         }
-        let meta = match std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<JournalMeta>(&text).ok())
+        let meta = match meta
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<JournalMeta>(bytes).ok())
         {
             Some(meta) if meta.version == JOURNAL_VERSION && meta.epoch != 0 => meta,
             _ => return Ok(OpenState::Corrupt),
         };
-        match std::fs::read_to_string(&data_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<JournalData>(&text).ok())
+        match data
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<JournalData>(bytes).ok())
         {
             Some(data)
                 if data.version == JOURNAL_VERSION
@@ -405,9 +408,9 @@ impl Journal {
     fn load_ready(&self, epoch: u64) -> Result<JournalData, PortError> {
         match self.inspect()? {
             OpenState::Ready(stored) if stored == epoch => {
-                let text = std::fs::read_to_string(self.state_dir.join(DATA_FILE))
-                    .map_err(|_| journal_error("journal.json недоступен"))?;
-                let data: JournalData = serde_json::from_str(&text)
+                let bytes = read_regular_optional(&self.state_dir.join(DATA_FILE), DATA_FILE)?
+                    .ok_or_else(|| journal_error("journal.json недоступен"))?;
+                let data: JournalData = serde_json::from_slice(&bytes)
                     .map_err(|_| journal_error("journal.json повреждён"))?;
                 if data.version != JOURNAL_VERSION || data.epoch != epoch {
                     return Err(journal_error("journal identity не совпадает"));
@@ -535,25 +538,172 @@ fn append_event_locked(
 }
 
 fn prepare_state_dir(path: &Path) -> Result<(), PortError> {
-    let metadata = std::fs::symlink_metadata(path).ok();
-    match metadata {
-        Some(meta) if !meta.file_type().is_dir() => {
-            return Err(PortError::invalid_input(
-                "state_dir должен быть каталогом (не symlink/файл)",
-            ));
-        }
-        None => {
-            std::fs::create_dir_all(path).map_err(|error| journal_error(&error.to_string()))?;
-        }
-        Some(_) => {}
+    if !path.is_absolute() {
+        return Err(PortError::invalid_input(
+            "state_dir должен быть абсолютным путём",
+        ));
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| journal_error(&error.to_string()))?;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::RawFd;
+        // Закреплённый обход от `/`: промежуточные компоненты не могут быть
+        // симлинками/не-каталогами, отсутствующие создаются mkdirat(0700).
+        // Владелец/режим проверяются только у конечного каталога; предки
+        // (`/`, `/home`, mount points) — доверенная часть пути.
+        let parts: Vec<&std::ffi::OsStr> = path
+            .components()
+            .map(|component| match component {
+                std::path::Component::RootDir => Ok(None),
+                std::path::Component::Normal(part) => Ok(Some(part)),
+                _ => Err(PortError::invalid_input(
+                    "state_dir не должен содержать . или ..",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        if parts.is_empty() {
+            return Err(PortError::invalid_input("state_dir не может быть корнем"));
+        }
+        let root = CString::new("/").expect("root");
+        let mut fd: RawFd = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(journal_error(&format!(
+                "state_dir: открыть /: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let result = (|| -> Result<(), PortError> {
+            for (index, part) in parts.iter().enumerate() {
+                let name = CString::new(part.as_bytes())
+                    .map_err(|_| PortError::invalid_input("state_dir содержит нулевой байт"))?;
+                let open_flags =
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+                let mut child = unsafe { libc::openat(fd, name.as_ptr(), open_flags) };
+                let mut created = false;
+                if child < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(journal_error(&format!(
+                            "state_dir: компонент {} недоступен или symlink: {error}",
+                            part.to_string_lossy()
+                        )));
+                    }
+                    let made = unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) };
+                    if made != 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(journal_error(&format!(
+                                "state_dir: создать каталог {}: {error}",
+                                part.to_string_lossy()
+                            )));
+                        }
+                    } else {
+                        created = true;
+                    }
+                    child = unsafe { libc::openat(fd, name.as_ptr(), open_flags) };
+                    if child < 0 {
+                        return Err(journal_error(&format!(
+                            "state_dir: открыть каталог {}: {}",
+                            part.to_string_lossy(),
+                            std::io::Error::last_os_error()
+                        )));
+                    }
+                }
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                let fstat = unsafe { libc::fstat(child, &mut stat) };
+                if fstat != 0 {
+                    let error = std::io::Error::last_os_error();
+                    unsafe { libc::close(child) };
+                    return Err(journal_error(&format!("state_dir: fstat: {error}")));
+                }
+                if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    unsafe { libc::close(child) };
+                    return Err(PortError::invalid_input(
+                        "state_dir должен быть каталогом (не symlink/файл)",
+                    ));
+                }
+                let is_final = index + 1 == parts.len();
+                if is_final && !created {
+                    let euid = unsafe { libc::geteuid() };
+                    if stat.st_uid != euid {
+                        unsafe { libc::close(child) };
+                        return Err(PortError::new(
+                            ErrorCode::PermissionRequired,
+                            "state_dir принадлежит другому пользователю",
+                        ));
+                    }
+                    // Никакого неявного chmod чужих прав: существующий каталог
+                    // с групповым/мир-доступом отвергается.
+                    if stat.st_mode & 0o077 != 0 {
+                        unsafe { libc::close(child) };
+                        return Err(PortError::new(
+                            ErrorCode::PermissionRequired,
+                            "state_dir должен иметь права owner-only (0700)",
+                        ));
+                    }
+                }
+                unsafe { libc::close(fd) };
+                fd = child;
+            }
+            Ok(())
+        })();
+        unsafe { libc::close(fd) };
+        result
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        // Windows: fail-closed проверка симлинка/не-каталога без chmod.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_dir() || meta.file_type().is_symlink() => {
+                return Err(PortError::invalid_input(
+                    "state_dir должен быть каталогом (не symlink/файл)",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(path).map_err(|error| journal_error(&error.to_string()))?;
+            }
+            Err(error) => return Err(journal_error(&error.to_string())),
+        }
+        Ok(())
+    }
+}
+
+/// Читает обычный файл без следования листовому симлинку; NotFound → None.
+fn read_regular_optional(path: &Path, name: &str) -> Result<Option<Vec<u8>>, PortError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(journal_error(&format!("{name}: {error}"))),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(journal_error(&format!(
+            "{name} должен быть обычным файлом (symlink/спецфайл запрещён)"
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| journal_error(&format!("{name}: {error}")))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| journal_error(&format!("{name}: {error}")))?;
+    Ok(Some(bytes))
 }
 
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -564,8 +714,8 @@ fn commit_marker_path(state_dir: &Path) -> PathBuf {
 
 fn read_commit_marker(state_dir: &Path) -> Result<Option<JournalCommitMarker>, PortError> {
     let path = commit_marker_path(state_dir);
-    match std::fs::read(&path) {
-        Ok(bytes) => {
+    match read_regular_optional(&path, COMMIT_FILE)? {
+        Some(bytes) => {
             let marker: JournalCommitMarker = serde_json::from_slice(&bytes)
                 .map_err(|error| journal_error(&format!("commit marker повреждён: {error}")))?;
             if marker.version != JOURNAL_VERSION {
@@ -573,8 +723,7 @@ fn read_commit_marker(state_dir: &Path) -> Result<Option<JournalCommitMarker>, P
             }
             Ok(Some(marker))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(journal_error(&error.to_string())),
+        None => Ok(None),
     }
 }
 
@@ -724,13 +873,24 @@ fn with_lock<T>(
 ) -> Result<T, PortError> {
     prepare_state_dir(state_dir)?;
     let path = state_dir.join(LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = options
         .open(&path)
-        .map_err(|error| journal_error(&error.to_string()))?;
+        .map_err(|error| journal_error(&format!("journal.lock: {error}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| journal_error(&format!("journal.lock: {error}")))?;
+    if !metadata.is_file() {
+        return Err(journal_error(
+            "journal.lock должен быть обычным файлом (symlink/спецфайл запрещён)",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -857,6 +1017,12 @@ mod tests {
             now_nanos()
         ));
         std::fs::create_dir_all(&root).expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod state dir");
+        }
         let journal = Journal::new(root.clone(), 8, 16).expect("journal");
         let epoch = journal
             .initialize(None, "connector-test")
@@ -879,6 +1045,157 @@ mod tests {
             .get(dispatch_id)
             .cloned()
             .expect("raw dispatch entry")
+    }
+
+    #[cfg(unix)]
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "harnessport-journal-{name}-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_state_dir_with_group_or_world_access_is_rejected_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("insecure-mode");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod");
+        let before = std::fs::symlink_metadata(&state_dir)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let error = Journal::new(state_dir.clone(), 8, 16).expect_err("insecure mode");
+        assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+        let after = std::fs::symlink_metadata(&state_dir)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(before, after, "неявный chmod запрещён");
+        assert_ne!(after & 0o077, 0, "права не должны были стать owner-only");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_state_dir_and_ancestors_are_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("created-mode");
+        let state_dir = root.join("a").join("b");
+        let _journal = Journal::new(state_dir.clone(), 8, 16).expect("journal");
+        let mode = std::fs::symlink_metadata(&state_dir)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode & 0o077, 0, "mode={mode:o}");
+        let parent_mode = std::fs::symlink_metadata(root.join("a"))
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode & 0o077, 0, "mode={parent_mode:o}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_symlink_leaf_and_regular_file_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("state-dir-types");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("real");
+        let link = root.join("link");
+        symlink(&real, &link).expect("symlink dir");
+        let error = Journal::new(link.clone(), 8, 16).expect_err("symlink state_dir");
+        assert!(
+            error.code == ErrorCode::JournalUnavailable || error.code == ErrorCode::InvalidInput,
+            "{error:?}"
+        );
+        let file = root.join("file");
+        std::fs::write(&file, b"x").expect("file");
+        let error = Journal::new(file.clone(), 8, 16).expect_err("file state_dir");
+        assert!(
+            error.code == ErrorCode::JournalUnavailable || error.code == ErrorCode::InvalidInput,
+            "{error:?}"
+        );
+        let ancestor_link = root.join("ancestor-link");
+        symlink(&real, &ancestor_link).expect("symlink ancestor");
+        let nested = ancestor_link.join("child");
+        let error = Journal::new(nested.clone(), 8, 16).expect_err("symlink ancestor");
+        assert!(
+            error.code == ErrorCode::JournalUnavailable || error.code == ErrorCode::InvalidInput,
+            "{error:?}"
+        );
+        assert!(
+            !real.join("child").exists(),
+            "через symlink ничего не создано"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_leaf_symlinks_and_lock_symlink_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let (root, journal, epoch) = fresh_journal("leaf-symlinks");
+        assert_eq!(
+            journal.inspect().expect("inspect ok"),
+            OpenState::Ready(epoch)
+        );
+        let outside = root.parent().expect("parent").join(format!(
+            "harnessport-journal-outside-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::write(&outside, b"CANARY").expect("outside");
+        for file in [DATA_FILE, META_FILE, COMMIT_FILE] {
+            let path = root.join(file);
+            if path.exists() {
+                std::fs::remove_file(&path).expect("remove");
+            }
+            symlink(&outside, &path).expect("symlink leaf");
+            let result = journal.inspect();
+            assert!(result.is_err(), "{file}: {result:?}");
+            assert_eq!(
+                std::fs::read(&outside).expect("outside still"),
+                b"CANARY",
+                "{file} не должен перезаписываться"
+            );
+            std::fs::remove_file(&path).expect("unlink");
+        }
+        // restored data/meta from a fresh journal; lock symlink must fail.
+        let (root2, journal2, epoch2) = fresh_journal("lock-symlink");
+        let lock_outside = root2.parent().expect("parent").join(format!(
+            "harnessport-lock-outside-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::write(&lock_outside, b"CANARY").expect("outside lock");
+        let lock = root2.join("journal.lock");
+        let _ = std::fs::remove_file(&lock);
+        symlink(&lock_outside, &lock).expect("lock symlink");
+        assert!(
+            journal2.claim(epoch2, "dispatch-symlink", "fp").is_err(),
+            "lock symlink должен быть отвергнут"
+        );
+        assert_eq!(
+            std::fs::read(&lock_outside).expect("outside lock still"),
+            b"CANARY"
+        );
+        let _ = std::fs::remove_file(&lock);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_file(&lock_outside);
     }
 
     #[test]

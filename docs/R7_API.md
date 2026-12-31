@@ -53,7 +53,7 @@ read only at startup, must be a real file, and is never client-writable:
 | `GET /v1/sessions` | registry session metadata (accepted R1/R5) |
 | `GET /v1/models` | explicit `UNSUPPORTED`; no fabricated list |
 | `GET /v1/events` | legacy owner-level replay + R7 task events gated by `task.read` |
-| `POST /v1/sessions/history` | bounded normalized history (`session.read`) |
+| `POST /v1/sessions/history` | bounded normalized history (`session.read` grant; separate adapter capability `history.read`) |
 | `POST /v1/sessions/attach` | R6 observer attach; returns `attachment_id` |
 | `POST /v1/sessions/{id}/poll` | bounded attach events by HTTP handle (`session.watch`) |
 | `POST /v1/sessions/{id}/detach` | releases only that HTTP handle and its process |
@@ -92,9 +92,13 @@ steps are not Tasks. `POST /v1/tasks`:
   foreign result or a second send.
 - Creation is an atomic Registry transaction; no dispatch occurs before the
   durable claim. State/result transitions are atomic and propagate DB failures.
-- `accepted` is not `completed`. An accepted-only adapter ack leaves the Task
-  `working`; only an explicit terminal fixture status becomes `completed`/
-  `failed`/`canceled`. Timeouts/disconnects become `unknown`/`disconnected`.
+- `accepted` is not `completed` and is not proof of delivery. An accepted-only
+  adapter ack leaves the Task `unknown` (HTTP 202): the daemon/connector does not
+  claim a terminal outcome and does not redispatch. `accepted:false`, a missing
+  or non-matching returned `session_ref`, or a corrupt correlation also leaves
+  the Task `unknown` (HTTP 502). Only an explicit terminal fixture status becomes
+  `completed`/`failed`/`canceled`; timeouts/disconnects become `unknown`/
+  `disconnected`.
 - Task IDs are SHA-256-based (32 hex chars); authorization uses exact task-scoped
   grants and the DB-unique request key, not the display ID.
 - On daemon startup, incomplete Tasks owned by a dead/reused PID are recovered to
@@ -103,6 +107,38 @@ steps are not Tasks. `POST /v1/tasks`:
   this end-to-end.
 - Native cancel is not fabricated: the route returns typed `UNSUPPORTED` and
   changes nothing.
+
+## History contract
+
+`POST /v1/sessions/history` requires a covering operator grant `session.read` and
+a separately discovered adapter capability `history.read`; listing sessions
+with `session.read` does not imply history. Unsupported or unconfirmed
+`history.read` returns typed `UNSUPPORTED` (HTTP 501), and a history result that
+fails validation maps to `NOT_VERIFIED` (HTTP 501) without returning any
+messages.
+
+- Version: canonical `harnessport.history.v1` (schema
+  `sdk/schema/v1/history.json`). The response must contain the exact schema,
+  a non-empty `source`, a valid `session_ref` equal to the requested full
+  reference, and a `messages` array. Unknown/legacy top-level transcript fields
+  are not accepted as the canonical contract.
+- Every message, including messages beyond the projection cap, is validated
+  before any output: unique non-empty `id`, `role` in `user|assistant`,
+  non-empty `blocks`, and for text blocks a non-empty string `text`; optional
+  `parent_id`/`ordinal`/`timestamp` are validated when present. Malformed,
+  duplicate, foreign, or over-limit documents fail closed.
+- Projection is text-only and bounded: at most 64 messages, 4096 bytes per
+  message and 64 KiB total. Tool-only messages and oversized messages are
+  skipped; the result reports `message_count` and `truncated` instead of
+  silently exceeding the cap.
+- The public result contains `{schema, session_ref, source, messages:
+  [{message_id, role, text}], message_count, truncated, persisted:false,
+  native:"NOT_VERIFIED"}`. History is neither persisted nor logged by Core.
+- Adapter fixtures cover canonical, legacy, foreign/malformed, unsupported and
+  size/count boundary cases. DSH history is only its own-process SDK memory;
+  the DSH web transport returns typed `UNSUPPORTED` for history rather than
+  claiming a complete native transcript, and tool/status metadata is never
+  substituted for transcript messages.
 
 ## Attachments
 
@@ -159,10 +195,11 @@ nothing.
   events are hidden unless `task.read` covers their SessionRef; filtering by
   `task_id` is not authorization.
 - History requires adapter-returned full `SessionRef` identity matching the
-  request; no identity means `NOT_VERIFIED` and no data is returned.
+  request; no identity or a foreign/malformed canonical document means
+  `NOT_VERIFIED` and no data is returned. All messages are validated before the
+  bounded 64-message/64-KiB projection; see History contract.
 - Adapter/MCP errors are sanitized by code; arbitrary adapter messages and
-  sensitive payloads are not reflected. History is bounded to 64 messages and
-  64 KiB and is never persisted or logged.
+  sensitive payloads are not reflected. History is never persisted or logged.
 - Approvals require `tool.observe` to list and `tool.approve` to resolve; the
   decision must be one of the record's options, a question requires
   bounded `answer` stored (not discarded), and `task_id` must belong to the exact
@@ -198,7 +235,9 @@ Existing codes remain: `NOT_AUTHENTICATED`, `PERMISSION_REQUIRED`, `UNSUPPORTED`
 
 ## Out of scope / NOT VERIFIED
 
-R8a/R8b/R9, native controller/Bridge, native cancel/approval writes, native model
-discovery, native MCP installation, and native live send/attach against real
-agents. The real adapter path is fixture-certified; no native agent/config/profile
-was changed, no paid request was made, and remote access was not enabled.
+R8a/R8b/R9 are separate phases with their own evidence; native controller/Bridge,
+native cancel/approval writes, native model discovery, native MCP installation,
+and native live send/attach against real agents remain out of scope here. The
+real adapter path is fixture-certified; no native agent/config/profile was
+changed, no paid request was made, and remote access was not enabled. This
+document does not open R9 or certify R8 runtime/remote execution.

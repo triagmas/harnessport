@@ -43,7 +43,11 @@ daemon.stderr.on('data', chunk => { logs += chunk })
 
 const post = (path, body, token) => fetch(`http://127.0.0.1:${PORT}${path}`, {
   method: 'POST',
-  headers: { 'content-type': 'application/json', cookie: `harnessport_token=${token}` },
+  headers: {
+    'content-type': 'application/json',
+    origin: `http://127.0.0.1:${PORT}`,
+    cookie: `harnessport_token=${token}`,
+  },
   body: JSON.stringify(body),
 })
 

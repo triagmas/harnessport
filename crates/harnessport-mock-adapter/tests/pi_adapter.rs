@@ -68,7 +68,7 @@ fn manifest_with_wrapper(dir: &std::path::Path, root: &std::path::Path) -> std::
           "sdk_api": "1",
           "engine": "pi",
           "entry": ["node", "wrapper.mjs"],
-          "permissions": ["session.read", "session.watch"]
+          "permissions": ["session.read", "history.read", "session.watch"]
         }"#,
     )
     .expect("manifest");
@@ -144,7 +144,7 @@ async fn pi_typed_core_contract_detect_list_history_watch() {
     let manifest = manifest_with_wrapper(&dir, &root);
     let mut process = adapter(
         &manifest,
-        &["session.read", "session.watch"],
+        &["session.read", "history.read", "session.watch"],
         vec![
             grant_env("session.read"),
             grant("session.read"),
@@ -217,7 +217,7 @@ async fn pi_core_denies_foreign_scope_and_unsupported_capabilities() {
 
     let mut read_only = adapter(
         &manifest,
-        &["session.read"],
+        &["session.read", "history.read"],
         vec![grant_env("session.read"), grant("session.read")],
     )
     .await;
@@ -238,12 +238,17 @@ async fn pi_core_denies_foreign_scope_and_unsupported_capabilities() {
     assert!(matches!(resume, Err(error) if error.code == ErrorCode::Unsupported));
 
     // Нет capability session.watch — Core обязан отказать до вызова адаптера.
-    let mut no_watch = adapter(&manifest, &["session.read"], vec![grant("session.read")]).await;
+    let mut no_watch = adapter(
+        &manifest,
+        &["session.read", "history.read"],
+        vec![grant("session.read")],
+    )
+    .await;
     let denied = no_watch.watch_events(session(), 10).await;
     assert!(matches!(denied, Err(error) if error.code == ErrorCode::Unsupported));
 
     // Нет grant session.read — PermissionRequired.
-    let mut no_grant = adapter(&manifest, &["session.read"], Vec::new()).await;
+    let mut no_grant = adapter(&manifest, &["session.read", "history.read"], Vec::new()).await;
     let denied = no_grant.get_history(session()).await;
     assert!(matches!(denied, Err(error) if error.code == ErrorCode::PermissionRequired));
 

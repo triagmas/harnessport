@@ -19,6 +19,7 @@ function error(id, code, message) {
 function capabilities() {
   return [
     { name: 'session.read', supported: true, reason: null, limits: null },
+    { name: 'history.read', supported: true, reason: null, limits: { schema: 'harnessport.history.v1' } },
     { name: 'session.watch', supported: true, reason: null, limits: null },
     {
       name: 'session.send',
@@ -56,7 +57,20 @@ function handle(request) {
     case 'listSessions':
       return respond(id, { result: { sessions: [sessionRef(environmentId)] } });
     case 'getHistory':
-      return respond(id, { result: { messages: [], source: 'node-mock' } });
+      return respond(id, {
+        result: {
+          schema: 'harnessport.history.v1',
+          session_ref: params?.sessionRef ?? sessionRef(environmentId),
+          source: 'node-mock',
+          messages: [
+            {
+              id: 'node-message-1',
+              role: 'user',
+              blocks: [{ type: 'text', text: 'node mock message' }],
+            },
+          ],
+        },
+      });
     case 'getCapabilities':
       return respond(id, { result: capabilities() });
     case 'sendMessage': {

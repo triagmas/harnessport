@@ -259,6 +259,12 @@ export class OpenCodeAdapter {
     }
     return [
       { name: 'session.read', supported, reason: supported ? null : reason, limits: supported ? { transport: 'http-loopback', max_bytes: this.#maxBytes } : null },
+      {
+        name: 'history.read',
+        supported,
+        reason: supported ? null : reason,
+        limits: supported ? { schema: 'harnessport.history.v1', transport: 'http-loopback', max_messages: 5000 } : null,
+      },
       { name: 'session.watch', supported: false, reason: 'watchSession не поддержан; observe attach доступен через session.attach', limits: null },
       { name: 'session.attach', supported: attachSupported, reason: attachSupported ? null : (reason ?? 'OpenCode live SSE не подтверждён'), limits: attachSupported ? { modes: ['observe'], contract: API_CONTRACT } : null },
       { name: 'session.send', supported: false, reason: 'read-only: native prompt не поддержан', limits: null },
@@ -350,8 +356,10 @@ export class OpenCodeAdapter {
     }
     if (cursor) fail('UNSUPPORTED', 'OpenCode pagination не завершена в пределах лимита')
     return {
+      schema: 'harnessport.history.v1',
       session_ref: ref, project_id: info.projectID ?? null, parent_session_id: info.parentID ?? null,
       model: info.model ?? null, messages, mode: 'read-only-http', api_contract: API_CONTRACT,
+      source: 'opencode',
     }
   }
 
@@ -663,7 +671,7 @@ export class OpenCodeAdapter {
 function normalizeMessage(item) {
   if (!item || typeof item.id !== 'string' || typeof item.type !== 'string') fail('ENGINE_ERROR', 'OpenCode message некорректен')
   if (item.type === 'user') {
-    if (typeof item.text !== 'string') fail('ENGINE_ERROR', 'OpenCode user.text некорректен')
+    if (typeof item.text !== 'string' || item.text.length === 0) fail('ENGINE_ERROR', 'OpenCode user.text некорректен')
     return { id: item.id, role: 'user', blocks: [{ type: 'text', text: item.text }], timestamp: item.time?.created ?? null }
   }
   if (item.type === 'assistant') {
@@ -677,6 +685,7 @@ function normalizeMessage(item) {
         blocks.push({ type: 'tool', name: String(part.name ?? ''), id: String(part.id ?? ''), state: String(part.state?.status ?? part.state?.type ?? 'unknown') })
       }
     }
+    if (blocks.length === 0) fail('ENGINE_ERROR', 'OpenCode assistant message без блоков')
     return { id: item.id, role: 'assistant', blocks, timestamp: item.time?.created ?? null }
   }
   return null

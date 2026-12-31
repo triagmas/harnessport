@@ -220,19 +220,28 @@ fails closed on drvfs):
 }
 ```
 
-- `state_dir` must be absolute without `.`/`..`; on Unix the connector creates
-  it and requests mode `0700`. Journal writes use a unique `create_new` temp
-  file (never a fixed `.tmp`), request `0600`, `fsync` the file, atomically
-  rename and `fsync` the parent directory. File/dir open, permission, write,
-  rename and sync errors are propagated and only the temp file created by that
-  call is cleaned up on pre-rename failure; the previous target is preserved.
-- Adapter manifests are operator-pinned absolute files; manifest must be an
-  `EngineAdapter`, its `engine` must equal the allowlist `engine_id`, and it
-  is spawned with argv/env_clear/cwd manifest directory like local
-  adapter-host. Core can only name an allowlisted adapter id.
-- Runtime executables, if given, must be absolute regular files; otherwise
-  `docker`/`podman` from PATH is used. The connector runs only read-only
-  inventory/inspect paths from `CliRuntimeProvider`.
+- `state_dir` must be absolute without `.`/`..`. On Unix the connector walks
+  from `/` with anchored `openat`/`mkdirat` (`O_DIRECTORY|O_NOFOLLOW`), creates
+  missing components with mode `0700`, and rejects symlink ancestors,
+  non-directories and the root itself. An existing final directory must be
+  owned by the connector user and have no group/world bits; the connector never
+  `chmod`s an existing directory and fails closed instead. State files, the
+  commit marker and journal leaves are opened without following a symlink and
+  must be regular files. Journal writes use a unique `create_new` temp file
+  (never a fixed `.tmp`), request `0600`, `fsync` the file, atomically rename
+  and `fsync` the parent directory; the lock is opened `O_NOFOLLOW` as a
+  regular `0600` file. File/dir open, permission, write, rename and sync errors
+  are propagated and only the temp file created by that call is cleaned up on
+  pre-rename failure; the previous target is preserved.
+- The connector config file itself must be a regular non-symlink file that is
+  not group/world-writable. Adapter manifests are operator-pinned absolute
+  regular non-symlink files; manifest must be an `EngineAdapter`, its `engine`
+  must equal the allowlist `engine_id`, and it is spawned with
+  argv/env_clear/cwd manifest directory like local adapter-host. Core can only
+  name an allowlisted adapter id.
+- Runtime executables, if given, must be absolute regular non-symlink files;
+  otherwise `docker`/`podman` from PATH is used. The connector runs only
+  read-only inventory/inspect paths from `CliRuntimeProvider`.
 - Limits: `call_timeout_ms` 1..120000; `event_journal_capacity` 1..4096;
   `max_dispatch_entries` 1..1000000.
 

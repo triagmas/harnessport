@@ -149,7 +149,7 @@ fn manifest_with_env(
     std::fs::write(
         &path,
         format!(
-            r#"{{"id":"r7-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"r7-fixture","entry":["node",{entry}],"permissions":["session.read","session.send"]}}"#
+            r#"{{"id":"r7-fixture","kind":"engine-adapter","version":"0.1.0","sdk_api":"1","engine":"r7-fixture","entry":["node",{entry}],"permissions":["session.read","history.read","session.send"]}}"#
         ),
     )
     .expect("manifest");
@@ -165,9 +165,22 @@ async fn start_custom(
     counter: Option<&std::path::Path>,
     bad_send: Option<&str>,
 ) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
+    start_custom_env(dir, grants, send, accepted_only, counter, bad_send, &[]).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_custom_env(
+    dir: &std::path::Path,
+    grants: GrantStore,
+    send: bool,
+    accepted_only: bool,
+    counter: Option<&std::path::Path>,
+    bad_send: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
     let state = CoreState::new(dir).expect("state");
     let binding = WatchBinding {
-        manifest: manifest(dir, send, accepted_only, counter, bad_send),
+        manifest: manifest_with_env(dir, send, accepted_only, counter, bad_send, extra_env),
         environment_id: EnvironmentId::new("env-r7").expect("env"),
         installation_id: "r7-install".to_string(),
         engine_id: "r7-fixture".to_string(),
@@ -615,8 +628,9 @@ async fn r7_concurrent_duplicate_sends_once_and_changed_payload_conflicts() {
 }
 
 #[tokio::test]
-async fn r7_accepted_only_is_working_not_completed() {
+async fn r7_accepted_only_is_unknown_not_completed_and_not_redispatched() {
     let dir = TempDir::new();
+    let counter = dir.0.join("send-counter.log");
     let (address, token, _) = start_custom(
         &dir.0,
         GrantStore::from(vec![
@@ -626,7 +640,7 @@ async fn r7_accepted_only_is_working_not_completed() {
         ]),
         true,
         true,
-        None,
+        Some(&counter),
         None,
     )
     .await;
@@ -641,6 +655,149 @@ async fn r7_accepted_only_is_working_not_completed() {
         value["state"], "unknown",
         "accepted-only без completion path: {response}"
     );
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_value: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(duplicate_value["state"], "unknown", "{duplicate}");
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(sends.lines().count(), 1, "повторный send запрещён");
+}
+
+#[tokio::test]
+async fn r7_accepted_false_is_unknown_not_completed_and_not_redispatched() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("send-counter.log");
+    let (address, token, _) = start_custom_env(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.send"),
+            scope("task.read"),
+        ]),
+        true,
+        false,
+        Some(&counter),
+        None,
+        &[("R7_FIXTURE_ACCEPTED_FALSE", "1")],
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-not-accepted","text":"rejected upstream"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(
+        value["state"], "unknown",
+        "accepted:false не completed/accepted: {response}"
+    );
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_value: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(duplicate_value["state"], "unknown", "{duplicate}");
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(sends.lines().count(), 1, "повторный send запрещён");
+}
+
+#[tokio::test]
+async fn r7_history_returns_versioned_projected_document() {
+    let dir = TempDir::new();
+    let (address, token) = start(
+        &dir.0,
+        GrantStore::from(vec![environment_scope("session.read")]),
+    )
+    .await;
+    let body_json = format!(
+        r#"{{"session_ref":{}}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/sessions/history", &token, &body_json).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(value["schema"], "harnessport.history.v1", "{value}");
+    assert_eq!(
+        value["session_ref"],
+        serde_json::json!(session()),
+        "{value}"
+    );
+    assert_eq!(value["source"], "r7-fixture", "{value}");
+    assert_eq!(value["persisted"], false, "{value}");
+    assert_eq!(value["native"], "NOT_VERIFIED", "{value}");
+    assert_eq!(value["truncated"], false, "{value}");
+    assert_eq!(value["message_count"], 2, "{value}");
+    assert_eq!(
+        value["messages"],
+        serde_json::json!([
+            {"message_id": "m1", "role": "user", "text": "fixture question"},
+            {"message_id": "m2", "role": "assistant", "text": "fixture answer"}
+        ]),
+        "{value}"
+    );
+}
+
+#[tokio::test]
+async fn r7_history_projection_is_bounded_and_marks_truncation() {
+    let dir = TempDir::new();
+    let (address, token, _) = start_custom_env(
+        &dir.0,
+        GrantStore::from(vec![environment_scope("session.read")]),
+        false,
+        false,
+        None,
+        None,
+        &[
+            ("R7_FIXTURE_HISTORY_COUNT", "100"),
+            ("R7_FIXTURE_HISTORY_TEXT_LEN", "10"),
+        ],
+    )
+    .await;
+    let body_json = format!(
+        r#"{{"session_ref":{}}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/sessions/history", &token, &body_json).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    let messages = value["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 64, "проекция ограничена 64 сообщениями");
+    assert_eq!(value["message_count"], 64, "{value}");
+    assert_eq!(value["truncated"], true, "{value}");
+    let total: usize = messages
+        .iter()
+        .map(|message| message["text"].as_str().expect("text").len())
+        .sum();
+    assert!(total <= 64 * 1024, "total={total}");
+}
+
+#[tokio::test]
+async fn r7_history_fails_closed_on_noncanonical_documents() {
+    for mode in ["legacy", "foreign", "malformed", "unsupported"] {
+        let dir = TempDir::new();
+        let (address, token, _) = start_custom_env(
+            &dir.0,
+            GrantStore::from(vec![environment_scope("session.read")]),
+            false,
+            false,
+            None,
+            None,
+            &[("R7_FIXTURE_HISTORY_MODE", mode)],
+        )
+        .await;
+        let body_json = format!(
+            r#"{{"session_ref":{}}}"#,
+            serde_json::to_string(&session()).expect("json")
+        );
+        let response = post(address, "/v1/sessions/history", &token, &body_json).await;
+        assert!(
+            response.starts_with("HTTP/1.1 501"),
+            "mode={mode}: {response}"
+        );
+        assert!(
+            !response.contains("fixture question") && !response.contains("fixture answer"),
+            "mode={mode}: история утекла: {response}"
+        );
+    }
 }
 
 #[tokio::test]

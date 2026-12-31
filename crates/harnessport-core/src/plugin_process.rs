@@ -740,7 +740,8 @@ impl PluginPort for ProcessAdapter {
                 ));
             }
         }
-        self.capabilities.require("session.read")?;
+        // История — отдельная capability адаптера: list/history не смешиваются.
+        self.capabilities.require("history.read")?;
         let scope = GrantScope {
             environment_id: session.installation.environment_id.clone(),
             installation_id: Some(session.installation.installation_id.clone()),
@@ -757,12 +758,15 @@ impl PluginPort for ProcessAdapter {
             ));
         }
         let request_scope = RequestScope::for_session(&session);
-        self.call_raw(
-            "getHistory",
-            serde_json::json!({ "sessionRef": session }),
-            Some(request_scope),
-        )
-        .await
+        let value = self
+            .call_raw(
+                "getHistory",
+                serde_json::json!({ "sessionRef": &session }),
+                Some(request_scope),
+            )
+            .await?;
+        harnessport_protocol::history::validate_history_document(&value, &session)?;
+        Ok(value)
     }
 
     async fn send_message(

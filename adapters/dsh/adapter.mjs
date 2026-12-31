@@ -1,7 +1,7 @@
 // Ядро DSH-адаптера: чистые операции поверх двух транспортов. Адаптер не
 // запускает нативную установку для discovery и не смешивает SDK/web модели.
 
-import { normalizeHistory, normalizeSessions, normalizeWatchFrames } from './normalize.mjs'
+import { HISTORY_SCHEMA, normalizeHistory, normalizeSessions, normalizeWatchFrames } from './normalize.mjs'
 
 export const SDK_API = '1'
 export const PLUGIN_ID = 'harnessport-dsh'
@@ -105,12 +105,23 @@ export class DshAdapter {
   #capabilities() {
     const sdkReady = this.#sdkReady()
     const watchReady = Boolean(this.#web?.watch) || Boolean(sdkReady && this.#sdk?.watch)
+    const historyReady = Boolean(sdkReady && typeof this.#sdk?.getHistory === 'function')
     return [
       {
         name: 'session.read',
         supported: Boolean(this.#web),
         reason: this.#web ? null : 'SDK stdio не предоставляет session/list; нужен web transport',
         limits: null,
+      },
+      {
+        name: 'history.read',
+        supported: historyReady,
+        reason: historyReady
+          ? null
+          : 'DSH web history не поддержана; SDK history — только собственные in-memory события процесса',
+        limits: historyReady
+          ? { schema: HISTORY_SCHEMA, transport: 'sdk', scope: 'own_process_memory_only' }
+          : null,
       },
       {
         name: 'session.watch',
@@ -166,7 +177,13 @@ export class DshAdapter {
       fail('UNSUPPORTED', `${transportName} не умеет getHistory`)
     }
     const messages = await transport.getHistory(ref)
-    return { messages: normalizeHistory(messages, { transport: transportName }), source: 'dsh' }
+    return {
+      schema: HISTORY_SCHEMA,
+      session_ref: ref,
+      source: 'dsh',
+      transport: transportName,
+      messages: normalizeHistory(messages, { transport: transportName, sessionRef: ref }),
+    }
   }
 
   async watchSession(params = {}, scope = {}) {
@@ -245,11 +262,18 @@ export class DshAdapter {
 
     const promise = (async () => {
       const result = await transport.prompt(ref ?? { native_session_id: sessionId }, params.text, requestId)
+      const raw = result && Object.prototype.hasOwnProperty.call(result, 'raw') ? result.raw : result
+      const upstreamAccepted = raw?.accepted === true
+      const returnedSessionId = result?.sessionId ?? sessionId
+      // Принятие — только явное подтверждение upstream и совпавшая сессия.
+      // accepted !== completed; false/missing не превращаются в успех.
+      const accepted = upstreamAccepted && returnedSessionId === sessionId
       return {
-        accepted: true,
+        accepted,
         requestId,
         transport: transportName,
-        sessionId: result?.sessionId ?? sessionId,
+        sessionId: returnedSessionId,
+        ...(ref ? { session_ref: ref } : {}),
       }
     })()
     const claim = { payload, state: 'pending', promise, value: null }

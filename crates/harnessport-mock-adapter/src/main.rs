@@ -88,6 +88,7 @@ fn handle(request: &Value, send_count: u64) -> Value {
             id,
             json!([
                 { "name": "session.read", "supported": true },
+                { "name": "history.read", "supported": true },
                 { "name": "session.watch", "supported": true },
                 { "name": "session.send", "supported": false, "reason": "mock adapter is read-only" },
                 { "name": "tool.observe", "supported": true },
@@ -110,9 +111,19 @@ fn handle(request: &Value, send_count: u64) -> Value {
         "getHistory" => ok(
             id,
             json!({
+                "schema": "harnessport.history.v1",
+                "session_ref": params.get("sessionRef").cloned().unwrap_or(Value::Null),
                 "messages": [
-                    { "role": "user", "text": "искусственное сообщение" },
-                    { "role": "assistant", "text": "искусственный ответ" }
+                    {
+                        "id": "mock-message-1",
+                        "role": "user",
+                        "blocks": [{ "type": "text", "text": "искусственное сообщение" }]
+                    },
+                    {
+                        "id": "mock-message-2",
+                        "role": "assistant",
+                        "blocks": [{ "type": "text", "text": "искусственный ответ" }]
+                    }
                 ],
                 "source": "mock"
             }),

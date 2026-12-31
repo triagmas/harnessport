@@ -2,7 +2,7 @@
 // ленивый спавн dsh после auth, маппинг событий §6.2 и approvals.
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
@@ -12,6 +12,16 @@ import { createUpstream, loadUpstreamKey } from './upstream.mjs'
 import { loadWebToken, webLogin, openMux, webRpc } from './web.mjs'
 import { randomUUID } from 'node:crypto'
 import { env, PROFILE, stateDir } from './env.mjs'
+import { createWatchSession } from './watcher.mjs'
+import {
+  bearerCredential,
+  DEFAULT_WRITE_BODY_LIMIT,
+  DEFAULT_WRITE_BODY_TIMEOUT_MS,
+  isApprovedOrigin,
+  isJsonContentType,
+  readBoundedJson,
+  sameToken,
+} from './security.mjs'
 
 const PORT = Number(env('PORT', 41800))
 const HOST = '127.0.0.1'
@@ -32,6 +42,12 @@ const COOKIE = 'harnessport_token'
 // Старое имя cookie принимаем, чтобы открытые вкладки не разлогинились.
 const LEGACY_COOKIE = 'dsh_wsl_token'
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const positiveInt = (value, fallback) => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback
+}
+const WRITE_BODY_LIMIT = positiveInt(env('WRITE_BODY_LIMIT', DEFAULT_WRITE_BODY_LIMIT), DEFAULT_WRITE_BODY_LIMIT)
+const WRITE_BODY_TIMEOUT_MS = positiveInt(env('WRITE_BODY_TIMEOUT_MS', DEFAULT_WRITE_BODY_TIMEOUT_MS), DEFAULT_WRITE_BODY_TIMEOUT_MS)
 const MODELS = env('MODELS', 'deepseek/deepseek-v4.1-flash')
   .split(',').map(value => value.trim()).filter(Boolean)
 const ASSETS = new Map([
@@ -54,6 +70,50 @@ function authorized(req, res, url) {
     return true
   }
   return same(cookieToken(req), token)
+}
+
+function sendText(res, status, text, headers = {}) {
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers }).end(`${text}\n`)
+}
+
+function sendJson(res, status, value) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    .end(JSON.stringify(value))
+}
+
+/**
+ * Auth для write-маршрутов. Cookie-режим требует точный разрешённый Origin;
+ * query-token для мутаций не принимается. Явный не-cookie CLI-режим —
+ * Authorization: Bearer с тем же loopback-секретом; при наличии Origin он
+ * тоже обязан быть разрешённым.
+ */
+function authorizedWrite(req, res) {
+  const hasAuthorization = req.headers.authorization !== undefined
+  if (hasAuthorization) {
+    const bearer = bearerCredential(req)
+    if (bearer === null || !same(bearer, token)) {
+      sendText(res, 401, 'unauthorized')
+      return false
+    }
+    if (req.headers.origin !== undefined && !isApprovedOrigin(req, ORIGINS)) {
+      sendText(res, 403, 'forbidden')
+      return false
+    }
+  } else {
+    if (!hasValidCookie(req)) {
+      sendText(res, 401, 'unauthorized')
+      return false
+    }
+    if (!isApprovedOrigin(req, ORIGINS)) {
+      sendText(res, 403, 'forbidden')
+      return false
+    }
+  }
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    sendText(res, 403, 'forbidden')
+    return false
+  }
+  return true
 }
 
 function frontendPlugins() {
@@ -109,8 +169,7 @@ chmodSync(tokenPath, 0o600)
 const gatewayKey = randomBytes(32).toString('hex')
 const gatewayAuth = `Bearer ${gatewayKey}`
 
-const same = (a, b) => typeof a === 'string' && typeof b === 'string'
-  && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+const same = sameToken
 
 let currentModel = env('MODEL', MODELS[0])
 let dsh
@@ -311,7 +370,15 @@ function handleNotification(method, params) {
       for (const message of mapped) send(entry.socket, message)
     }
     if (mapped.length === 0 && env('DEBUG') === '1') {
-      log('[event]', params.event.type, JSON.stringify(params.event).slice(0, 400))
+      // Диагностика только структурная и без значений: event может нести
+      // приватный текст/аргументы инструментов.
+      const type = typeof params?.event?.type === 'string' && /^[a-zA-Z0-9._/-]{1,64}$/.test(params.event.type)
+        ? params.event.type
+        : 'unknown'
+      const keys = params?.event && typeof params.event === 'object'
+        ? Object.keys(params.event).filter(key => /^[a-zA-Z0-9._-]{1,64}$/.test(key)).slice(0, 16)
+        : []
+      log('[event]', { type, keys, redacted: true })
     }
     return
   }
@@ -419,44 +486,49 @@ const server = createServer((req, res) => {
     return
   }
   if (req.method === 'POST' && url.pathname === '/api/backend-install') {
-    if (!authorized(req, res, url)) { res.writeHead(401, { 'content-type': 'text/plain' }).end('unauthorized\n'); return }
-    let body = ''
-    req.on('data', chunk => { body += chunk })
-    req.on('end', async () => {
-      let input
-      try { input = JSON.parse(body) } catch { input = null }
+    if (!authorizedWrite(req, res)) return
+    if (!isJsonContentType(req)) { sendText(res, 415, 'нужен application/json'); return }
+    readBoundedJson(req, { limit: WRITE_BODY_LIMIT, timeoutMs: WRITE_BODY_TIMEOUT_MS }).then(async parsed => {
+      if (!parsed.ok) { sendJson(res, parsed.status, { error: parsed.error }); return }
+      const input = parsed.value
       const name = input?.name
       if (typeof name !== 'string' || !/^[@a-z0-9._/-]+$/i.test(name)) {
-        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'name обязателен' }))
+        sendJson(res, 400, { error: 'name обязателен' })
         return
       }
       const plugin = (backendCatalog().plugins ?? []).find(item => item.name === name)
       if (!plugin) {
-        res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'плагина нет в индексе' }))
+        sendJson(res, 404, { error: 'плагина нет в индексе' })
         return
       }
       const source = plugin.versions?.[0]?.source
       const spec = source && source !== 'local' ? source : name
       log('[plugin] install', spec)
-      const result = await installBackendPlugin(spec)
+      let result
+      try {
+        result = await installBackendPlugin(spec)
+      } catch (error) {
+        result = { ok: false, code: -1, output: error.message }
+      }
       log('[plugin] install', result.ok ? 'ok' : `failed code=${result.code}`)
-      res.writeHead(result.ok ? 200 : 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(JSON.stringify(result))
+      sendJson(res, result.ok ? 200 : 502, result)
+    }).catch(error => {
+      if (!res.headersSent) sendJson(res, 500, { error: error.message })
     })
     return
   }
   if (req.method === 'POST' && url.pathname === '/api/prompt') {
-    if (!authorized(req, res, url)) { res.writeHead(401, { 'content-type': 'text/plain' }).end('unauthorized\n'); return }
-    let body = ''
-    req.on('data', chunk => { body += chunk })
-    req.on('end', () => {
-      let input
-      try { input = JSON.parse(body) } catch { input = null }
-      if (!input?.sessionId || typeof input.text !== 'string' || !input.text.trim()) {
-        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'sessionId и text обязательны' }))
+    if (!authorizedWrite(req, res)) return
+    if (!isJsonContentType(req)) { sendText(res, 415, 'нужен application/json'); return }
+    readBoundedJson(req, { limit: WRITE_BODY_LIMIT, timeoutMs: WRITE_BODY_TIMEOUT_MS }).then(parsed => {
+      if (!parsed.ok) { sendJson(res, parsed.status, { error: parsed.error }); return }
+      const input = parsed.value
+      if (typeof input?.sessionId !== 'string' || !input.sessionId
+        || typeof input.text !== 'string' || !input.text.trim()) {
+        sendJson(res, 400, { error: 'sessionId и text обязательны' })
         return
       }
-      webAuth()
+      return webAuth()
         .then(cookie => webRpc(WEB_BASE, cookie, 'session/prompt', {
           args: { request: {
             requestId: randomUUID(), sessionId: input.sessionId, mode: 'queue',
@@ -465,13 +537,14 @@ const server = createServer((req, res) => {
           } },
         }))
         .then(value => {
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ accepted: value?.accepted === true }))
+          sendJson(res, 200, { accepted: value?.accepted === true })
         })
         .catch(error => {
           webCookie = null
-          res.writeHead(502, { 'content-type': 'application/json' }).end(JSON.stringify({ error: error.message }))
+          sendJson(res, 502, { error: error.message })
         })
+    }).catch(error => {
+      if (!res.headersSent) sendJson(res, 500, { error: error.message })
     })
     return
   }
@@ -517,10 +590,16 @@ server.on('upgrade', (req, socket) => {
   }
 
   let closed = false
+  const watch = createWatchSession({
+    webAuth,
+    openMux,
+    webBase: WEB_BASE,
+    send: message => send(socket, message),
+  })
   const close = () => {
-    watcher?.close()
     if (closed) return
     closed = true
+    watch.close()
     clients.delete(self)
     // Пауза: переподключение может прийти раньше, чем закроется старый сокет.
     // Пока ждём подтверждение, dsh не останавливаем — иначе ход умирает.
@@ -539,7 +618,6 @@ server.on('upgrade', (req, socket) => {
     close()
   })
 
-  let watcher = null
   socket.on('data', frames(
     text => {
       let msg
@@ -588,36 +666,7 @@ server.on('upgrade', (req, socket) => {
           },
         )
       } else if (msg.type === 'web_watch' && typeof msg.sessionId === 'string') {
-        watcher?.close()
-        ;(async () => {
-          try {
-            const cookie = await webAuth()
-            const mux = await openMux(WEB_BASE, cookie)
-            // Поток session/follow после завершения хода не закрывается, поэтому
-            // web_end сами не придёт: закрытием считаем turn/end. Флаг сбрасывается
-            // на новом turn/start — иначе второй ход в той же подписке остался бы
-            // без web_end. Если поток закроется сам, дубль для последнего хода
-            // подавляется тем же флагом.
-            let ended = false
-            const endOnce = () => {
-              if (ended) return
-              ended = true
-              send(socket, { type: 'web_end' })
-            }
-            watcher = mux.stream('session/follow', {
-              args: { request: { address: { kind: 'session', sessionId: msg.sessionId }, assistantStream: true } },
-            }, {
-              onItem: frame => {
-                send(socket, { type: 'web_frame', frame })
-                if (frame?.type !== 'event') return
-                if (frame.event?.type === 'turn/start') ended = false
-                else if (frame.event?.type === 'turn/end') endOnce()
-              },
-              onError: error => send(socket, { type: 'error', code: 'WEB_STREAM', message: error.message }),
-              onEnd: endOnce,
-            })
-          } catch (error) { send(socket, { type: 'error', code: 'WEB_STREAM', message: error.message }) }
-        })()
+        watch.start(msg.sessionId)
       } else if (msg.type === 'web_prompt' && typeof msg.sessionId === 'string' && typeof msg.text === 'string') {
         ;(async () => {
           try {

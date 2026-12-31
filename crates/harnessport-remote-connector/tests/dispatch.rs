@@ -87,6 +87,11 @@ fn fixture(name: &str, script: &str, gated: bool) -> Fixture {
     let root = temp_root(name);
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("state dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod state dir");
+    }
     let counter = root.join("counter.log");
     let gate = root.join("gate");
     let adapter = root.join("adapter.py");

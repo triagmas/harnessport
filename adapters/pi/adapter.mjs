@@ -140,21 +140,27 @@ export class PiAdapter {
       return []
     }
     const read = { name: 'session.read', supported: false, reason: 'Pi SDK/каталог недоступен', limits: null }
+    const history = { name: 'history.read', supported: false, reason: 'Pi SDK/каталог недоступен', limits: null }
     const watch = { name: 'session.watch', supported: false, reason: 'Pi SDK/каталог недоступен', limits: null }
     try {
       const source = await this.#ensureSource()
       await source.list()
       read.supported = true
       read.reason = null
+      history.supported = true
+      history.reason = null
+      history.limits = { schema: 'harnessport.history.v1', branches: true, mode: 'file-snapshot' }
       watch.supported = true
       watch.reason = null
       watch.limits = { mode: 'file-snapshot', note: 'bounded read-only JSONL poll, не live bridge', max_events: 1000 }
     } catch (error) {
       read.reason = error.message
+      history.reason = error.message
       watch.reason = error.message
     }
     return [
       read,
+      history,
       watch,
       { name: 'session.send', supported: false, reason: 'read-only: native prompt не поддержан', limits: null },
     ]
@@ -198,6 +204,9 @@ export class PiAdapter {
         cwd: data.info?.cwd ?? null,
         anchor: watchAnchor(data.info),
       }),
+      // Полная корреляция: возвращаем ровно запрошенный SessionRef, а не
+      // пересобранный project_id, который может отличаться от discovery.
+      session_ref: ref,
       source: 'pi',
       transport: 'file',
     }

@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto'
 
 export const ENGINE_ID = 'pi'
+export const HISTORY_SCHEMA = 'harnessport.history.v1'
 
 export function sessionRef({ environmentId, installationId, nativeSessionId, projectId = null }) {
   if (typeof environmentId !== 'string' || environmentId.length === 0) {
@@ -89,13 +90,61 @@ export function normalizeTree(tree) {
 }
 
 export function buildHistory({ entries, tree, leafId, contextMessages, installationId, environmentId, nativeSessionId, cwd }) {
-  const messages = (contextMessages ?? []).flatMap(raw => {
-    const role = raw?.role === 'user' ? 'user' : raw?.role === 'assistant' ? 'assistant' : null
+  const byId = new Map((entries ?? []).filter(entry => typeof entry?.id === 'string').map(entry => [entry.id, entry]))
+  const leaf = leafId ? byId.get(leafId) : entries?.[entries.length - 1]
+  if (leafId && !leaf) {
+    const error = new Error(`Pi leaf ${leafId} не найден`)
+    error.code = 'SESSION_NOT_FOUND'
+    throw error
+  }
+  const path = []
+  const seen = new Set()
+  for (let current = leaf; current; current = current.parentId ? byId.get(current.parentId) : null) {
+    if (seen.has(current.id)) {
+      const error = new Error('Pi session содержит цикл parentId')
+      error.code = 'INCOMPATIBLE_VERSION'
+      throw error
+    }
+    seen.add(current.id)
+    path.push(current)
+  }
+  path.reverse()
+  const source = path.length > 0
+    ? path.filter(entry => entry.type === 'message').map(entry => ({
+        id: entry.id,
+        role: entry.message?.role,
+        content: entry.message?.content,
+        parentId: entry.parentId ?? null,
+        timestamp: entry.timestamp ?? null,
+      }))
+    : (contextMessages ?? []).map(raw => ({
+        id: raw?.id,
+        role: raw?.role,
+        content: raw?.content,
+        parentId: raw?.parentId ?? null,
+        timestamp: raw?.timestamp ?? null,
+      }))
+  const messages = source.flatMap((raw, ordinal) => {
+    if (typeof raw.id !== 'string' || raw.id.length === 0) {
+      const error = new Error('Pi history message без id')
+      error.code = 'INCOMPATIBLE_VERSION'
+      throw error
+    }
+    const role = raw.role === 'user' ? 'user' : raw.role === 'assistant' ? 'assistant' : null
     if (!role) return []
     const text = textFromContent(raw.content)
-    return text.length > 0 ? [{ type: 'message', role, blocks: [{ type: 'text', text }] }] : []
+    if (text.length === 0) return []
+    return [{
+      id: raw.id,
+      parent_id: raw.parentId,
+      ordinal,
+      role,
+      blocks: [{ type: 'text', text }],
+      timestamp: raw.timestamp,
+    }]
   })
   return {
+    schema: HISTORY_SCHEMA,
     session_ref: sessionRef({ environmentId, installationId, nativeSessionId, projectId: cwd ?? null }),
     leaf_id: leafId ?? null,
     entries: (entries ?? []).map(entry => ({

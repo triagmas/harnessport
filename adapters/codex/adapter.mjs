@@ -86,14 +86,17 @@ export class CodexAdapter {
       return []
     }
     const read = { name: 'session.read', supported: false, reason: 'Codex sessions недоступны', limits: null }
+    const history = { name: 'history.read', supported: false, reason: 'Codex sessions недоступны', limits: null }
     const watch = { name: 'session.watch', supported: false, reason: 'Codex sessions недоступны', limits: null }
     try {
       const files = await this.#ensureSource().list()
       read.supported = true; read.reason = null
+      history.supported = true; history.reason = null
+      history.limits = { schema: 'harnessport.history.v1', branches: false, mode: 'file-snapshot' }
       watch.supported = true; watch.reason = null
       watch.limits = { mode: 'file-snapshot', max_events: 1000, sessions: files.length }
-    } catch (error) { read.reason = error.message; watch.reason = error.message }
-    return [read, watch, { name: 'session.send', supported: false, reason: 'read-only: native turn не поддержан', limits: null }]
+    } catch (error) { read.reason = error.message; history.reason = error.message; watch.reason = error.message }
+    return [read, history, watch, { name: 'session.send', supported: false, reason: 'read-only: native turn не поддержан', limits: null }]
   }
 
   async listSessions(params, scope) {
@@ -115,11 +118,15 @@ export class CodexAdapter {
       const data = await this.#ensureSource().history(ref.native_session_id)
       const info = data.info
       const result = {
+        schema: 'harnessport.history.v1',
         ...sessionRef({ environmentId: ref.installation.environment_id, installationId: this.#installationId, nativeSessionId: info.id, projectId: info.cwd || null }),
         session_ref: ref,
+        source: 'codex',
         project_id: info.cwd || null,
         model: data.model, cli_version: data.cli_version, parent_thread_id: data.parent_thread_id,
-        messages: data.messages.map(message => ({ ...message, session_ref: ref, blocks: message.blocks })),
+        messages: data.messages
+          .filter(message => Array.isArray(message.blocks) && message.blocks.length > 0)
+          .map(message => ({ ...message, session_ref: ref, blocks: message.blocks })),
         tree: [],
         branches: [],
         mode: 'read-only-history',
