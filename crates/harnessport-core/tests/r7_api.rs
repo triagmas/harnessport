@@ -1727,8 +1727,10 @@ fn installation_binding(
             None,
             None,
             &[
-                ("R7_FIXTURE_INSTALLATION", &format!("{installation:?}")),
-                ("R7_FIXTURE_SESSION", &format!("{session_id:?}")),
+                // manifest_with_env JSON-кодирует значения extra_env; сюда
+                // передаём сырые строки, иначе в env попадут кавычки.
+                ("R7_FIXTURE_INSTALLATION", installation),
+                ("R7_FIXTURE_SESSION", session_id),
                 ("R7_FIXTURE_LIST_DELAY_MS", &list_delay_ms.to_string()),
             ],
         ),

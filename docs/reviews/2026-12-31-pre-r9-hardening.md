@@ -9,11 +9,13 @@ checks were weakened and no build/test fallback outside F: was used. Logs and
 build artifacts stay outside the repository and are not published.
 
 This document preserves the original pass measured at
-`f261388899681e3e802af9b480da9a0a3c758b53` and its docs-only qualification
-`093d6bbdf02ebacdaa00518577c4583707ab654c`. **Rework #1** is applied on top of
-those preserved commits (no rollback/rewrite); the full-workspace F: and cloud
+`f261388899681e3e802af9b480da9a0a3c758b53`, its docs-only qualification
+`093d6bbdf02ebacdaa00518577c4583707ab654c`, Rework #1 (`9e12eb6`) and its
+docs-only qualification `db78633`. **Rework #2** is applied on top of those
+preserved commits (no rollback/rewrite); full-workspace F: and earlier cloud
 gate counts in the original sections are historical results for `f261388`
-only, not results for the rework head.
+only, not results for the rework heads. The independent Linux gate on
+code-identical `9e12eb6` and the test-only Rework #2 fix are recorded below.
 
 This pass changes no native DSH/Pi/OpenCode/Codex installation, config,
 profile or session, runs no real provider, no real SSH/network target, no
@@ -242,7 +244,7 @@ force-push was performed. Rework adds two files and modifies the DSH
 adapter/transports/tests, R7 fixture/tests, journal documentation comment,
 connector dispatch test and API docs; branch diff vs master is 49 files.
 
-### Rework #1 changes (target-specific Rust runtime pending)
+### Rework #1 changes (local Rust runtime pending; independent gate in Rework #2)
 
 1. **R7 noncanonical history fixture (`r7_api.rs`).**
    `manifest_with_env` now JSON-encodes every extra-env key and value
@@ -316,7 +318,7 @@ connector dispatch test and API docs; branch diff vs master is 49 files.
    `parent_id`/`ordinal` only (not `timestamp`; `timestamp` is not part of the
    canonical schema/projection), matching `history.rs`.
 
-### Rework verification (F:-only, targeted; full workspace not rerun)
+### Rework #1 local verification (F:-only, targeted; full workspace not rerun)
 
 Environment: WSL2 Linux `6.18.58.1-microsoft-standard-WSL2` x86_64, Node
 `v22.23.5`, `rustc/cargo 1.100.1`; F: drvfs; temporary files/TMPDIR under the
@@ -344,10 +346,11 @@ fixture's direct JSON-RPC behavior, not the Rust R7 HTTP route or the four-mode
 history fixture. Target-specific Rust regressions — `r7_api` (27 tests,
 including the four-mode history and mixed DSH route cases) and `dispatch`
 (5 tests, including terminal-save) — were compiled with `--no-run` only and
-produced no runtime pass/fail result locally. They require the mode-enforcing
-Linux gate; until it runs, no rework runtime PASS is claimed.
+produced no runtime pass/fail result locally. They were subsequently executed
+by the independent Linux coordinator gate on code-identical `9e12eb6`; results
+are recorded in Rework #2 below. Local F: remains compile/Node-only.
 
-### Historical and external gate status (not valid as rework-head PASS)
+### Earlier historical and external gate status (f261388; superseded by Rework #2 for 9e12eb6)
 
 - **Original local F: full workspace at exact `f261388`:** 277 passed, 170
   failed, 0 ignored (54 suites); 159 failure blocks directly show F: mode/path
@@ -365,19 +368,89 @@ Linux gate; until it runs, no rework runtime PASS is claimed.
   `terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`,
   and R8a `mount_rejects_runtime_sockets_canonical_dirs_and_aliases` (known
   Unix socket environment, #18 OPEN). Rework #1 directly addresses the first
-  two; the third remains unchanged. The cloud result does not apply to the new
-  rework HEAD: the Linux coordinator must repeat the exact full gate on the new
-  HEAD, including 27 `r7_api`, 5 `dispatch`, the new DSH mixed regression and
-  the four history modes, and resolve any remaining failures.
+  two; the third remains unchanged. That cloud result was the prior baseline
+  for `f261388`; the Linux coordinator later repeated the full gate on
+  code-identical `9e12eb6` (see Rework #2), including 27 `r7_api`, 5 `dispatch`,
+  the DSH mixed regression and the four history modes, and must repeat it again
+  on the final Rework #2 head.
 - **NOT VERIFIED:** real DSH/Pi/OpenCode/Codex runs, native history, real
   SSH/remote/Docker/Podman, Windows/macOS (including native ACL/reparse
   protection), real power-loss durability. No merge/release, no R9, no new
   Issue/PR, no force-push.
 
+## Rework #2 (2026-12-31; test-only fixture fix and independent gate record)
+
+Preserved base: published `db78633a36da528bb1a63c45e62f1b8dfe75bb1f` (docs-only
+descendant of `9e12eb6233cbd3142dbba8e8b62e330b73d0b2d6`; base master
+`35a3529a647f51a14255094de6139376f9818c33`). No reset/rewrite; previous commits
+preserved; no product code changed.
+
+### Independent full Linux gate on exact code `9e12eb6`
+
+Results reported by the independent Linux coordinator (not run locally in this
+rework; local F: remains narrow compile/static only):
+
+- `fmt`/`fetch`/`clippy` workspace all-targets/build bins: rc 0.
+- Rust: 54 suites, **446 passed / 2 failed / 0 ignored**.
+- `r7_api`: **26 passed / 1 failed**. Passed
+  `r7_history_fails_closed_on_noncanonical_documents`,
+  `r7_dsh_mixed_sdk_web_reports_history_unsupported_not_empty_success`, and
+  `terminal_save_failure_returns_error_keeps_unknown_and_never_redispatches`.
+  Failed `r7_discovery_two_installations_in_one_environment_are_distinct` at
+  `r7_api.rs:1764` with `PermissionRequired` `"discovery вернул сессию чужого binding"`.
+- Node: **92/92**; catalog: 6 fixture + 1 real skip; gateway:
+  **7/7 + 4/4 + 40/40**.
+- Actual synthetic web response with contradictory IDs was rejected with
+  preserved foreign identity (`accepted:false`); mixed SDK+web capability was
+  false and returned `UNSUPPORTED`.
+- Archive: 294/294 blobs; OCR 3, 288 generic non-PNG non-NUL with 0 key hits,
+  3 NUL excluded; no real token lookup.
+- Independent re-review (Astra) of the exact delta found no additional product
+  blockers.
+- Second failure: pre-existing R8a `UnixListener` socket EPERM (Issue #18),
+  left unchanged; no bypass.
+
+### Cause and test-only fix
+
+`r7_api.rs:1730-1731` in `installation_binding` passed
+`&format!("{installation:?}")` and `&format!("{session_id:?}")` into
+`manifest_with_env`, which after Rework #1 JSON-encodes every `extra_env` value.
+The values were therefore double-encoded and contained literal quote characters;
+the fixture's discovery session identities did not match the bindings, so the
+existing fail-close rejected them with `PermissionRequired`. Rework #2 passes
+the raw `installation` and `session_id` values, keeping `manifest_with_env` as
+the single JSON-encoding boundary and leaving the fail-close and assertions
+unchanged. Inspection of all other `extra_env` callers found only raw values:
+static history-mode strings, numeric strings/delays, a trace path, and fixture
+list delay; none were pre-quoted. No product code changed.
+
+### Rework #2 local verification (F:-only, narrow; runtime not run locally)
+
+Environment: same WSL2 Linux/Node/rustc stack; F: drvfs; reused existing F:
+target; TMPDIR under F: scratch root; free space 11 GiB; no full F tests, no new
+target, no cleanup, no C: builds/tmp, no runtime/SSH/paid API.
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | clean |
+| `cargo test -p harnessport-core --test r7_api --no-run` | 0 | 27 tests compiled only; runtime NOT RUN locally |
+| `cargo clippy -p harnessport-core --tests -- -D warnings` | 0 | clean |
+
+`r7_api` was not executed locally because F: drvfs does not enforce the 0700
+Core state-dir setup. The Linux coordinator must repeat the exact independent
+full gate on the final Rework #2 head and record actual results; local
+compiled-only checks are not a runtime PASS.
+
 ## Open review items / next step
 
-- PR is ready for owner review only after the Linux coordinator gate above is
-  green (or every remaining failure is explicitly attributed and accepted).
-  Merge, release and R9 each need separate owner approval. Suggested next step:
-  run the Linux coordinator gate on this PR's exact head and attach the mode-
-  enforcing results.
+- Rework #2 is a test-only fix on top of published `db78633`; prior commits are
+  preserved and no product code was changed.
+- The independent Linux gate on `9e12eb6` was 446 passed / 2 failed: the
+  `r7_discovery_two_installations_in_one_environment_are_distinct` fixture
+  double-encoding failure is addressed by Rework #2; the remaining R8a
+  `UnixListener` EPERM failure is the known environment limitation (Issue #18
+  OPEN, not bypassed). The Linux coordinator must repeat the exact independent
+  full gate on the final Rework #2 head and attach the mode-enforcing results.
+- PR is ready for owner review only after that gate is green (or every remaining
+  failure is explicitly attributed and accepted). Merge, release and R9 each
+  need separate owner approval.
