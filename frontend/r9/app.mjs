@@ -4,6 +4,7 @@
 import { createApi } from './api.mjs'
 import {
   applyHistoryResult,
+  canSendTask,
   clearSessionData,
   findEntry,
   loadHistory,
@@ -11,8 +12,10 @@ import {
   makeInitialState,
   normalizeSessionRef,
   redactUiText,
+  scrubLogicalRequests,
   selectSession,
   sessionKey,
+  syncBlockedRequests,
 } from './state.mjs'
 import { createObserver } from './observer.mjs'
 import {
@@ -76,6 +79,7 @@ export function createApp({
 
   function render() {
     renderAll(refs, state, { entry: entryForCurrent(), handlers, onCopy })
+    syncInspectorA11y()
   }
 
   async function onCopy(text) {
@@ -105,11 +109,26 @@ export function createApp({
     submitAbort = null
   }
 
+  // Monotonic auth lifecycle reset: the generation never returns to zero, so a
+  // late response from an older login can never be accepted after re-login.
+  // Private UI is cleared, while scrubbed unresolved-request identity survives
+  // so fail-close and exact Core reconciliation still work on the next login.
+  function resetForAuth({ phase = 'login', loginError = '' } = {}) {
+    const next = makeInitialState()
+    next.authEpoch = (state.authEpoch ?? 0) + 1
+    next.selectionEpoch = (state.selectionEpoch ?? 0) + 1
+    next.theme = state.theme
+    next.density = state.density
+    next.sidebarOpen = state.sidebarOpen
+    next.logicalRequests = scrubLogicalRequests(state.logicalRequests)
+    syncBlockedRequests(next)
+    next.phase = phase
+    next.loginError = loginError
+    Object.assign(state, next)
+  }
+
   function resetForLogout() {
-    const theme = state.theme
-    const density = state.density
-    const sidebarOpen = state.sidebarOpen
-    Object.assign(state, makeInitialState(), { theme, density, sidebarOpen })
+    resetForAuth({ phase: 'login', loginError: '' })
     refs.loginToken.value = ''
   }
 
@@ -120,10 +139,7 @@ export function createApp({
     // Token has already been cleared by api.mjs; no authenticated detach can
     // be sent. Drop polling/state so a stale response cannot repopulate UI.
     observer.abort()
-    Object.assign(state, makeInitialState(), {
-      theme: state.theme,
-      density: state.density,
-      sidebarOpen: state.sidebarOpen,
+    resetForAuth({
       phase: 'login',
       loginError: 'Токен отклонён или сессия истекла. Введите локальный Core token снова.',
     })
@@ -140,14 +156,16 @@ export function createApp({
   async function loadInventoryAndShow({ afterLogin = false, preserveSelection = false } = {}) {
     abortController(inventoryAbort)
     inventoryAbort = new AbortController()
+    const controller = inventoryAbort
     const seq = ++inventorySeq
+    const authEpoch = state.authEpoch
     const previous = preserveSelection ? state.selectedKey : ''
     const previousRef = preserveSelection ? state.selectedRef : null
     state.inventoryLoading = true
     state.networkError = ''
     if (!afterLogin) render()
-    const result = await loadInventory(api, { signal: inventoryAbort.signal })
-    if (!result || seq !== inventorySeq) return false
+    const result = await loadInventory(api, { signal: controller.signal })
+    if (!result || seq !== inventorySeq || state.authEpoch !== authEpoch) return false
     if (result.authRequired) {
       if (state.phase !== 'login') handleUnauthorized()
       return false
@@ -155,9 +173,10 @@ export function createApp({
     const metaSection = result.sections.meta
     if (metaSection?.status !== 'ready') {
       api.clearToken()
-      state.phase = 'login'
-      state.inventoryLoading = false
-      state.loginError = `Не удалось подтвердить токен: ${metaSection?.error?.message || 'Core недоступен'}`
+      resetForAuth({
+        phase: 'login',
+        loginError: `Не удалось подтвердить токен: ${metaSection?.error?.message || 'Core недоступен'}`,
+      })
       render()
       return false
     }
@@ -193,14 +212,16 @@ export function createApp({
     if (!ref || !entry) return
     abortController(historyAbort)
     historyAbort = new AbortController()
+    const controller = historyAbort
     const seq = ++historySeq
     const epoch = state.selectionEpoch
+    const authEpoch = state.authEpoch
     const key = state.selectedKey
     state.history = { status: 'loading', messages: [], reason: '', error: null, truncated: false, source: '', messageCount: 0 }
     render()
-    const result = await loadHistory(api, ref, { signal: historyAbort.signal })
-    if (seq !== historySeq || historyAbort?.signal.aborted) return
-    if (!applyHistoryResult(state, ref, epoch, result)) return
+    const result = await loadHistory(api, ref, { signal: controller.signal })
+    if (seq !== historySeq || controller.signal.aborted || state.authEpoch !== authEpoch) return
+    if (!applyHistoryResult(state, ref, epoch, result, authEpoch)) return
     render()
   }
 
@@ -208,23 +229,26 @@ export function createApp({
     if (!state.selectedRef) return
     abortController(tasksAbort)
     tasksAbort = new AbortController()
+    const controller = tasksAbort
+    const authEpoch = state.authEpoch
     const allowedKeys = new Set(state.inventory.entries.map(entry => entry.key))
     const epoch = state.selectionEpoch
     const key = state.selectedKey
-    const result = await refreshTasks(api, state, { signal: tasksAbort.signal, allowedKeys })
-    if (state.selectionEpoch !== epoch || state.selectedKey !== key) return
-    if (result.ok || result.kind === 'stale' || result.kind === 'aborted') {
-      if (result.ok) render()
-    } else {
-      render()
-    }
+    const result = await refreshTasks(api, state, { signal: controller.signal, allowedKeys })
+    if (state.authEpoch !== authEpoch || state.selectionEpoch !== epoch || state.selectedKey !== key) return
+    if (result.ok) render()
+    else if (result.kind !== 'stale' && result.kind !== 'aborted') render()
   }
 
   async function loadApprovalsForCurrent() {
     if (!state.selectedRef) return
     abortController(approvalsAbort)
     approvalsAbort = new AbortController()
+    const authEpoch = state.authEpoch
+    const epoch = state.selectionEpoch
+    const key = state.selectedKey
     await refreshApprovals(api, state, { signal: approvalsAbort.signal })
+    if (state.authEpoch !== authEpoch || state.selectionEpoch !== epoch || state.selectedKey !== key) return
     render()
   }
 
@@ -232,7 +256,11 @@ export function createApp({
     if (!state.selectedRef) return
     abortController(activityAbort)
     activityAbort = new AbortController()
+    const authEpoch = state.authEpoch
+    const epoch = state.selectionEpoch
+    const key = state.selectedKey
     await refreshActivity(api, state, { signal: activityAbort.signal, timeoutMs: 2000 })
+    if (state.authEpoch !== authEpoch || state.selectionEpoch !== epoch || state.selectedKey !== key) return
     render()
   }
 
@@ -256,9 +284,11 @@ export function createApp({
     abortSelectedWork()
     historySeq += 1
     selectSession(state, normalized)
+    const authEpoch = state.authEpoch
+    const key = state.selectedKey
     render()
     await Promise.all([loadHistoryForCurrent(), loadTasksForCurrent()])
-    if (state.inspectorOpen) ensureTabData()
+    if (state.authEpoch === authEpoch && state.selectedKey === key && state.inspectorOpen) ensureTabData()
   }
 
   function ensureTabData() {
@@ -272,40 +302,151 @@ export function createApp({
   }
 
   async function submit() {
+    // Gate before aborting anything: a double click must never cancel the
+    // first real dispatch, and an ambiguous payload must stay fail-closed.
+    if (state.submitting) {
+      return { ok: false, kind: 'busy', error: { code: 'SUBMITTING', message: 'Запрос уже отправляется' } }
+    }
     const entry = entryForCurrent()
+    const check = canSendTask(state, entry)
+    if (!check.allowed) {
+      render()
+      return { ok: false, kind: 'blocked', error: { code: 'NOT_ALLOWED', message: check.reason } }
+    }
     abortController(submitAbort)
     submitAbort = new AbortController()
+    const controller = submitAbort
+    const authEpoch = state.authEpoch
     const epoch = state.selectionEpoch
     const key = state.selectedKey
-    const result = await submitCurrentTask(api, state, {
+    const pending = submitCurrentTask(api, state, {
       entry,
-      signal: submitAbort.signal,
+      signal: controller.signal,
     })
-    if (state.selectionEpoch !== epoch || state.selectedKey !== key) return result
+    // submitCurrentTask marked the request pending synchronously before its
+    // first network await; show the pending UI before awaiting the response.
+    render()
+    const result = await pending
+    if (state.authEpoch !== authEpoch || state.selectionEpoch !== epoch || state.selectedKey !== key) {
+      return result
+    }
     if (state.draft === '') refs.composerInput.value = ''
     render()
     return result
+  }
+
+  function isNarrow() {
+    try {
+      if (typeof win.matchMedia === 'function') return Boolean(win.matchMedia('(max-width: 900px)').matches)
+    } catch { /* fall back to width */ }
+    return Number(win.innerWidth ?? 9999) <= 900
+  }
+
+  function setAttr(node, name, value) {
+    if (!node) return
+    if (typeof node.setAttribute === 'function') node.setAttribute(name, value)
+    else {
+      node.attributes = node.attributes ?? {}
+      node.attributes[name] = value
+    }
+  }
+
+  function removeAttr(node, name) {
+    if (!node) return
+    if (typeof node.removeAttribute === 'function') node.removeAttribute(name)
+    if (node.attrs) delete node.attrs[name]
+    if (node.attributes) delete node.attributes[name]
+  }
+
+  function syncInspectorA11y() {
+    if (!refs.inspector) return
+    if (state.inspectorOpen && state.phase !== 'login' && isNarrow()) {
+      setAttr(refs.inspector, 'role', 'dialog')
+      setAttr(refs.inspector, 'aria-modal', 'true')
+    } else {
+      removeAttr(refs.inspector, 'role')
+      removeAttr(refs.inspector, 'aria-modal')
+    }
+  }
+
+  function focusInspector() {
+    try {
+      if (typeof refs.inspectorClose?.focus === 'function') refs.inspectorClose.focus()
+      else if (typeof refs.inspector?.focus === 'function') refs.inspector.focus()
+    } catch { /* focus may be unavailable */ }
+  }
+
+  function focusInspectorTrigger() {
+    try {
+      if (typeof refs.headerInspectorButton?.focus === 'function') refs.headerInspectorButton.focus()
+    } catch { /* focus may be unavailable */ }
+  }
+
+  function closeInspector({ restoreFocus = true } = {}) {
+    if (!state.inspectorOpen) return
+    state.inspectorOpen = false
+    render()
+    if (restoreFocus) focusInspectorTrigger()
+  }
+
+  function collectFocusable(node, out = []) {
+    if (!node) return out
+    const tag = String(node.tagName || '').toUpperCase()
+    const hidden = node.hidden === true
+      || node.attributes?.hidden !== undefined
+      || node.attrs?.hidden !== undefined
+    if (hidden) return out
+    if (['BUTTON', 'A', 'INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+      const tabindex = node.attributes?.tabindex ?? node.attrs?.tabindex
+      if (!node.disabled && tabindex !== '-1') out.push(node)
+    }
+    for (const child of node.children ?? []) collectFocusable(child, out)
+    return out
+  }
+
+  function trapInspectorTab(event) {
+    if (!state.inspectorOpen || !isNarrow()) return false
+    const items = collectFocusable(refs.inspector)
+    if (items.length === 0) return false
+    const active = doc.activeElement
+    const index = items.indexOf(active)
+    let nextIndex
+    if (event.shiftKey) nextIndex = index <= 0 ? items.length - 1 : index - 1
+    else nextIndex = index === -1 || index >= items.length - 1 ? 0 : index + 1
+    try { items[nextIndex].focus() } catch { /* ignore */ }
+    return true
   }
 
   const handlers = {
     selectSession: (ref) => { void selectAndLoad(ref) },
     retryHistory: () => { void loadHistoryForCurrent() },
     observerAttach: async () => {
+      const authEpoch = state.authEpoch
+      const key = state.selectedKey
       render()
       const result = await observer.attach(state, state.selectedRef)
+      if (state.authEpoch !== authEpoch || state.selectedKey !== key) return result
       render()
       if (result.ok) {
-        void observer.run(state).then(() => render()).catch(() => render())
+        void observer.run(state).then(() => {
+          if (state.authEpoch === authEpoch && state.selectedKey === key) render()
+        }).catch(() => {
+          if (state.authEpoch === authEpoch && state.selectedKey === key) render()
+        })
       }
       return result
     },
     observerPoll: async () => {
+      const authEpoch = state.authEpoch
+      const key = state.selectedKey
       await observer.pollOnce(state)
-      render()
+      if (state.authEpoch === authEpoch && state.selectedKey === key) render()
     },
     observerDetach: async () => {
+      const authEpoch = state.authEpoch
+      const key = state.selectedKey
       await observer.detach(state)
-      render()
+      if (state.authEpoch === authEpoch && state.selectedKey === key) render()
     },
     refreshEvents: async () => {
       await loadActivityForCurrent()
@@ -338,29 +479,30 @@ export function createApp({
       render()
     },
     'toggle-inspector': () => {
-      state.inspectorOpen = !state.inspectorOpen
+      const opening = !state.inspectorOpen
+      state.inspectorOpen = opening
       render()
-      if (state.inspectorOpen) ensureTabData()
-      else if (observer.current) {
-        // Closing the card keeps observation unless the user explicitly detaches.
+      if (opening) {
+        focusInspector()
+        ensureTabData()
+      } else {
+        focusInspectorTrigger()
       }
     },
     'close-inspector': () => {
-      state.inspectorOpen = false
-      render()
+      closeInspector({ restoreFocus: true })
     },
     'refresh-inventory': () => {
       if (state.inventoryLoading) return
       void loadInventoryAndShow({ preserveSelection: true })
     },
     logout: () => {
-      const handle = observer.current
-      if (handle) {
-        void Promise.resolve(observer.detach(null)).catch(() => {})
-      }
+      // Abort streams/observer and bump the auth generation before releasing
+      // the token; never send a release with a subsequent login's bearer.
       abortController(inventoryAbort)
       inventoryAbort = null
       abortSelectedWork()
+      observer.abort()
       api.clearToken()
       resetForLogout()
       render()
@@ -388,8 +530,9 @@ export function createApp({
       return
     }
     refs.loginToken.value = ''
-    state.loginError = ''
-    state.phase = 'loading'
+    // Successful login starts a fresh monotonic auth generation and clears
+    // private UI; scrubbed unresolved requests survive for fail-close.
+    resetForAuth({ phase: 'loading' })
     render()
     void loadInventoryAndShow({ afterLogin: true })
   })
@@ -401,9 +544,8 @@ export function createApp({
 
   refs.composerInput.addEventListener('input', () => {
     state.draft = refs.composerInput.value
-    if (state.selectedKey && state.blockedRequests[state.selectedKey]) {
-      delete state.blockedRequests[state.selectedKey]
-    }
+    // Never erase unresolved request state on input. The composer stays
+    // fail-closed only for the exact payload while another task is allowed.
     renderComposer(refs, state, entryForCurrent(), handlers)
   })
 
@@ -428,10 +570,14 @@ export function createApp({
       try { refs.search.focus() } catch { /* ignore */ }
       return
     }
+    if (event.key === 'Tab' && state.inspectorOpen && isNarrow()) {
+      if (trapInspectorTab(event)) event.preventDefault()
+      return
+    }
     if (event.key === 'Escape') {
       if (state.inspectorOpen) {
-        state.inspectorOpen = false
-        render()
+        event.preventDefault()
+        closeInspector({ restoreFocus: true })
       } else if (doc.activeElement === refs.search) {
         state.search = ''
         refs.search.value = ''
@@ -440,6 +586,8 @@ export function createApp({
     }
   }
   win.addEventListener('keydown', onKeydown)
+  const onResize = () => { syncInspectorA11y() }
+  if (typeof win.addEventListener === 'function') win.addEventListener('resize', onResize)
 
   // Initial render: login overlay is visible because no token is persisted.
   render()
@@ -454,8 +602,12 @@ export function createApp({
     submit,
     selectAndLoad,
     loadHistoryForCurrent,
+    loadTasksForCurrent,
+    loadApprovalsForCurrent,
+    loadActivityForCurrent,
     destroy() {
       win.removeEventListener('keydown', onKeydown)
+      if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', onResize)
       abortController(inventoryAbort)
       abortSelectedWork()
       observer.abort()

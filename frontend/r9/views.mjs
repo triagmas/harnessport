@@ -2,6 +2,7 @@
 // nodes; no unsafe HTML assignment, no eval, no third-party markup or assets.
 
 import {
+  blockerForDraft,
   canSendTask,
   capabilityFor,
   groupSessions,
@@ -224,10 +225,13 @@ export function createShell(doc) {
   ])
   refs.themeButton = refs.actions['toggle-theme'][0]
   refs.densityButton = refs.actions['toggle-density'][0]
+  refs.headerInspectorButton = headerContext
+  refs.railInspectorButton = refs.actions['toggle-inspector'][refs.actions['toggle-inspector'].length - 1]
 
   refs.inspectorTabs = h(doc, 'div', { class: 'inspector-tabs', attrs: { role: 'tablist', 'aria-label': 'Разделы контекста' } })
   refs.inspectorBody = h(doc, 'div', { class: 'inspector-body' })
   const inspectorClose = actionButton(doc, refs, 'close-inspector', 'close', 'Закрыть контекстную карточку')
+  refs.inspectorClose = inspectorClose
   refs.inspector = h(doc, 'aside', { class: 'inspector', hidden: true, attrs: { 'aria-label': 'Контекстная карточка' } }, [
     h(doc, 'div', { class: 'inspector-head' }, [h(doc, 'div', { class: 'inspector-title', text: 'Контекст' }), inspectorClose]),
     refs.inspectorTabs,
@@ -577,19 +581,22 @@ function taskStatusNode(doc, state) {
 }
 
 function composerAvailability(state, entry) {
-  if (!state.selectedRef) return { allowed: false, reason: 'Сессия не выбрана', canType: false, capability: { supported: false } }
+  if (!state.selectedRef) return { allowed: false, reason: 'Сессия не выбрана', canType: false, capability: { supported: false }, blocker: null }
   if (state.knownDenied[state.selectedKey]) {
-    return { allowed: false, reason: state.knownDenied[state.selectedKey], canType: false, capability: { supported: true } }
+    return { allowed: false, reason: state.knownDenied[state.selectedKey], canType: false, capability: { supported: true }, blocker: null }
   }
   if (state.knownUnsupported[state.selectedKey]) {
-    return { allowed: false, reason: state.knownUnsupported[state.selectedKey], canType: false, capability: { supported: true } }
+    return { allowed: false, reason: state.knownUnsupported[state.selectedKey], canType: false, capability: { supported: true }, blocker: null }
   }
   const capability = capabilityFor(entry, 'session.send')
   if (!capability.supported) {
-    return { allowed: false, reason: capability.reason, canType: false, capability }
+    return { allowed: false, reason: capability.reason, canType: false, capability, blocker: null }
   }
+  // Blocking depends on the exact draft payload, not the whole session: a
+  // different task is allowed while one unresolved payload stays fail-closed.
+  const blocker = blockerForDraft(state, state.selectedRef, state.draft.trim())
   const check = canSendTask(state, entry)
-  return { ...check, canType: true, capability }
+  return { ...check, canType: true, capability, blocker }
 }
 
 export function renderComposer(refs, state, entry, handlers) {
@@ -614,7 +621,8 @@ export function renderComposer(refs, state, entry, handlers) {
   else if (!capability.supported) { permissionText = 'Только чтение: session.send не подтверждён'; permissionClass = 'pill warn' }
   else if (state.knownDenied[state.selectedKey]) { permissionText = 'Отправка запрещена Core'; permissionClass = 'pill error' }
   else if (state.knownUnsupported[state.selectedKey]) { permissionText = 'Отправка не поддерживается'; permissionClass = 'pill warn' }
-  else if (state.blockedRequests[state.selectedKey]) { permissionText = 'Повтор заблокирован'; permissionClass = 'pill warn' }
+  else if (state.submitting) { permissionText = 'Отправка…'; permissionClass = 'pill info' }
+  else if (availability.blocker) { permissionText = 'Повтор заблокирован'; permissionClass = 'pill warn' }
   refs.permissionPill.className = permissionClass
   refs.permissionPill.textContent = permissionText
   refs.modePill.textContent = capability.supported ? 'Явная отправка' : 'Только чтение'
@@ -623,8 +631,7 @@ export function renderComposer(refs, state, entry, handlers) {
   refs.sendButton.title = availability.allowed ? 'Отправить задачу (Ctrl+Enter)' : availability.reason
   refs.sendButton.setAttribute('aria-label', availability.allowed ? 'Отправить задачу' : `Отправка недоступна: ${availability.reason}`)
   let hint = availability.allowed ? 'Ctrl+Enter — отправить' : availability.reason
-  const blocked = state.blockedRequests[state.selectedKey]
-  if (blocked) hint = `${availability.reason}. Измените текст для нового запроса.`
+  if (availability.blocker && availability.canType && !state.submitting) hint = `${availability.reason}. Измените текст для нового запроса.`
   refs.composerHint.textContent = redactUiText(hint, 180)
   const statusNode = taskStatusNode(document, state)
   refs.taskStatus.hidden = !statusNode

@@ -170,6 +170,195 @@ test('refreshEvents is scoped, bounded and parses SSE cursor/events without retr
   assert.equal(fetchImpl.calls.length, before)
 })
 
+test('query IDs are percent-encoded opaque values; path route IDs stay strict and project_id stays out of URLs', async () => {
+  const unicode = '/home/test/Проект one'
+  const windows = 'C:\\Users\\Тест\\Project One'
+  const calls = []
+  const api = createApi({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return response(200, { items: [], events: [], cursor: null })
+    },
+  })
+  assert.equal(api.setToken('synthetic-token-for-test'), true)
+  await api.sessions(unicode)
+  assert.equal(calls.at(-1).url, `/v1/sessions?environment_id=${encodeURIComponent(unicode)}`)
+  assert.ok(!calls.at(-1).url.includes('project_id'))
+  await api.approvals(windows)
+  assert.ok(calls.at(-1).url.includes(`session_id=${encodeURIComponent(windows)}`))
+  await api.refreshEvents({ environmentId: unicode, installationId: windows, sessionId: 'sess / Unicode', limit: 1 })
+  const eventsUrl = calls.at(-1).url
+  assert.ok(eventsUrl.includes(`environment_id=${encodeURIComponent(unicode)}`))
+  assert.ok(eventsUrl.includes(`installation_id=${encodeURIComponent(windows)}`))
+  assert.ok(eventsUrl.includes(`session_id=${encodeURIComponent('sess / Unicode')}`))
+  assert.ok(!eventsUrl.includes('project_id'))
+  for (const call of calls) {
+    assert.ok(!call.url.includes('/home/test/'), 'raw path must not be interpolated into a URL')
+    assert.ok(!call.url.includes('C:\\'), 'raw Windows path must not be interpolated into a URL')
+  }
+  const history = await api.sessionHistory({
+    installation: { environment_id: unicode, engine_id: 'pi', installation_id: windows },
+    native_session_id: 'native / 1',
+    project_id: unicode,
+  })
+  assert.equal(history.ok, true)
+  assert.equal(calls.at(-1).url, '/v1/sessions/history')
+  assert.ok(!calls.at(-1).url.includes('project_id'))
+
+  // Encoded opaque query values are accepted; raw injection/traversal and
+  // percent-encoding in the pathname are rejected.
+  assert.equal(validateRequestPath('GET', `/v1/sessions?environment_id=${encodeURIComponent(unicode)}`), null)
+  assert.equal(validateRequestPath('GET', `/v1/sessions?environment_id=${encodeURIComponent(windows)}`), null)
+  assert.equal(validateRequestPath('GET', `/v1/events?environment_id=${encodeURIComponent(unicode)}&installation_id=inst-a`), null)
+  assert.notEqual(validateRequestPath('GET', `/v1/sessions?environment_id=${unicode}`), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/sessions?environment_id=/home/test'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/sessions?environment_id=a&project_id=b'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/sessions?environment_id=a%2'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/sessions?environment_id=%20%20'), null)
+  // Encoded separators stay inside one opaque query value; raw injection above
+  // already added a second query key and was rejected.
+  assert.equal(validateRequestPath('GET', '/v1/sessions?environment_id=a%26evil%3D1'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/tasks/%2e%2e/secret'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/tasks/abc%2F..%2Fx'), null)
+  assert.notEqual(validateRequestPath('GET', '/v1/tasks/../x'), null)
+  assert.equal(validateRequestPath('GET', '/v1/events?environment_id=en%20v&installation_id=in%2Fst&session_id=s%3A1'), null)
+  assert.equal(validateRequestPath('GET', '/v1/tasks?limit=5'), null)
+})
+
+test('old 401/200 bodies after clearToken or a new token are stale and never clear the new token', async () => {
+  let handled = 0
+  let resolveOld401
+  const old401 = new Promise(resolve => { resolveOld401 = resolve })
+  const calls = []
+  const api = createApi({
+    fetchImpl: (url, init) => {
+      calls.push({ url, init })
+      return old401
+    },
+    onUnauthorized: () => { handled += 1 },
+  })
+  assert.equal(api.authGeneration, 0)
+  assert.equal(api.setToken('synthetic-old-token-1'), true)
+  const generationOld = api.authGeneration
+  const pending = api.request('/v1/health')
+  await Promise.resolve()
+  assert.equal(calls.length, 1)
+  assert.equal(api.setToken('synthetic-new-token-2'), true)
+  assert.ok(api.authGeneration > generationOld)
+  assert.equal(api.hasToken(), true)
+  assert.equal(calls[0].init.signal.aborted, true)
+  resolveOld401(response(401, { code: 'NOT_AUTHENTICATED', message: 'old token rejected' }))
+  const result = await pending
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'stale')
+  assert.equal(api.hasToken(), true)
+  assert.equal(handled, 0)
+
+  // Old successful body after token switch is discarded before parsing.
+  let resolveText
+  const lateTextApi = createApi({
+    fetchImpl: async () => ({
+      ...response(200, {}),
+      text: () => new Promise(resolve => { resolveText = resolve }),
+    }),
+    onUnauthorized: () => { handled += 1 },
+  })
+  assert.equal(lateTextApi.setToken('synthetic-old-token-3'), true)
+  const inFlight = lateTextApi.request('/v1/health')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(lateTextApi.setToken('synthetic-new-token-4'), true)
+  resolveText(JSON.stringify({ ok: true, secret: 'old-private-payload' }))
+  const staleBody = await inFlight
+  assert.equal(staleBody.ok, false)
+  assert.equal(staleBody.kind, 'stale')
+  assert.equal(staleBody.data, undefined)
+  assert.equal(lateTextApi.hasToken(), true)
+  assert.equal(handled, 0)
+
+  // Current 401 invalidates exactly once and aborts other active requests.
+  let abortOther = false
+  let firstResolve
+  let secondSignal = null
+  const authApi = createApi({
+    fetchImpl: (url, init) => {
+      if (url === '/v1/environments') {
+        secondSignal = init.signal
+        return new Promise((resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            abortOther = true
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      }
+      return new Promise(resolve => { firstResolve = resolve })
+    },
+    onUnauthorized: () => { handled += 1 },
+  })
+  assert.equal(authApi.setToken('synthetic-current-token'), true)
+  const first = authApi.request('/v1/health')
+  const second = authApi.request('/v1/environments')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  firstResolve(response(401, { code: 'NOT_AUTHENTICATED', message: 'token expired' }))
+  const firstResult = await first
+  const secondResult = await second
+  assert.equal(firstResult.ok, false)
+  assert.equal(firstResult.status, 401)
+  assert.equal(secondResult.ok, false)
+  assert.equal(abortOther, true)
+  assert.equal(handled, 1)
+  assert.equal(authApi.hasToken(), false)
+  const generationAfter = authApi.authGeneration
+  authApi.clearToken()
+  assert.ok(authApi.authGeneration > generationAfter)
+})
+
+test('clearToken aborts an active fetch and a stale redirect is never followed', async () => {
+  let aborted = false
+  let resolveRedirect
+  const api = createApi({
+    fetchImpl: (url, init) => {
+      if (url === '/v1/health') {
+        return new Promise((resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            aborted = true
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      }
+      return new Promise(resolve => { resolveRedirect = resolve })
+    },
+  })
+  api.setToken('synthetic-token-abort')
+  const pending = api.request('/v1/health')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  api.clearToken()
+  const result = await pending
+  assert.equal(aborted, true)
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'stale')
+
+  const redirectApi = createApi({ fetchImpl: async () => response(302, '') })
+  redirectApi.setToken('synthetic-token-redirect')
+  const redirect = await redirectApi.health()
+  assert.equal(redirect.ok, false)
+  assert.equal(redirect.kind, 'redirect')
+
+  // A redirect that resolves after the token changed belongs to the old auth
+  // generation and must be discarded as stale, never surfaced or followed.
+  let resolveOldRedirect
+  const staleRedirectApi = createApi({
+    fetchImpl: () => new Promise(resolve => { resolveOldRedirect = resolve }),
+  })
+  staleRedirectApi.setToken('synthetic-token-old-redirect')
+  const pendingRedirect = staleRedirectApi.health()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  staleRedirectApi.setToken('synthetic-token-new-redirect')
+  resolveOldRedirect(response(302, 'https://example.invalid/'))
+  const staleRedirect = await pendingRedirect
+  assert.equal(staleRedirect.ok, false)
+  assert.equal(staleRedirect.kind, 'stale')
+})
+
 test('static client source never writes token to storage, URL, cookie or console', () => {
   const source = readFileSync(new URL('../api.mjs', import.meta.url), 'utf8')
   for (const forbidden of ['localStorage', 'sessionStorage', 'document.cookie', 'console.', 'history.pushState', 'location.href', 'innerHTML']) {

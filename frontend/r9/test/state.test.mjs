@@ -14,6 +14,8 @@ import {
   selectSession,
   sessionKey,
 } from '../state.mjs'
+import { normalizeSessions } from '../../../adapters/pi/normalize.mjs'
+import { sessionRef as codexSessionRef } from '../../../adapters/codex/adapter.mjs'
 
 const refA = {
   installation: { environment_id: 'env-a', engine_id: 'dsh', installation_id: 'inst-a' },
@@ -46,15 +48,92 @@ function historyDoc(ref, messages = [{ message_id: 'm1', role: 'user', text: 'q'
 
 test('exact SessionRef identity distinguishes installations sharing a native id', () => {
   assert.deepEqual(normalizeSessionRef(refA), refA)
-  assert.equal(normalizeSessionRef({ ...refA, native_session_id: 'bad/id' }), null)
-  assert.equal(normalizeSessionRef({ ...refA, project_id: '' }), null)
+  // Core accepts non-empty opaque IDs, including path-like values; only
+  // whitespace-only or wrong-typed values are malformed.
+  assert.notEqual(normalizeSessionRef({ ...refA, native_session_id: 'bad/id' }), null)
+  assert.notEqual(normalizeSessionRef({ ...refA, project_id: '/home/test/Проект one' }), null)
+  for (const bad of ['', '   ', 42, {}, []]) {
+    assert.equal(normalizeSessionRef({ ...refA, project_id: bad }), null)
+  }
+  assert.equal(normalizeSessionRef({ ...refA, project_id: '   ' }), null)
+  assert.equal(normalizeSessionRef({ ...refA, native_session_id: ' ' }), null)
+  assert.equal(normalizeSessionRef({ ...refA, native_session_id: 7 }), null)
+  assert.equal(normalizeSessionRef({ ...refA, installation: { ...refA.installation, environment_id: '' } }), null)
   assert.notEqual(sessionKey(refA), sessionKey(refB))
+  assert.notEqual(sessionKey(refA), sessionKey({ ...refA, project_id: 'proj-other' }))
   assert.equal(sameSession(refA, { ...refA }), true)
   assert.equal(sameSession(refA, refB), false)
   const noProject = { ...refA }
   delete noProject.project_id
   assert.equal(normalizeSessionRef(noProject).project_id, undefined)
+  assert.deepEqual(normalizeSessionRef({ ...refA, project_id: null }), normalizeSessionRef(noProject))
   assert.equal(sameSession(noProject, { ...refA, project_id: null }), true)
+})
+
+test('Pi and Codex normalized POSIX/Windows project paths stay selectable and distinct', async () => {
+  const posix = '/home/test/Проект one'
+  const windows = 'C:\\Users\\Тест\\Project One'
+  const pi = normalizeSessions([
+    { id: 'pi-posix', cwd: posix, name: 'Pi POSIX' },
+    { id: 'pi-windows', cwd: windows, name: 'Pi Windows' },
+  ], { environmentId: 'env-a', installationId: 'inst-pi' })
+  assert.equal(pi.length, 2)
+  assert.equal(normalizeSessionRef(pi[0])?.project_id, posix)
+  assert.equal(normalizeSessionRef(pi[1])?.project_id, windows)
+  assert.notEqual(sessionKey(pi[0]), sessionKey(pi[1]))
+
+  const codexPosix = codexSessionRef({
+    environmentId: 'env-a', installationId: 'inst-codex', nativeSessionId: 'same-native', projectId: posix,
+  })
+  const codexWindowsSameNative = codexSessionRef({
+    environmentId: 'env-a', installationId: 'inst-codex', nativeSessionId: 'same-native', projectId: windows,
+  })
+  const codexOtherInstall = codexSessionRef({
+    environmentId: 'env-a', installationId: 'inst-codex-b', nativeSessionId: 'same-native', projectId: posix,
+  })
+  assert.equal(normalizeSessionRef(codexWindowsSameNative)?.project_id, windows)
+  assert.notEqual(sessionKey(codexPosix), sessionKey(codexWindowsSameNative))
+  assert.notEqual(sessionKey(codexPosix), sessionKey(codexOtherInstall))
+  assert.equal(sameSession(codexPosix, codexOtherInstall), false)
+  assert.equal(sameSession(codexPosix, { ...codexPosix, project_id: windows }), false)
+  assert.equal(sameSession(pi[0], codexPosix), false)
+
+  const caps = [{ name: 'session.read', supported: true }, { name: 'session.send', supported: true }]
+  const engines = [
+    { environment_id: 'env-a', engine_id: 'pi', installation_id: 'inst-pi', capabilities: caps, sessions: pi },
+    { environment_id: 'env-a', engine_id: 'codex', installation_id: 'inst-codex', capabilities: caps, sessions: [codexPosix, codexWindowsSameNative] },
+    { environment_id: 'env-a', engine_id: 'codex', installation_id: 'inst-codex-b', capabilities: caps, sessions: [codexOtherInstall] },
+  ]
+  const api = {
+    meta: async () => ok({ protocolVersion: '1', nativeLive: 'NOT_VERIFIED', controller: 'UNSUPPORTED', bridge: 'NOT_INSTALLED' }),
+    environments: async () => ok({ items: [{ id: 'env-a', host_os: 'linux', kind: 'native', locator: 'fixture://a', state: 'online' }] }),
+    runtimes: async () => ok({ runtimes: [], containers: [], origin: 'external', control: 'observe' }),
+    engines: async () => ok({ items: engines, source: 'adapter-detect-listSessions' }),
+    projects: async () => ok({ items: [] }),
+    models: async () => ok({ supported: false, items: [], reason: 'no verified model discovery', status: 'NOT_VERIFIED' }),
+    capabilities: async () => ok({ items: [], r8b: {} }),
+    sessions: async () => ok({ items: [] }),
+  }
+  const inventory = await loadInventory(api)
+  assert.equal(inventory.entries.length, 5)
+  for (const ref of [...pi, codexPosix, codexWindowsSameNative, codexOtherInstall]) {
+    const entry = findEntry(inventory, ref)
+    assert.ok(entry, `entry missing for ${ref.project_id}`)
+    assert.equal(capabilityFor(entry, 'session.send').supported, true)
+  }
+  const state = makeInitialState()
+  state.inventory = inventory
+  selectSession(state, pi[0])
+  assert.equal(state.selectedKey, sessionKey(pi[0]))
+  const grouped = groupSessions(state, inventory)
+  assert.equal(grouped.active.length, 1)
+  assert.equal(grouped.active[0].key, sessionKey(pi[0]))
+  assert.ok(grouped.workspaces.some(group => group.sessions.some(item => item.key === sessionKey(codexOtherInstall))))
+  state.search = 'Тест'
+  const filtered = groupSessions(state, inventory)
+  assert.ok(filtered.workspaces.some(group => group.sessions.some(item => item.key === sessionKey(codexWindowsSameNative))))
+  state.search = ''
+  assert.equal(findEntry(inventory, { ...codexPosix, project_id: '/foreign/path' }), null)
 })
 
 test('switching sessions clears old transcript and rejects stale responses', () => {

@@ -5,6 +5,7 @@ import {
   logicalRequestKey,
   refreshActivity,
   refreshApprovals,
+  refreshSelectedTask,
   refreshTasks,
   submitCurrentTask,
   taskVisibleForRef,
@@ -310,4 +311,190 @@ test('upsertTask deduplicates by task id', () => {
   const list2 = upsertTask(list, updated)
   assert.equal(list2.length, 2)
   assert.equal(list2[0].state, 'completed')
+})
+
+const entryB = {
+  key: sessionKey(refB), ref: refB,
+  capabilities: [{ name: 'session.send', supported: true }],
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('pending is marked before dispatch; same payload stays blocked across switch/unknown while different payload is allowed', async () => {
+  const state = stateWithSession(refA, 'same')
+  state.inventory.entries = [entryA, entryB]
+  const calls = []
+  const ids = ['req-one', 'req-two', 'req-three']
+  const first = deferred()
+  const api = {
+    createTask: (payload) => {
+      calls.push({ ...payload, snapshot: { submitting: state.submitting, selected: state.selectedKey } })
+      if (payload.requestId === 'req-one') return first.promise
+      return Promise.resolve(ok(record({ state: 'completed', requestId: payload.requestId, ref: state.selectedRef, taskId: `task-${payload.requestId}` })))
+    },
+  }
+  const p1 = submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  // Marked before the network await, even before the promise resolves.
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].requestId, 'req-one')
+  assert.equal(calls[0].snapshot.submitting, true)
+  assert.equal(Object.values(state.logicalRequests)[0].status, 'pending')
+  assert.equal(state.submitting, true)
+  const double = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  assert.equal(double.ok, false)
+  assert.equal(calls.length, 1)
+  assert.equal(state.requestId, 'req-one')
+
+  // Switch to B while A is still pending; B can send its own task.
+  selectSession(state, refB)
+  state.draft = 'same'
+  const bResult = await submitCurrentTask(api, state, { entry: entryB, idFactory: () => ids.shift() })
+  assert.equal(bResult.ok, true)
+  assert.equal(calls[1].requestId, 'req-two')
+  assert.equal(calls[1].sessionRef.installation.installation_id, 'inst-b')
+
+  // Old A request resolves with a network error after switch.
+  first.resolve({ ok: false, status: 0, kind: 'network', error: { code: 'NETWORK', message: 'lost' } })
+  const aResult = await p1
+  assert.equal(aResult.ok, false)
+  assert.equal(aResult.kind, 'stale')
+  assert.equal(state.selectedKey, sessionKey(refB))
+
+  selectSession(state, refA)
+  state.draft = 'same'
+  const blocked = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.kind, 'blocked')
+  assert.equal(calls.length, 2)
+  assert.equal(ids.length, 1, 'static request ID must not be consumed or dispatched again')
+
+  // A genuinely different payload is allowed with a new request ID.
+  state.draft = 'different'
+  const allowed = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  assert.equal(allowed.ok, true)
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].requestId, 'req-three')
+  assert.equal(calls[2].text, 'different')
+
+  // Retyping the original unresolved payload is still blocked.
+  state.draft = 'same'
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  const again = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  assert.equal(again.ok, false)
+  assert.equal(calls.length, 3)
+})
+
+test('aborting and retyping keeps the same unresolved payload fail-closed with one dispatch', async () => {
+  const state = stateWithSession(refA, 'hello')
+  const calls = []
+  const api = {
+    createTask: (payload, { signal } = {}) => {
+      calls.push(payload)
+      return new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        }, { once: true })
+      })
+    },
+  }
+  const controller = new AbortController()
+  const pending = submitCurrentTask(api, state, {
+    entry: entryA, signal: controller.signal, idFactory: () => 'req-abort',
+  })
+  assert.equal(calls.length, 1)
+  controller.abort()
+  const aborted = await pending
+  assert.equal(aborted.ok, false)
+  assert.equal(aborted.kind, 'aborted')
+  assert.equal(state.submitting, false)
+  assert.equal(Object.values(state.logicalRequests)[0].status, 'unknown')
+  state.draft = 'hello'
+  const second = await submitCurrentTask(api, state, { entry: entryA, idFactory: () => 'req-new' })
+  assert.equal(second.ok, false)
+  assert.equal(second.kind, 'blocked')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].requestId, 'req-abort')
+})
+
+test('exact task records reconcile only verified terminal states; pending/unknown/foreign keep blocking', async () => {
+  const state = stateWithSession(refA, 'hello')
+  state.inventory.entries = [entryA, entryB]
+  const ids = ['req-one', 'req-two']
+  let resolveSubmit
+  const api = {
+    createTask: () => new Promise(resolve => { resolveSubmit = resolve }),
+    listTasks: async () => ok({ items: [] }),
+    getTask: async () => ok(null),
+  }
+  const pending = submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  resolveSubmit({ ok: false, status: 0, kind: 'network', error: { code: 'NETWORK', message: 'lost' } })
+  await pending
+  selectSession(state, refB)
+  selectSession(state, refA)
+  state.draft = 'hello'
+  assert.equal(canSendTask(state, entryA).allowed, false)
+
+  // Unknown record with exact identity stays unresolved.
+  const unknownApi = {
+    ...api,
+    listTasks: async () => ok({ items: [record({ state: 'unknown', requestId: 'req-one', ref: refA, taskId: 'task-1' })] }),
+  }
+  await refreshTasks(unknownApi, state, { allowedKeys: new Set([sessionKey(refA), sessionKey(refB)]) })
+  assert.equal(canSendTask(state, entryA).allowed, false)
+
+  // Foreign identity with the same request_id does not reconcile.
+  const foreignApi = {
+    ...api,
+    listTasks: async () => ok({ items: [record({ state: 'completed', requestId: 'req-one', ref: refB, taskId: 'task-2' })] }),
+  }
+  await refreshTasks(foreignApi, state, { allowedKeys: new Set([sessionKey(refA), sessionKey(refB)]) })
+  assert.equal(canSendTask(state, entryA).allowed, false)
+
+  // Pending exact task is still not completion.
+  const pendingApi = {
+    ...api,
+    listTasks: async () => ok({ items: [record({ state: 'working', requestId: 'req-one', ref: refA, taskId: 'task-3' })] }),
+  }
+  await refreshTasks(pendingApi, state, { allowedKeys: new Set([sessionKey(refA), sessionKey(refB)]) })
+  assert.equal(canSendTask(state, entryA).allowed, false)
+
+  // Verified terminal exact task resolves the unresolved payload.
+  const terminalRecord = record({ state: 'completed', requestId: 'req-one', ref: refA, taskId: 'task-4' })
+  const terminalApi = {
+    ...api,
+    listTasks: async () => ok({ items: [terminalRecord] }),
+  }
+  const refreshed = await refreshTasks(terminalApi, state, { allowedKeys: new Set([sessionKey(refA), sessionKey(refB)]) })
+  assert.equal(refreshed.ok, true)
+  assert.equal(canSendTask(state, entryA).allowed, true)
+  assert.equal(state.tasks[0].task.task_id, 'task-4')
+  assert.equal(state.selectedTask.task.task_id, 'task-4')
+})
+
+test('refreshSelectedTask reconciles only an exact terminal TaskRecord', async () => {
+  const state = stateWithSession(refA, 'hello')
+  const ids = ['req-one']
+  const api = {
+    createTask: () => Promise.resolve({ ok: false, status: 0, kind: 'network', error: { code: 'NETWORK', message: 'lost' } }),
+    getTask: async () => ok(null),
+  }
+  await submitCurrentTask(api, state, { entry: entryA, idFactory: () => ids.shift() })
+  state.draft = 'hello'
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  const pendingApi = { ...api, getTask: async () => ok(record({ state: 'accepted', requestId: 'req-one', ref: refA, taskId: 'task-1' })) }
+  const pending = await refreshSelectedTask(pendingApi, state, 'task-1')
+  assert.equal(pending.ok, true)
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  const foreignApi = { ...api, getTask: async () => ok(record({ state: 'completed', requestId: 'req-one', ref: refB, taskId: 'task-2' })) }
+  const foreign = await refreshSelectedTask(foreignApi, state, 'task-2')
+  assert.equal(foreign.ok, false)
+  assert.equal(canSendTask(state, entryA).allowed, false)
+  const terminalApi = { ...api, getTask: async () => ok(record({ state: 'failed', requestId: 'req-one', ref: refA, taskId: 'task-3' })) }
+  const terminal = await refreshSelectedTask(terminalApi, state, 'task-3')
+  assert.equal(terminal.ok, true)
+  assert.equal(canSendTask(state, entryA).allowed, true)
 })

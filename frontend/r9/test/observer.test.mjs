@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createObserver } from '../observer.mjs'
+import { createApi } from '../api.mjs'
 import { makeInitialState, selectSession, sessionKey } from '../state.mjs'
 
 const refA = {
@@ -187,4 +188,221 @@ test('bounded polling pauses after maxPolls without claiming closure', async () 
   const extra = await observer.pollOnce(state)
   assert.equal(extra.kind, 'bounded')
   assert.equal(polls, 2)
+})
+
+function jsonResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    type: 'basic',
+    text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+  }
+}
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+test('fetch-level poll receives the combined abort signal and caller abort cancels it', async () => {
+  const state = stateFor(refA)
+  let pollSignal = null
+  let pollRejected = false
+  const calls = []
+  const api = createApi({
+    fetchImpl: (url, init) => {
+      calls.push({ url, init })
+      if (url === '/v1/sessions/attach') {
+        return Promise.resolve(jsonResponse(200, { attachment_id: 'http-att-1', session_ref: refA, mode: 'observe' }))
+      }
+      if (url.includes('/poll')) {
+        pollSignal = init.signal
+        return new Promise((resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            pollRejected = true
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      }
+      return Promise.resolve(jsonResponse(200, { detached: true }))
+    },
+  })
+  assert.equal(api.setToken('synthetic-observer-token'), true)
+  const observer = createObserver({ api })
+  await observer.attach(state, refA)
+  const caller = new AbortController()
+  const pending = observer.pollOnce(state, { signal: caller.signal })
+  await tick()
+  assert.ok(pollSignal instanceof AbortSignal, 'poll fetch must receive a real AbortSignal')
+  assert.equal(pollSignal.aborted, false)
+  caller.abort()
+  const result = await pending
+  assert.equal(pollRejected, true)
+  assert.equal(pollSignal.aborted, true)
+  assert.equal(result.ok, false)
+  assert.equal(result.kind, 'aborted')
+
+  // Handle abort also reaches the fetch signal.
+  let secondSignal = null
+  let resolveSecond
+  const api2 = {
+    attachSession: async (ref) => ok({ attachment_id: 'http-att-2', session_ref: ref }),
+    pollAttachment: async (id, { signal, maxEvents }) => {
+      assert.equal(maxEvents, 20)
+      secondSignal = signal
+      return new Promise(resolve => { resolveSecond = resolve })
+    },
+    detachAttachment: async () => ok({ detached: true }),
+  }
+  const observer2 = createObserver({ api: api2 })
+  const state2 = stateFor(refA)
+  await observer2.attach(state2, refA)
+  const pending2 = observer2.pollOnce(state2)
+  await tick()
+  observer2.abort()
+  assert.equal(secondSignal.aborted, true)
+  resolveSecond(ok({ events: [], closed: false }))
+  const late = await pending2
+  assert.equal(late.kind, 'stale')
+  assert.equal(state2.observer.events.length, 0)
+})
+
+test('late old attach cleanup and old logout never detach with a newer token or overwrite a newer attach', async () => {
+  const state = stateFor(refA)
+  const calls = []
+  let resolveA
+  let resolveB
+  const api = createApi({
+    fetchImpl: (url, init) => {
+      calls.push({ url, init })
+      if (url === '/v1/sessions/attach') {
+        return new Promise(resolve => {
+          if (!resolveA) resolveA = resolve
+          else resolveB = resolve
+        })
+      }
+      if (url.includes('/detach')) return Promise.resolve(jsonResponse(200, { detached: true }))
+      return Promise.resolve(jsonResponse(200, { events: [], closed: false }))
+    },
+  })
+  assert.equal(api.setToken('synthetic-old-token'), true)
+  const observer = createObserver({ api })
+  const first = observer.attach(state, refA)
+  await tick()
+  selectSession(state, refB)
+  const second = observer.attach(state, refB)
+  await tick()
+  resolveB(jsonResponse(200, { attachment_id: 'http-att-B', session_ref: refB, mode: 'observe' }))
+  const bResult = await second
+  assert.equal(bResult.ok, true)
+  assert.equal(observer.current?.attachmentId, 'http-att-B')
+  assert.equal(state.observer.attachmentId, 'http-att-B')
+  resolveA(jsonResponse(200, { attachment_id: 'http-att-A', session_ref: refA, mode: 'observe' }))
+  const aResult = await first
+  assert.equal(aResult.ok, false)
+  assert.equal(aResult.kind, 'stale')
+  assert.equal(observer.current?.attachmentId, 'http-att-B')
+  assert.equal(state.observer.attachmentId, 'http-att-B')
+  const detaches = calls.filter(call => call.url.includes('/detach'))
+  assert.equal(detaches.length, 1)
+  assert.ok(detaches[0].url.includes('/http-att-A/'))
+  assert.ok(!detaches.some(call => call.url.includes('http-att-B')))
+  assert.ok(detaches[0].init.headers.Authorization.includes('synthetic-old-token'))
+
+  // Logout/clearToken then new token while an old attach is pending: the old
+  // response is stale and no release may be sent with the new bearer.
+  const state2 = stateFor(refA)
+  const calls2 = []
+  let resolveOld
+  const api2 = createApi({
+    fetchImpl: (url, init) => {
+      calls2.push({ url, init })
+      if (url === '/v1/sessions/attach') {
+        return new Promise(resolve => { resolveOld = resolve })
+      }
+      return Promise.resolve(jsonResponse(200, { detached: true }))
+    },
+  })
+  assert.equal(api2.setToken('synthetic-old-token-2'), true)
+  const observer2 = createObserver({ api: api2 })
+  const oldAttach = observer2.attach(state2, refA)
+  await tick()
+  // Simulate logout reset: auth epoch bump, token cleared, new login token.
+  state2.authEpoch += 1
+  state2.selectionEpoch += 1
+  api2.clearToken()
+  assert.equal(api2.setToken('synthetic-new-token-3'), true)
+  resolveOld(jsonResponse(200, { attachment_id: 'http-att-old', session_ref: refA, mode: 'observe' }))
+  const oldResult = await oldAttach
+  assert.equal(oldResult.ok, false)
+  assert.equal(oldResult.kind, 'stale')
+  assert.equal(calls2.filter(call => call.url.includes('/detach')).length, 0)
+  assert.equal(observer2.current, null)
+})
+
+test('late poll/foreign cleanup after switch or logout does not clear or overwrite a newer handle', async () => {
+  const state = stateFor(refA)
+  let resolvePoll
+  let resolveDetach
+  const detaches = []
+  const api = {
+    attachSession: async (ref) => ok({
+      attachment_id: ref.native_session_id === 'new-native' ? 'http-att-new' : 'http-att-old',
+      session_ref: ref,
+    }),
+    pollAttachment: () => new Promise(resolve => { resolvePoll = resolve }),
+    detachAttachment: (id) => {
+      detaches.push(id)
+      return new Promise(resolve => { resolveDetach = resolve })
+    },
+  }
+  const observer = createObserver({ api })
+  await observer.attach(state, refA)
+  const pendingPoll = observer.pollOnce(state)
+  // Newer attach replaces the old handle while the old poll is still pending.
+  const refNew = { ...refA, native_session_id: 'new-native' }
+  selectSession(state, refNew)
+  const newAttachPending = observer.attach(state, refNew)
+  await tick()
+  assert.ok(detaches.includes('http-att-old'))
+  resolveDetach(ok({ detached: true }))
+  const newAttach = await newAttachPending
+  assert.equal(newAttach.ok, true)
+  resolvePoll(ok({ events: [{ session_ref: refB, kind: 'foreign' }], closed: false }))
+  const latePoll = await pendingPoll
+  assert.equal(latePoll.ok, false)
+  assert.equal(latePoll.kind, 'stale')
+  assert.equal(observer.current?.attachmentId, 'http-att-new')
+  assert.equal(state.observer.attachmentId, 'http-att-new')
+  assert.ok(!detaches.includes('http-att-new'))
+  assert.ok(detaches.includes('http-att-old'))
+
+  // Foreign event cleanup awaits detach; a newer attach during that await must
+  // not be overwritten by the old error observer.
+  const state2 = stateFor(refA)
+  let foreignPollResolve
+  let detachResolve
+  let pollCount = 0
+  const api2 = {
+    attachSession: async (ref) => ok({
+      attachment_id: pollCount === 0 ? 'http-att-1' : 'http-att-2',
+      session_ref: ref,
+    }),
+    pollAttachment: () => new Promise(resolve => { foreignPollResolve = resolve }),
+    detachAttachment: () => new Promise(resolve => { detachResolve = resolve }),
+  }
+  const observer2 = createObserver({ api: api2 })
+  await observer2.attach(state2, refA)
+  pollCount = 1
+  const foreignPending = observer2.pollOnce(state2)
+  await tick()
+  foreignPollResolve(ok({ events: [{ session_ref: refB, kind: 'foreign' }], closed: false }))
+  await tick()
+  selectSession(state2, refB)
+  // Start newer attach while old foreign detach is still awaiting.
+  const newer = observer2.attach(state2, refB)
+  await tick()
+  detachResolve(ok({ detached: true }))
+  const foreignResult = await foreignPending
+  assert.equal(foreignResult.kind, 'stale')
+  await newer
+  assert.equal(observer2.current?.attachmentId, 'http-att-2')
+  assert.equal(state2.observer.attachmentId, 'http-att-2')
+  assert.notEqual(state2.observer.status, 'error')
 })

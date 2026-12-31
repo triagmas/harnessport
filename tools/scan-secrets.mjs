@@ -27,11 +27,15 @@ for (const file of SECRET_FILES) {
 }
 
 // Демо-токены лежат во временных каталогах: их тоже проверяем, если каталог жив.
-for (const dir of readdirSync('/tmp').filter(name => name.startsWith('dsh-wsl-demo-'))) {
-  const file = join('/tmp', dir, 'state', 'token')
-  if (existsSync(file)) {
-    const value = readFileSync(file, 'utf8').trim()
-    if (value.length >= 8) secrets.push({ file: `demo:${dir}`, value })
+// При явном SCAN_SECRET_FILES используются только заданные файлы (например
+// синтетический токен), без чтения каких-либо других/реальных источников.
+if (!process.env.SCAN_SECRET_FILES) {
+  for (const dir of readdirSync('/tmp').filter(name => name.startsWith('dsh-wsl-demo-'))) {
+    const file = join('/tmp', dir, 'state', 'token')
+    if (existsSync(file)) {
+      const value = readFileSync(file, 'utf8').trim()
+      if (value.length >= 8) secrets.push({ file: `demo:${dir}`, value })
+    }
   }
 }
 

@@ -395,6 +395,10 @@ async function main() {
     await clickSelector('.send-btn')
     check('accepted:false показан как unknown (не success)', await waitFor(`!document.querySelector('.task-status').hidden && document.querySelector('.task-status')?.textContent.includes('Исход неизвестен')`, 15000))
     check('unknown: повтор заблокирован, поле можно исправить', await evaluate(`document.querySelector('#permission-pill')?.textContent.includes('Повтор заблокирован') && document.querySelector('.send-btn').disabled === true && document.querySelector('#composer-input').disabled === false`))
+    await fillComposer('другой текст после unknown')
+    check('unknown: другой текст разрешён без снятия блокировки исходного', await waitFor(`!document.querySelector('.send-btn').disabled && !document.querySelector('#permission-pill')?.textContent.includes('Повтор заблокирован')`))
+    await fillComposer('unknown outcome request')
+    check('unknown: возврат к тому же тексту снова заблокирован', await waitFor(`document.querySelector('.send-btn').disabled === true && document.querySelector('#permission-pill')?.textContent.includes('Повтор заблокирован')`))
     const tasksAfterUnknown = await api(origin, token, 'GET', '/v1/tasks?limit=20')
     const unknownTasks = tasksAfterUnknown.json.items.filter(item => item.task.session_ref.native_session_id === 'ses_unknown')
     check('unknown: задача сохранена один раз', tasksAfterUnknown.status === 200 && unknownTasks.length === 1 && unknownTasks[0].state === 'unknown', `unknown=${unknownTasks.length}`)
@@ -403,8 +407,31 @@ async function main() {
     // Inspector: fixture approvals exact-identity filter.
     await clickRow('ses_audit · dsh-fixture')
     check('возврат на ses_audit', await waitFor(`document.querySelector('.chat-title')?.textContent === 'ses_audit'`))
+    const closedChatWidth = await evaluate(`document.querySelector('.chat-pane').getBoundingClientRect().width`)
     await clickSelector('.chat-header-actions [data-action="toggle-inspector"]')
     check('inspector открыт по запросу', await waitFor(`document.querySelector('.inspector')?.hidden === false`))
+    const desktopGeometry = await evaluate(`(() => {
+      const rect = selector => {
+        const r = document.querySelector(selector).getBoundingClientRect()
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }
+      }
+      const chat = rect('.chat-pane')
+      const transcript = rect('.transcript')
+      const composer = rect('.composer-wrap')
+      const inspector = rect('.inspector')
+      const close = rect('.inspector-head button')
+      return {
+        chat, transcript, composer, inspector, close,
+        innerWidth, innerHeight,
+        chatClientWidth: document.querySelector('.chat-pane').clientWidth,
+        chatScrollWidth: document.querySelector('.chat-pane').scrollWidth,
+        inspectorPosition: getComputedStyle(document.querySelector('.inspector')).position,
+      }
+    })()`)
+    check('desktop: inspector в отдельной колонке и не перекрывает чат', desktopGeometry.inspector.left >= desktopGeometry.chat.right - 1 && desktopGeometry.inspector.right <= desktopGeometry.innerWidth + 1 && desktopGeometry.inspector.height > 200 && desktopGeometry.inspectorPosition === 'relative', JSON.stringify(desktopGeometry))
+    check('desktop: открытие inspector сужает чат и резервирует ширину', desktopGeometry.chat.width < closedChatWidth - 120 && desktopGeometry.chat.width > 250, `closed=${closedChatWidth} open=${desktopGeometry.chat.width}`)
+    check('desktop: transcript/composer не обрезаны и не заходят под inspector', desktopGeometry.transcript.right <= desktopGeometry.chat.right + 1 && desktopGeometry.composer.right <= desktopGeometry.chat.right + 1 && desktopGeometry.transcript.left >= desktopGeometry.chat.left - 1 && desktopGeometry.composer.bottom <= desktopGeometry.innerHeight + 1 && desktopGeometry.chatScrollWidth <= desktopGeometry.chatClientWidth + 1, JSON.stringify({ transcript: desktopGeometry.transcript, composer: desktopGeometry.composer, chat: desktopGeometry.chat, scroll: [desktopGeometry.chatScrollWidth, desktopGeometry.chatClientWidth] }))
+    check('desktop: кнопка закрытия inspector видна внутри карточки', desktopGeometry.close.left >= desktopGeometry.inspector.left && desktopGeometry.close.right <= desktopGeometry.inspector.right + 1 && desktopGeometry.close.top >= desktopGeometry.inspector.top)
     await clickTab('Разрешения и события')
     check('fixture approvals/questions загружены', await waitFor(`document.querySelector('.inspector-body')?.textContent.includes('fixture approval: проверить контракт истории') && document.querySelector('.inspector-body')?.textContent.includes('fixture question: какой объём проверки?')`, 10000))
     check('approvals помечены fixture и native NOT VERIFIED', await evaluate(`document.querySelector('.inspector-body')?.textContent.includes('Native approvals NOT VERIFIED') && document.querySelector('.inspector-body')?.textContent.includes('native_applied: false')`))
@@ -440,7 +467,7 @@ async function main() {
     check('Ctrl+K фокусирует поиск', await waitFor(`document.activeElement === document.querySelector('.search-input')`))
     await evaluate(`document.activeElement.blur()`)
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
-    check('Escape закрывает inspector', await waitFor(`document.querySelector('.inspector')?.hidden === true`))
+    check('Escape закрывает inspector и возвращает фокус на триггер', await waitFor(`document.querySelector('.inspector')?.hidden === true && document.activeElement?.dataset?.action === 'toggle-inspector'`))
     check('тема переключается на light и обратно', await (async () => {
       await clickSelector('[data-action="toggle-theme"]')
       if (!await waitFor(`document.querySelector('.r9-shell')?.dataset.theme === 'light'`)) return false
@@ -464,6 +491,42 @@ async function main() {
       mobileCount: document.querySelectorAll('.mobile-only').length,
     })`)
     check('узкий экран включает мобильную навигацию', (narrow.mobileDisplay === 'inline-grid' || narrow.mobileDisplay === 'grid') && narrow.sidebarPosition === 'absolute', JSON.stringify(narrow))
+    await clickSelector('.chat-header-actions [data-action="toggle-inspector"]')
+    await waitFor(`document.querySelector('.inspector')?.hidden === false`)
+    const mobileGeometry = await evaluate(`(() => {
+      const el = document.querySelector('.inspector')
+      const r = el.getBoundingClientRect()
+      return {
+        left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height,
+        innerWidth, innerHeight,
+        position: getComputedStyle(el).position,
+        role: el.getAttribute('role'),
+        modal: el.getAttribute('aria-modal'),
+        activeIsClose: document.activeElement === el.querySelector('.inspector-head button'),
+        inInspector: el.contains(document.activeElement),
+      }
+    })()`)
+    check('mobile: inspector показан оверлеем в пределах вьюпорта', mobileGeometry.position === 'absolute' && mobileGeometry.left >= 0 && mobileGeometry.right <= mobileGeometry.innerWidth + 1 && mobileGeometry.top >= 0 && mobileGeometry.bottom <= mobileGeometry.innerHeight + 1 && mobileGeometry.width > 200 && mobileGeometry.height > 200, JSON.stringify(mobileGeometry))
+    check('mobile: inspector имеет role=dialog/aria-modal и получает фокус', mobileGeometry.role === 'dialog' && mobileGeometry.modal === 'true' && mobileGeometry.activeIsClose && mobileGeometry.inInspector, JSON.stringify(mobileGeometry))
+    const trapped = await evaluate(`(() => {
+      const inspector = document.querySelector('.inspector')
+      const before = document.activeElement
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+      const after = document.activeElement
+      return { moved: after !== before, inside: inspector.contains(after), tag: after?.tagName ?? '', text: after?.textContent?.slice(0, 30) ?? '' }
+    })()`)
+    check('mobile: Tab удерживается внутри inspector', trapped.moved && trapped.inside, JSON.stringify(trapped))
+    const escaped = await evaluate(`(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      const inspector = document.querySelector('.inspector')
+      return {
+        hidden: inspector.hidden,
+        role: inspector.getAttribute('role'),
+        modal: inspector.getAttribute('aria-modal'),
+        action: document.activeElement?.dataset?.action ?? '',
+      }
+    })()`)
+    check('mobile: Escape закрывает inspector и возвращает фокус на триггер', escaped.hidden === true && escaped.role === null && escaped.modal === null && escaped.action === 'toggle-inspector', JSON.stringify(escaped))
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false })
     check('широкий экран возвращает layout', await waitFor(`getComputedStyle(document.querySelector('.sidebar')).position !== 'absolute'`))
 

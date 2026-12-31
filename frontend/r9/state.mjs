@@ -1,10 +1,20 @@
 // R9 state, exact SessionRef identity, inventory and history loading.
 // No browser storage, no URL parsing and no token handling live here.
 
-const ID = /^[A-Za-z0-9._:-]+$/
+// Core's SessionRef accepts non-empty opaque strings (only whitespace-only is
+// rejected). In particular project_id is a native project path (POSIX/Windows,
+// spaces, Unicode) and must never be forced through a path/token regex or URL.
 const MAX_HISTORY_MESSAGES = 64
 const MAX_MESSAGE_CHARS = 8192
 const MAX_HISTORY_CHARS = 70000
+
+export const UNRESOLVED_REQUEST_STATUSES = new Set([
+  'pending', 'ambiguous', 'unknown', 'disconnected', 'conflict', 'foreign',
+])
+
+export function nonEmptyOpaqueId(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
 
 export function normalizeSessionRef(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
@@ -14,15 +24,15 @@ export function normalizeSessionRef(input) {
   const engine_id = installation.engine_id
   const installation_id = installation.installation_id
   const native_session_id = input.native_session_id
-  const project_id = input.project_id ?? null
+  const rawProject = input.project_id
   for (const value of [environment_id, engine_id, installation_id, native_session_id]) {
-    if (typeof value !== 'string' || !ID.test(value)) return null
+    if (!nonEmptyOpaqueId(value)) return null
   }
-  if (project_id !== null && (typeof project_id !== 'string' || !ID.test(project_id))) return null
+  if (rawProject !== undefined && rawProject !== null && !nonEmptyOpaqueId(rawProject)) return null
   return {
     installation: { environment_id, engine_id, installation_id },
     native_session_id,
-    ...(project_id === null ? {} : { project_id }),
+    ...(rawProject === undefined || rawProject === null ? {} : { project_id: rawProject }),
   }
 }
 
@@ -55,6 +65,91 @@ export function sameSession(left, right) {
   return Boolean(a && b && sessionKey(a) === sessionKey(b))
 }
 
+// Stable synthetic digest so in-memory ambiguity records never need to keep
+// the prompt text itself. It is not used as a security boundary.
+function digestText(text) {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b1
+  let h3 = 0x85ebca6b
+  let h4 = 0xc2b2ae35
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    h1 = Math.imul(h1 ^ code, 0x01000193)
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b)
+    h3 = Math.imul(h3 ^ code, 0xc2b2ae35)
+    h4 = Math.imul(h4 ^ code, 0x27d4eb2f)
+  }
+  const hex = value => (value >>> 0).toString(16).padStart(8, '0')
+  return `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}:${text.length}`
+}
+
+// Logical request identity = exact full SessionRef + exact prompt text. The
+// map key is a digest; no plaintext is retained after logout scrubbing.
+export function logicalRequestKey(ref, text) {
+  const key = sessionKey(ref)
+  if (!key || typeof text !== 'string') return ''
+  return `${key}\n${digestText(text)}`
+}
+
+export function isUnresolvedRequest(record) {
+  return Boolean(record && UNRESOLVED_REQUEST_STATUSES.has(record.status))
+}
+
+export function requestRecord(state, ref, text) {
+  const logical = logicalRequestKey(ref, text)
+  if (!logical) return null
+  return state.logicalRequests?.[logical] ?? null
+}
+
+export function blockerForDraft(state, ref, text) {
+  const record = requestRecord(state, ref, text)
+  if (isUnresolvedRequest(record)) return record
+  const key = sessionKey(ref)
+  const legacy = key ? state.blockedRequests?.[key] : null
+  // Compatibility projection only: synced records carry no plaintext, so only
+  // an explicitly matching legacy record can block its own exact payload.
+  if (legacy && typeof legacy.text === 'string' && legacy.text === text) return legacy
+  return null
+}
+
+export function syncBlockedRequests(state) {
+  const map = {}
+  for (const record of Object.values(state.logicalRequests ?? {})) {
+    if (!isUnresolvedRequest(record)) continue
+    const previous = map[record.sessionKey]
+    if (!previous || (record.updatedSeq ?? 0) > (previous.updatedSeq ?? 0)) {
+      map[record.sessionKey] = {
+        requestId: record.requestId,
+        reason: record.reason || 'исход запроса не подтверждён',
+        status: record.status,
+        updatedSeq: record.updatedSeq ?? 0,
+      }
+    }
+  }
+  state.blockedRequests = map
+}
+
+// Logout clears the private UI, but an unresolved request may still have
+// reached Core. Keep only non-plaintext identity metadata so fail-close and
+// exact-identity reconciliation survive deliberately.
+export function scrubLogicalRequests(records) {
+  const kept = {}
+  for (const [logical, record] of Object.entries(records ?? {})) {
+    if (!isUnresolvedRequest(record) || !record.sessionKey || !record.requestId || !record.ref) continue
+    kept[logical] = {
+      requestId: record.requestId,
+      sessionKey: record.sessionKey,
+      ref: normalizeSessionRef(record.ref),
+      status: 'unknown',
+      reason: 'Исход запроса не подтверждён; требуется сверка с Core',
+      taskId: record.taskId ?? null,
+      task: null,
+      updatedSeq: record.updatedSeq ?? 0,
+    }
+  }
+  return kept
+}
+
 export function makeInitialState() {
   return {
     phase: 'login', // login | loading | ready | error
@@ -78,6 +173,7 @@ export function makeInitialState() {
     selectedRef: null,
     selectedKey: '',
     selectionEpoch: 0,
+    authEpoch: 0,
     history: { status: 'idle', messages: [], reason: '', error: null, truncated: false, source: '', messageCount: 0 },
     tasks: [],
     tasksError: null,
@@ -97,6 +193,11 @@ export function makeInitialState() {
     requestId: '',
     requestKey: '',
     lastSubmit: null,
+    // Per-logical-request ambiguity, independent of current selection.
+    logicalRequests: {},
+    inFlightRequests: {},
+    sessionSubmits: {},
+    requestSeq: 0,
     blockedRequests: {},
     knownDenied: {},
     knownUnsupported: {},
@@ -122,8 +223,8 @@ export function selectSession(state, ref) {
   state.draft = ''
   state.requestId = ''
   state.requestKey = ''
-  state.lastSubmit = null
-  state.submitting = false
+  state.lastSubmit = state.sessionSubmits?.[key] ?? null
+  state.submitting = Boolean(state.inFlightRequests?.[key])
   state.toast = ''
   return key
 }
@@ -148,7 +249,8 @@ export function clearSessionData(state) {
   state.toast = ''
 }
 
-export function applyHistoryResult(state, ref, epoch, result) {
+export function applyHistoryResult(state, ref, epoch, result, authEpoch) {
+  if (authEpoch !== undefined && state.authEpoch !== authEpoch) return false
   if (state.selectionEpoch !== epoch || state.selectedKey !== sessionKey(ref)) return false
   state.history = result
   return true
@@ -294,7 +396,7 @@ function normalizeEngineItems(items) {
     const env = engine.environment_id
     const engineId = engine.engine_id
     const install = engine.installation_id
-    if (![env, engineId, install].every(value => typeof value === 'string' && ID.test(value))) continue
+    if (![env, engineId, install].every(nonEmptyOpaqueId)) continue
     const capabilities = Array.isArray(engine.capabilities) ? engine.capabilities : []
     for (const rawSession of Array.isArray(engine.sessions) ? engine.sessions : []) {
       const ref = normalizeSessionRef(rawSession)
@@ -376,7 +478,7 @@ export async function loadInventory(api, { signal } = {}) {
   const envSection = aggregate('environments', envR, data => data?.items ?? [])
   const envIds = envSection.items
     .map(item => item?.id)
-    .filter(id => typeof id === 'string' && ID.test(id))
+    .filter(nonEmptyOpaqueId)
   const sessionResults = await Promise.all(envIds.map(async envId => [envId, await api.sessions(envId, { signal })]))
   if (signal?.aborted) return null
   const sessionsSection = aggregateSessions(new Map(sessionResults), envIds)
@@ -433,16 +535,21 @@ export function capabilityFor(entry, name) {
 
 export function canSendTask(state, entry) {
   if (!state.selectedRef || !state.selectedKey) return { allowed: false, reason: 'Сессия не выбрана' }
-  if (state.submitting) return { allowed: false, reason: 'Запрос уже отправляется' }
+  if (state.submitting || state.inFlightRequests?.[state.selectedKey]) {
+    return { allowed: false, reason: 'Запрос уже отправляется' }
+  }
   const knownDenied = state.knownDenied[state.selectedKey]
   if (knownDenied) return { allowed: false, reason: knownDenied }
   const unsupported = state.knownUnsupported[state.selectedKey]
   if (unsupported) return { allowed: false, reason: unsupported }
   const send = capabilityFor(entry, 'session.send')
   if (!send.supported) return { allowed: false, reason: send.reason }
-  const blocked = state.blockedRequests[state.selectedKey]
-  if (blocked) return { allowed: false, reason: `Исход запроса неизвестен, повтор не выполняется: ${blocked.reason}` }
-  if (!state.draft.trim()) return { allowed: false, reason: 'Введите текст запроса' }
+  const text = state.draft.trim()
+  const blocker = blockerForDraft(state, state.selectedRef, text)
+  if (blocker) {
+    return { allowed: false, reason: `Исход запроса неизвестен, повтор не выполняется: ${blocker.reason || 'подтверждения нет'}` }
+  }
+  if (!text) return { allowed: false, reason: 'Введите текст запроса' }
   return { allowed: true, reason: '', permissionNote: 'Разрешение session.send проверит Core на сервере' }
 }
 

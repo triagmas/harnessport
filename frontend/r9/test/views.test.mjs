@@ -8,6 +8,7 @@ import {
   renderTranscript,
 } from '../views.mjs'
 import {
+  logicalRequestKey,
   makeInitialState,
   selectSession,
   sessionKey,
@@ -258,6 +259,33 @@ test('composer is read-only without session.send and disabled after denial/unkno
   assert.equal(rendered.refs.composerInput.disabled, true)
   assert.equal(rendered.refs.sendButton.disabled, true)
   assert.match(rendered.refs.composerHint.textContent, /session\.send/)
+})
+
+test('composer blocks only the exact unresolved payload and allows genuinely different text', () => {
+  const { state } = baseState()
+  selectSession(state, refA)
+  const logical = logicalRequestKey(refA, 'hello')
+  state.logicalRequests[logical] = {
+    requestId: 'req-one',
+    sessionKey: sessionKey(refA),
+    ref: refA,
+    status: 'unknown',
+    reason: 'Исход не подтверждён',
+    updatedSeq: 1,
+  }
+  state.blockedRequests = { [sessionKey(refA)]: { requestId: 'req-one', reason: 'Исход не подтверждён', updatedSeq: 1 } }
+  state.draft = 'hello'
+  const blocked = renderFake(state)
+  assert.equal(blocked.refs.composerInput.disabled, false)
+  assert.equal(blocked.refs.sendButton.disabled, true)
+  assert.ok(blocked.refs.permissionPill.textContent.includes('Повтор заблокирован'))
+  assert.match(blocked.refs.composerHint.textContent, /Измените текст/)
+
+  state.draft = 'другая задача'
+  renderAll(blocked.refs, state, { entry: state.inventory.entries[0], handlers: {}, onCopy: async () => true })
+  assert.equal(blocked.refs.sendButton.disabled, false)
+  assert.ok(blocked.refs.permissionPill.textContent.includes('Разрешение проверит Core'))
+  assert.ok(!blocked.refs.permissionPill.textContent.includes('Повтор заблокирован'))
 })
 
 test('console/observer/approval fixture labels and UNSUPPORTED model/cancel are honest', () => {
