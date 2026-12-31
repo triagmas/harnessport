@@ -65,7 +65,7 @@ fn fixture_manifest(dir: &std::path::Path) -> std::path::PathBuf {
           "sdk_api": "1",
           "engine": "dsh",
           "entry": ["node", "wrapper.mjs"],
-          "permissions": ["session.read", "session.watch", "session.send"]
+          "permissions": ["session.read", "history.read", "session.watch", "session.send"]
         }"#,
     )
     .expect("manifest");

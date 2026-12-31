@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1376,10 +1376,30 @@ pub struct R8bState {
 
 impl R8bState {
     pub fn load(directory: &FsPath) -> Result<Self, PortError> {
-        let path = directory.join(STATE_FILE);
+        // Агрегированный state_dir уже проверяется Core StateDir::open; здесь
+        // дополнительно не даём leaf/каталогу быть симлинком/reparse/non-dir
+        // при прямом вызове R8bState/R8bManager.
+        let dir_meta = std::fs::symlink_metadata(directory)
+            .map_err(|error| state_error(format!("state_dir: {error}")))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(state_error(
+                    "state_dir не должен быть reparse point/symlink",
+                ));
+            }
+        }
+        if !dir_meta.file_type().is_dir() {
+            return Err(state_error(
+                "state_dir должен быть каталогом (не symlink/файл)",
+            ));
+        }
         let marker = read_commit_marker(directory)?;
-        let (mut state, state_file_existed) = match std::fs::read(&path) {
-            Ok(bytes) => {
+        let (mut state, state_file_existed) = match read_state_file_optional(directory, STATE_FILE)?
+        {
+            Some(bytes) => {
                 let state = serde_json::from_slice(&bytes).map_err(|error| {
                     PortError::new(
                         ErrorCode::JournalUnavailable,
@@ -1388,19 +1408,13 @@ impl R8bState {
                 })?;
                 (state, true)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            None => (
                 Self {
                     version: R8B_PROTOCOL_VERSION.to_string(),
                     ..Self::default()
                 },
                 false,
             ),
-            Err(error) => {
-                return Err(PortError::new(
-                    ErrorCode::JournalUnavailable,
-                    format!("r8b-state.json: {error}"),
-                ));
-            }
         };
         if state.version != R8B_PROTOCOL_VERSION {
             return Err(PortError::new(
@@ -1494,9 +1508,8 @@ fn commit_marker_path(directory: &FsPath) -> PathBuf {
 }
 
 fn read_commit_marker(directory: &FsPath) -> Result<Option<StateCommitMarker>, PortError> {
-    let path = commit_marker_path(directory);
-    match std::fs::read(&path) {
-        Ok(bytes) => {
+    match read_state_file_optional(directory, COMMIT_MARKER_FILE)? {
+        Some(bytes) => {
             let marker: StateCommitMarker = serde_json::from_slice(&bytes).map_err(|error| {
                 labeled_state_error(COMMIT_MARKER_FILE, format!("повреждён: {error}"))
             })?;
@@ -1508,9 +1521,39 @@ fn read_commit_marker(directory: &FsPath) -> Result<Option<StateCommitMarker>, P
             }
             Ok(Some(marker))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(labeled_state_error(COMMIT_MARKER_FILE, error)),
+        None => Ok(None),
     }
+}
+
+/// Чтение листового state-файла без следования симлинку; Non-regular/symlink
+/// отвергается до чтения. NotFound → None (первый запуск).
+fn read_state_file_optional(directory: &FsPath, name: &str) -> Result<Option<Vec<u8>>, PortError> {
+    let path = directory.join(name);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(labeled_state_error(name, error)),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(labeled_state_error(
+            name,
+            "должен быть обычным файлом (symlink/спецфайл запрещён)",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| labeled_state_error(name, error))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| labeled_state_error(name, error))?;
+    Ok(Some(bytes))
 }
 
 fn write_commit_marker(directory: &FsPath, dispatch_ids: &[String]) -> Result<(), PortError> {
@@ -7144,6 +7187,59 @@ mod tests {
             assert_ne!(current.status, "completed", "second reload point {point}");
             assert!(current.result.is_none(), "second reload point {point}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_load_rejects_symlinked_dir_state_and_marker_without_following() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new("state-symlinks");
+        let real_dir = fixture.root.join("real-state");
+        std::fs::create_dir_all(&real_dir).expect("real state dir");
+        let link_dir = fixture.root.join("link-state");
+        symlink(&real_dir, &link_dir).expect("symlink state dir");
+        let error = R8bState::load(&link_dir).expect_err("symlink state dir");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable, "{error:?}");
+
+        let state_dir = fixture.root.join("state-dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let state = R8bState {
+            version: R8B_PROTOCOL_VERSION.to_string(),
+            ..R8bState::default()
+        };
+        let outside_state = fixture.root.join("outside-state.json");
+        std::fs::write(
+            &outside_state,
+            serde_json::to_vec(&state).expect("state json"),
+        )
+        .expect("outside state");
+        let state_path = state_dir.join(STATE_FILE);
+        symlink(&outside_state, &state_path).expect("symlink state file");
+        let error = R8bState::load(&state_dir).expect_err("symlink state file");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable, "{error:?}");
+        std::fs::remove_file(&state_path).expect("unlink state");
+
+        std::fs::write(&state_path, serde_json::to_vec(&state).expect("state json"))
+            .expect("regular state");
+        let outside_marker = fixture.root.join("outside-marker.json");
+        std::fs::write(
+            &outside_marker,
+            br#"{"version":"r8b-commit/1","dispatches":[]}"#,
+        )
+        .expect("outside marker");
+        let marker_path = state_dir.join(COMMIT_MARKER_FILE);
+        symlink(&outside_marker, &marker_path).expect("symlink marker");
+        let error = R8bState::load(&state_dir).expect_err("symlink marker");
+        assert_eq!(error.code, ErrorCode::JournalUnavailable, "{error:?}");
+        assert_eq!(
+            std::fs::read(&outside_marker).expect("outside marker still"),
+            br#"{"version":"r8b-commit/1","dispatches":[]}"#,
+            "symlink target не должен изменяться"
+        );
+        std::fs::remove_file(&marker_path).expect("unlink marker");
+        let loaded = R8bState::load(&state_dir).expect("regular load");
+        assert_eq!(loaded.version, R8B_PROTOCOL_VERSION);
+        let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
     #[test]

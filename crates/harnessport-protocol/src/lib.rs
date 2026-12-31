@@ -6,6 +6,7 @@
 pub mod capability;
 pub mod errors;
 pub mod events;
+pub mod history;
 pub mod identity;
 pub mod ipc;
 pub mod remote;

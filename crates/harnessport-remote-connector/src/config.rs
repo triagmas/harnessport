@@ -4,6 +4,7 @@ use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::HostOs;
 use harnessport_protocol::remote::R8B_PROTOCOL_VERSION;
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 10_000;
@@ -111,7 +112,18 @@ impl ConnectorConfig {
                 ));
             }
         }
-        let bytes = std::fs::read(path).map_err(|error| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path).map_err(|error| {
+            PortError::new(ErrorCode::EngineError, format!("remote config: {error}"))
+        })?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| {
             PortError::new(ErrorCode::EngineError, format!("remote config: {error}"))
         })?;
         let config: Self = serde_json::from_slice(&bytes)
@@ -160,9 +172,9 @@ impl ConnectorConfig {
             if !ids.insert(adapter.id.clone()) {
                 return Err(PortError::invalid_input("duplicate adapter id"));
             }
-            if !adapter.manifest.is_absolute() || !adapter.manifest.is_file() {
+            if !adapter.manifest.is_absolute() || !regular_file_no_symlink(&adapter.manifest) {
                 return Err(PortError::invalid_input(
-                    "adapter manifest должен быть абсолютным существующим файлом",
+                    "adapter manifest должен быть абсолютным обычным файлом (не symlink)",
                 ));
             }
         }
@@ -171,9 +183,9 @@ impl ConnectorConfig {
             .flatten()
         {
             if let Some(executable) = &runtime.executable {
-                if !executable.is_absolute() || !executable.is_file() {
+                if !executable.is_absolute() || !regular_file_no_symlink(executable) {
                     return Err(PortError::invalid_input(
-                        "runtime executable должен быть абсолютным существующим файлом",
+                        "runtime executable должен быть абсолютным обычным файлом (не symlink)",
                     ));
                 }
             }
@@ -184,6 +196,12 @@ impl ConnectorConfig {
     pub fn adapter(&self, id: &str) -> Option<&AdapterConfig> {
         self.adapters.iter().find(|adapter| adapter.id == id)
     }
+}
+
+fn regular_file_no_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
 }
 
 pub fn validate_token(name: &str, value: &str) -> Result<(), PortError> {
@@ -198,4 +216,87 @@ pub fn validate_token(name: &str, value: &str) -> Result<(), PortError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_for(root: &Path) -> ConnectorConfig {
+        ConnectorConfig {
+            version: R8B_PROTOCOL_VERSION.to_string(),
+            environment_id: "env-a".to_string(),
+            connector_id: "connector-1".to_string(),
+            host_os: HostOs::Linux,
+            state_dir: root.join("state"),
+            adapters: Vec::new(),
+            runtimes: RuntimesConfig::default(),
+            limits: LimitsConfig::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_rejects_symlink_manifest_and_runtime_executable() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "harnessport-config-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let real = root.join("real.json");
+        std::fs::write(&real, b"{}").expect("real");
+        let link = root.join("link.json");
+        symlink(&real, &link).expect("symlink");
+
+        let mut config = config_for(&root);
+        config.adapters.push(AdapterConfig {
+            id: "fake".to_string(),
+            engine_id: "dsh".to_string(),
+            manifest: link.clone(),
+        });
+        let error = config.validate().expect_err("symlink manifest");
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+
+        let mut config = config_for(&root);
+        config.adapters.push(AdapterConfig {
+            id: "fake".to_string(),
+            engine_id: "dsh".to_string(),
+            manifest: real.clone(),
+        });
+        config.runtimes.docker = Some(RuntimeConfig {
+            executable: Some(link.clone()),
+            docker_endpoint: None,
+            podman_socket: None,
+        });
+        let error = config.validate().expect_err("symlink executable");
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+
+        let mut config = config_for(&root);
+        config.adapters.push(AdapterConfig {
+            id: "fake".to_string(),
+            engine_id: "dsh".to_string(),
+            manifest: real.clone(),
+        });
+        config.runtimes.docker = Some(RuntimeConfig {
+            executable: Some(real.clone()),
+            docker_endpoint: None,
+            podman_socket: None,
+        });
+        config.validate().expect("regular files accepted");
+
+        // Config-файл-симлинк отвергается до чтения и до проверки mode.
+        let target_config = root.join("target-config.json");
+        std::fs::write(&target_config, b"{}").expect("target config");
+        let config_link = root.join("config-link.json");
+        symlink(&target_config, &config_link).expect("config symlink");
+        let error = ConnectorConfig::load(&config_link).expect_err("symlink config");
+        assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

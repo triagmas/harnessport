@@ -1,7 +1,7 @@
 // Ядро DSH-адаптера: чистые операции поверх двух транспортов. Адаптер не
 // запускает нативную установку для discovery и не смешивает SDK/web модели.
 
-import { normalizeHistory, normalizeSessions, normalizeWatchFrames } from './normalize.mjs'
+import { HISTORY_SCHEMA, normalizeHistory, normalizeSessions, normalizeWatchFrames } from './normalize.mjs'
 
 export const SDK_API = '1'
 export const PLUGIN_ID = 'harnessport-dsh'
@@ -31,6 +31,45 @@ function requireScope(scope) {
 function scopedKey(parts) {
   // JSON-массив коллизийно-безопасен для непрозрачных id с '/'.
   return JSON.stringify(parts)
+}
+
+function hasOwn(value, key) {
+  return value !== null && typeof value === 'object'
+    && Object.prototype.hasOwnProperty.call(value, key)
+}
+
+function hasMessageId(value) {
+  return hasOwn(value, 'messageId')
+    && typeof value.messageId === 'string' && value.messageId.length > 0
+}
+
+/**
+ * Явное поле ответа upstream: raw имеет приоритет; wrapper-транспорта
+ * использует null только для «поле отсутствовало». Так null в raw остаётся
+ * явным (невалидным) значением, а не молча становится omitted.
+ */
+function explicitField(raw, result, field) {
+  if (hasOwn(raw, field)) return { present: true, value: raw[field] }
+  if (hasOwn(result, field) && result[field] !== null && result[field] !== undefined) {
+    return { present: true, value: result[field] }
+  }
+  return { present: false, value: undefined }
+}
+
+function upstreamAccepted(raw, result) {
+  if (hasOwn(raw, 'accepted')) return raw.accepted === true
+  if (hasOwn(result, 'accepted')) return result.accepted === true
+  return hasMessageId(raw) || hasMessageId(result)
+}
+
+function identityCorrelation(field, expected) {
+  if (!field.present) {
+    return { correlation: 'rpc_envelope', value: expected, mismatch: false }
+  }
+  if (typeof field.value !== 'string' || field.value.length === 0 || field.value !== expected) {
+    return { correlation: 'mismatch', value: field.value, mismatch: true }
+  }
+  return { correlation: 'explicit', value: field.value, mismatch: false }
 }
 
 function requireRef(params, scope, installationId) {
@@ -105,12 +144,32 @@ export class DshAdapter {
   #capabilities() {
     const sdkReady = this.#sdkReady()
     const watchReady = Boolean(this.#web?.watch) || Boolean(sdkReady && this.#sdk?.watch)
+    // Если сконфигурирован web, discovery идёт по web-сессиям: SDK history
+    // хранит только собственные in-memory события процесса и не покрывает
+    // обнаруженные web-сессии. Поэтому engine-level history.read честно
+    // неподдержан для mixed sdk+web; standalone SDK-only история остаётся.
+    const historyReady = Boolean(
+      !this.#web && sdkReady && typeof this.#sdk?.getHistory === 'function',
+    )
+    const historyReason = historyReady
+      ? null
+      : this.#web
+        ? 'DSH web history не поддержана для обнаруженных web-сессий; SDK history — только собственные in-memory события процесса'
+        : 'DSH SDK history недоступна: SDK не готов или не предоставляет getHistory'
     return [
       {
         name: 'session.read',
         supported: Boolean(this.#web),
         reason: this.#web ? null : 'SDK stdio не предоставляет session/list; нужен web transport',
         limits: null,
+      },
+      {
+        name: 'history.read',
+        supported: historyReady,
+        reason: historyReason,
+        limits: historyReady
+          ? { schema: HISTORY_SCHEMA, transport: 'sdk', scope: 'own_process_memory_only' }
+          : null,
       },
       {
         name: 'session.watch',
@@ -166,7 +225,13 @@ export class DshAdapter {
       fail('UNSUPPORTED', `${transportName} не умеет getHistory`)
     }
     const messages = await transport.getHistory(ref)
-    return { messages: normalizeHistory(messages, { transport: transportName }), source: 'dsh' }
+    return {
+      schema: HISTORY_SCHEMA,
+      session_ref: ref,
+      source: 'dsh',
+      transport: transportName,
+      messages: normalizeHistory(messages, { transport: transportName, sessionRef: ref }),
+    }
   }
 
   async watchSession(params = {}, scope = {}) {
@@ -245,11 +310,24 @@ export class DshAdapter {
 
     const promise = (async () => {
       const result = await transport.prompt(ref ?? { native_session_id: sessionId }, params.text, requestId)
+      const raw = result && hasOwn(result, 'raw') ? result.raw : result
+      const sessionField = explicitField(raw, result, 'sessionId')
+      const requestField = explicitField(raw, result, 'requestId')
+      const session = identityCorrelation(sessionField, sessionId)
+      const request = identityCorrelation(requestField, requestId)
+      // Принятие — только явный ack upstream и отсутствие противоречия в
+      // identity/requestId. Явное противоречие не подменяем ожидаемым
+      // значением; omitted identity остаётся RPC-envelope корреляцией, а не
+      // доказанной identity. accepted !== completed: terminal status не
+      // выдумывается, accepted-only остаётся unknown на стороне R7.
+      const accepted = upstreamAccepted(raw, result) && !session.mismatch && !request.mismatch
       return {
-        accepted: true,
-        requestId,
+        accepted,
+        requestId: request.value,
         transport: transportName,
-        sessionId: result?.sessionId ?? sessionId,
+        sessionId: session.value,
+        correlation: { session: session.correlation, request: request.correlation },
+        ...(ref && !session.mismatch ? { session_ref: ref } : {}),
       }
     })()
     const claim = { payload, state: 'pending', promise, value: null }

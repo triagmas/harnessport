@@ -87,6 +87,11 @@ fn fixture(name: &str, script: &str, gated: bool) -> Fixture {
     let root = temp_root(name);
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("state dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod state dir");
+    }
     let counter = root.join("counter.log");
     let gate = root.join("gate");
     let adapter = root.join("adapter.py");
@@ -289,20 +294,38 @@ async fn terminal_save_failure_returns_error_keeps_unknown_and_never_redispatche
     assert_eq!(error.code, ErrorCode::JournalUnavailable);
     assert_eq!(send_count(&fixture.counter), 1);
 
-    // Reopening the corrupt journal must not silently create a new epoch or
-    // overwrite the ambiguous entry.
-    let mut reopened = Connector::load(fixture.config.clone()).expect("load connector");
-    let error = reopened
-        .handle(
-            "initialize",
-            json!({"protocol_version": R8B_PROTOCOL_VERSION}),
-            None,
-        )
+    // Reopening the corrupt journal must fail closed at load: journal.json is
+    // now a directory, so the stronger path validation rejects it before any
+    // connector/epoch/service can be constructed. It must not silently create
+    // a new epoch or overwrite the ambiguous durable claim in the backup.
+    let backup = fixture.state.join("journal.json.corrupt-backup");
+    let load_error = match Connector::load(fixture.config.clone()) {
+        Ok(_) => panic!("directory-backed journal must fail closed at load"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        load_error.code,
+        ErrorCode::JournalUnavailable,
+        "{load_error:?}"
+    );
+    assert!(backup.is_file(), "durable backup must be retained");
+    assert!(
+        std::fs::read_to_string(&backup)
+            .expect("backup readable")
+            .contains(&dispatch_id),
+        "durable backup must retain the claimed dispatch identity"
+    );
+    assert!(
+        fixture.state.join("journal.json").is_dir(),
+        "invalid journal.json path must be retained, not silently replaced"
+    );
+    // A stale in-memory connector still fails closed on duplicate lookup and
+    // never reaches the adapter again.
+    let error = connector
+        .handle("adapter.dispatch", params.clone(), Some(scope()))
         .await
-        .expect_err("corrupt journal must fail closed on initialize");
+        .expect_err("corrupt journal must reject duplicate dispatch after load refusal");
     assert_eq!(error.code, ErrorCode::JournalUnavailable);
-    assert!(fixture.state.join("journal.json.corrupt-backup").exists());
-    assert!(fixture.state.join("journal.json").is_dir());
     assert_eq!(send_count(&fixture.counter), 1);
 
     let _ = std::fs::remove_dir_all(&fixture.root);

@@ -12,7 +12,16 @@ const SESSION = process.env.R7_FIXTURE_SESSION || 'ses_r7'
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
 const LIST_DELAY = Number(process.env.R7_FIXTURE_LIST_DELAY_MS || 0)
 const HISTORY_DELAY = Number(process.env.R7_FIXTURE_HISTORY_DELAY_MS || 0)
+const HISTORY_MODE = process.env.R7_FIXTURE_HISTORY_MODE || 'canonical'
+const HISTORY_COUNT = Number(process.env.R7_FIXTURE_HISTORY_COUNT || 0)
+const HISTORY_TEXT_LEN = Number(process.env.R7_FIXTURE_HISTORY_TEXT_LEN || 0)
+const ACCEPTED_FALSE = process.env.R7_FIXTURE_ACCEPTED_FALSE === '1'
 const COUNTER = process.env.R7_SEND_COUNTER
+const HISTORY_TRACE = process.env.R7_FIXTURE_HISTORY_TRACE || ''
+const trace = label => {
+  if (HISTORY_TRACE) appendFileSync(HISTORY_TRACE, `${label}:${HISTORY_MODE}\n`)
+}
+trace('start')
 let sendCount = 0
 let attachmentCount = 0
 const attachments = new Map()
@@ -33,6 +42,7 @@ rl.on('line', (line) => {
   if (method === 'detect') {
     return respond(id, { result: [
       { name: 'session.read', supported: true, reason: null, limits: null },
+      { name: 'history.read', supported: HISTORY_MODE !== 'unsupported', reason: HISTORY_MODE === 'unsupported' ? 'fixture history disabled' : null, limits: null },
       { name: 'session.send', supported: SEND, reason: SEND ? null : 'fixture send disabled', limits: null },
       { name: 'session.attach', supported: true, reason: null, limits: { modes: ['observe'] } },
       { name: 'session.watch', supported: false, reason: 'fixture uses attach', limits: null },
@@ -44,12 +54,36 @@ rl.on('line', (line) => {
     return respond(id, { result })
   }
   if (method === 'getHistory') {
+    trace('getHistory')
+    if (HISTORY_MODE === 'unsupported') return error(id, 'UNSUPPORTED', 'fixture history disabled')
+    let messages
+    if (HISTORY_COUNT > 0) {
+      messages = Array.from({ length: HISTORY_COUNT }, (_, index) => ({
+        id: `m${index + 1}`,
+        role: index % 2 === 0 ? 'user' : 'assistant',
+        blocks: [{ type: 'text', text: HISTORY_TEXT_LEN > 0 ? String(index + 1).padEnd(HISTORY_TEXT_LEN, 'x') : `history-${index + 1}` }],
+      }))
+    } else {
+      messages = [
+        { id: 'm1', role: 'user', blocks: [{ type: 'text', text: 'fixture question' }] },
+        { id: 'm2', role: 'assistant', blocks: [{ type: 'text', text: 'fixture answer' }] },
+      ]
+    }
     const result = {
+      schema: 'harnessport.history.v1',
       session_ref: sessionRef(), source: 'r7-fixture',
-      messages: [
+      messages,
+    }
+    if (HISTORY_MODE === 'legacy') {
+      delete result.schema
+      result.messages = [
         { id: 'm1', role: 'user', text: 'fixture question' },
         { id: 'm2', role: 'assistant', text: 'fixture answer' },
-      ],
+      ]
+    } else if (HISTORY_MODE === 'foreign') {
+      result.session_ref = { ...sessionRef(), native_session_id: 'ses_foreign' }
+    } else if (HISTORY_MODE === 'malformed') {
+      result.messages = [{ id: 'm1', role: 'user' }]
     }
     if (HISTORY_DELAY > 0) return setTimeout(() => respond(id, { result }), HISTORY_DELAY)
     return respond(id, { result })
@@ -61,7 +95,7 @@ rl.on('line', (line) => {
     }
     sendCount += 1
     if (COUNTER) appendFileSync(COUNTER, 'send\n')
-    const result = { accepted: true, requestId: params?.requestId ?? null, sendCount }
+    const result = { accepted: !ACCEPTED_FALSE, requestId: params?.requestId ?? null, sendCount }
     if (BAD_SESSION !== 'missing') {
       result.session_ref = { ...sessionRef(), native_session_id: BAD_SESSION === 'foreign' ? 'ses_foreign' : sessionRef().native_session_id }
     }

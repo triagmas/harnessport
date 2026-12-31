@@ -20,7 +20,7 @@ function fakes({ sdkList = false } = {}) {
     async getHistory() { return [{ role: 'assistant', text: 'sdk history' }] },
     async prompt(target, text, requestId) {
       calls.prompts.push({ ref: target, text, requestId })
-      return { sessionId: target?.native_session_id ?? 'sdk-1' }
+      return { sessionId: target?.native_session_id ?? 'sdk-1', accepted: true }
     },
     async stop() {},
   }
@@ -32,7 +32,7 @@ function fakes({ sdkList = false } = {}) {
     async getHistory() { throw Object.assign(new Error('web history'), { code: 'UNSUPPORTED' }) },
     async prompt(target, text, requestId) {
       calls.prompts.push({ ref: target, text, requestId })
-      return { sessionId: target?.native_session_id }
+      return { sessionId: target?.native_session_id, accepted: true }
     },
     async watch() { return [] },
     async close() {},
@@ -116,7 +116,7 @@ test('concurrent same scoped requestId sends one prompt', async () => {
   sdk.prompt = async (target, text, requestId) => {
     calls.prompts.push({ target, text, requestId })
     await gate
-    return { sessionId: target.native_session_id }
+    return { sessionId: target.native_session_id, accepted: true }
   }
   const adapter = createAdapter({ sdk })
   const sessionRef = ref()
@@ -265,7 +265,7 @@ test('proven pre-send rejection is recoverable', async () => {
       error.beforeSend = true
       throw error
     }
-    return { sessionId: target.native_session_id }
+    return { sessionId: target.native_session_id, accepted: true }
   }
   const adapter = createAdapter({ sdk })
   const sessionRef = ref()
@@ -273,4 +273,74 @@ test('proven pre-send rejection is recoverable', async () => {
   const result = await adapter.sendMessage({ text: 'hi', requestId: 'pre', sessionRef }, scope)
   assert.equal(result.accepted, true)
   assert.equal(calls.prompts.length, 2)
+})
+
+test('accepted is derived from upstream and mismatched session is not accepted', async () => {
+  const { sdk, calls } = fakes()
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    return { sessionId: target.native_session_id, accepted: true, raw: { accepted: false } }
+  }
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  const rejected = await adapter.sendMessage({ text: 'hi', requestId: 'false', sessionRef }, scope)
+  assert.equal(rejected.accepted, false)
+  assert.deepEqual(rejected.session_ref, sessionRef)
+
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    return { sessionId: target.native_session_id, accepted: true, raw: { accepted: true } }
+  }
+  const accepted = await adapter.sendMessage({ text: 'hi', requestId: 'true', sessionRef }, scope)
+  assert.equal(accepted.accepted, true)
+  assert.deepEqual(accepted.session_ref, sessionRef)
+
+  sdk.prompt = async (target, text, requestId) => {
+    calls.prompts.push({ target, text, requestId })
+    return { sessionId: 'other-session', accepted: true, raw: { accepted: true } }
+  }
+  const foreign = await adapter.sendMessage({ text: 'hi', requestId: 'foreign-session', sessionRef }, scope)
+  assert.equal(foreign.accepted, false)
+  assert.equal(calls.prompts.length, 3)
+})
+
+test('history.read capability is separate from list and web history is typed UNSUPPORTED', async () => {
+  const { sdk, web } = fakes()
+  const sdkOnly = createAdapter({ sdk })
+  const sdkHistory = sdkOnly.detect().find(cap => cap.name === 'history.read')
+  assert.equal(sdkHistory.supported, true)
+  assert.equal(sdkHistory.limits.scope, 'own_process_memory_only')
+  const webOnly = createAdapter({ web })
+  const webHistory = webOnly.detect().find(cap => cap.name === 'history.read')
+  assert.equal(webHistory.supported, false)
+  assert.match(webHistory.reason, /web history/)
+  await assert.rejects(
+    () => webOnly.getHistory({ sessionRef: ref('web-1'), transport: 'web' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+})
+
+test('SDK history is normalized to versioned blocks with full session_ref', async () => {
+  const { sdk } = fakes()
+  sdk.getHistory = async () => [{ role: 'assistant', text: 'sdk history' }]
+  const adapter = createAdapter({ sdk })
+  const sessionRef = ref()
+  const result = await adapter.getHistory({ sessionRef }, scope)
+  assert.equal(result.schema, 'harnessport.history.v1')
+  assert.deepEqual(result.session_ref, sessionRef)
+  assert.equal(result.messages.length, 1)
+  assert.equal(result.messages[0].role, 'assistant')
+  assert.deepEqual(result.messages[0].blocks, [{ type: 'text', text: 'sdk history' }])
+  assert.ok(result.messages[0].id)
+
+  sdk.getHistory = async () => [{ role: 'assistant', blocks: [] }]
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef }, scope),
+    error => error.code === 'INCOMPATIBLE_VERSION',
+  )
+  sdk.getHistory = async () => 'not-an-array'
+  await assert.rejects(
+    () => adapter.getHistory({ sessionRef }, scope),
+    error => error.code === 'INCOMPATIBLE_VERSION',
+  )
 })

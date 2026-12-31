@@ -83,7 +83,7 @@ fn start_daemon_in(dir: PathBuf, delay_send: bool) -> Option<Daemon> {
             "id": "r7-fixture", "kind": "engine-adapter", "version": "0.1.0",
             "sdk_api": "1", "engine": "r7-fixture",
             "entry": ["node", entry_script.display().to_string()],
-            "permissions": ["session.read", "session.send"]
+            "permissions": ["session.read", "history.read", "session.send"]
         })
         .to_string(),
     )

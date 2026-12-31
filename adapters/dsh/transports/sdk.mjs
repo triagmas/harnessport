@@ -70,6 +70,7 @@ export function validateSdkBin(bin, platform = process.platform) {
 export class DshSdkTransport {
   #process = null
   #history = []
+  #historySeq = 0
   #model
 
   constructor({ bin = 'dsh', binArgs = [], profile = 'harnessport', cwd = process.cwd(), gatewayKey = 'adapter', model = null } = {}) {
@@ -121,11 +122,15 @@ export class DshSdkTransport {
       model: this.#model ?? undefined,
     })
     process.onNotification((method, params) => {
+      const sessionId = typeof params?.sessionId === 'string' && params.sessionId.length > 0
+        ? params.sessionId
+        : null
+      if (!sessionId) return
       const text = params?.text ?? params?.content?.[0]?.text
+      // В transcript попадает только реальный текст; прочие metadata-события
+      // не сериализуются в историю под видом сообщения ассистента.
       if (typeof text === 'string' && text.length > 0) {
-        this.#history.push({ sessionId: params?.sessionId ?? null, role: 'assistant', text })
-      } else if (method === 'session/event' && params?.sessionId) {
-        this.#history.push({ sessionId: params.sessionId, role: 'assistant', text: JSON.stringify(params) })
+        this.#remember(sessionId, 'assistant', text)
       }
     })
     try {
@@ -144,6 +149,19 @@ export class DshSdkTransport {
     throw new AdapterError('UNSUPPORTED', 'SDK stdio не предоставляет session/list')
   }
 
+  #remember(sessionId, role, text) {
+    this.#historySeq += 1
+    this.#history.push({
+      sessionId,
+      message: {
+        id: `${sessionId}:own:${this.#historySeq}`,
+        ordinal: this.#historySeq - 1,
+        role,
+        blocks: [{ type: 'text', text }],
+      },
+    })
+  }
+
   async prompt(ref, text) {
     const process = await this.ensure()
     if (ref?.native_session_id) {
@@ -154,20 +172,55 @@ export class DshSdkTransport {
         throw error
       }
     }
-    const result = await process.prompt(ref?.native_session_id, text)
-    return { sessionId: result?.sessionId ?? ref?.native_session_id ?? null, raw: result }
+    const sessionId = ref?.native_session_id ?? null
+    if (sessionId && typeof text === 'string' && text.length > 0) {
+      this.#remember(sessionId, 'user', text)
+    }
+    let result
+    try {
+      result = await process.prompt(sessionId, text)
+    } catch (error) {
+      if (error?.beforeSend === true && sessionId) {
+        const last = this.#history[this.#history.length - 1]
+        if (last?.sessionId === sessionId && last.message.role === 'user') this.#history.pop()
+      }
+      throw error
+    }
+    const upstream = result && typeof result === 'object' ? result : {}
+    const has = key => Object.prototype.hasOwnProperty.call(upstream, key)
+    // Никакого fallback на запрошенную identity: отсутствующее поле остаётся
+    // null и отличается от явного подтверждения. Документированный ответ
+    // native SDK — {messageId}; {accepted:true} также допустимый ack.
+    const accepted = upstream.accepted === true
+      || (upstream.accepted === undefined
+        && typeof upstream.messageId === 'string' && upstream.messageId.length > 0)
+    return {
+      sessionId: has('sessionId') ? upstream.sessionId : null,
+      requestId: has('requestId') ? upstream.requestId : null,
+      accepted,
+      correlation: 'rpc_envelope',
+      raw: result,
+    }
   }
 
   async getHistory(ref) {
-    return this.#history.filter(message => !ref || message.sessionId === ref.native_session_id)
+    return this.#history
+      .filter(entry => !ref || entry.sessionId === ref.native_session_id)
+      .map(entry => entry.message)
   }
 
   async watch(ref, { maxEvents = 100 } = {}) {
     // Bounded snapshot уже полученных notifications; live replay SDK не даёт.
     return this.#history
-      .filter(message => !ref || message.sessionId === ref.native_session_id)
+      .filter(entry => !ref || entry.sessionId === ref.native_session_id)
       .slice(-maxEvents)
-      .map(message => ({ event: { type: 'message', role: message.role, text: message.text } }))
+      .map(entry => ({
+        event: {
+          type: 'message',
+          role: entry.message.role,
+          text: entry.message.blocks.filter(block => block.type === 'text').map(block => block.text).join('\n'),
+        },
+      }))
   }
 
   async stop() {

@@ -76,7 +76,22 @@ export class DshWebTransport {
         },
       },
     })
-    return { sessionId: ref?.native_session_id ?? null, raw: result }
+    const upstream = result && typeof result === 'object' ? result : {}
+    const has = key => Object.prototype.hasOwnProperty.call(upstream, key)
+    // Не подменяем identity запроса ожидаемыми значениями: явные поля
+    // upstream передаются как есть (или null при отсутствии), а принятие —
+    // только по явному сигналу upstream. Документированный ответ web —
+    // {accepted:true}; SDK — {messageId}; оба остаются accepted-only ack.
+    const accepted = upstream.accepted === true
+      || (upstream.accepted === undefined
+        && typeof upstream.messageId === 'string' && upstream.messageId.length > 0)
+    return {
+      sessionId: has('sessionId') ? upstream.sessionId : null,
+      requestId: has('requestId') ? upstream.requestId : null,
+      accepted,
+      correlation: 'rpc_envelope',
+      raw: result,
+    }
   }
 
   async getHistory() {

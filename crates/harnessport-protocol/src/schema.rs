@@ -114,6 +114,50 @@ pub fn schemas() -> BTreeMap<&'static str, Value> {
         }
     }]);
     result.insert("plugin-manifest", manifest);
+    result.insert(
+        "history",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "HistoryDocument",
+            "description": "Versioned normalized adapter history. Core validates the full document and only then projects bounded text.",
+            "type": "object",
+            "required": ["schema", "session_ref", "source", "messages"],
+            "properties": {
+                "schema": { "const": crate::history::HISTORY_SCHEMA },
+                "session_ref": { "$ref": "session-ref.json" },
+                "source": { "type": "string", "minLength": 1 },
+                "messages": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "role", "blocks"],
+                        "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "role": { "enum": ["user", "assistant"] },
+                            "parent_id": { "type": ["string", "null"] },
+                            "ordinal": { "type": ["integer", "null"], "minimum": 0 },
+                            "blocks": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "required": ["type"],
+                                    "properties": {
+                                        "type": { "type": "string", "minLength": 1 },
+                                        "text": { "type": "string", "minLength": 1 }
+                                    },
+                                    "allOf": [{
+                                        "if": { "properties": { "type": { "const": "text" } }, "required": ["type"] },
+                                        "then": { "required": ["text"] }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
     result
 }
 

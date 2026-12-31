@@ -13,7 +13,7 @@ rl.on('line', line => {
   const reply = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: value }) + '\\n')
   if (request.method === 'initialize') reply({ sessionId: 'native-1', model: 'test' })
   else if (request.method === 'session/resume') reply({ resumed: true })
-  else if (request.method === 'session/prompt') { reply({ sessionId: 'native-1' }); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: 'native-1', text: 'reply' } }) + '\\n') }
+  else if (request.method === 'session/prompt') { reply({ sessionId: 'native-1', accepted: true }); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: 'native-1', text: 'reply' } }) + '\\n') }
   else reply({})
 })
 `

@@ -27,7 +27,7 @@ fn mock_manifest() -> PluginManifest {
         sdk_api: "1".to_string(),
         engine: Some("mock".to_string()),
         entry: vec![env!("CARGO_BIN_EXE_harnessport-mock-adapter").to_string()],
-        permissions: vec!["session.read".to_string()],
+        permissions: vec!["session.read".to_string(), "history.read".to_string()],
     }
 }
 
@@ -100,9 +100,10 @@ async fn mock_adapter_lists_sessions_and_history() {
         .await
         .expect("старт")
         .with_policy(
-            harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
-                "session.read",
-            )]),
+            harnessport_protocol::capability::CapabilitySet::from([
+                Capability::supported("session.read"),
+                Capability::supported("history.read"),
+            ]),
             grants,
         );
     let sessions = adapter
@@ -907,9 +908,10 @@ async fn raw_call_cannot_bypass_history_permissions() {
         .expect("старт");
     let session = session_for("mock");
     let mut adapter = adapter.with_policy(
-        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
-            "session.read",
-        )]),
+        harnessport_protocol::capability::CapabilitySet::from([
+            Capability::supported("session.read"),
+            Capability::supported("history.read"),
+        ]),
         harnessport_core::grants::GrantStore::new(),
     );
     let history = adapter
@@ -1131,9 +1133,10 @@ async fn history_of_another_engine_is_rejected() {
         project_id: None,
     };
     let mut adapter = adapter.with_policy(
-        harnessport_protocol::capability::CapabilitySet::from([Capability::supported(
-            "session.read",
-        )]),
+        harnessport_protocol::capability::CapabilitySet::from([
+            Capability::supported("session.read"),
+            Capability::supported("history.read"),
+        ]),
         harnessport_core::grants::GrantStore::new(),
     );
     let error = adapter
