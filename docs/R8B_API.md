@@ -1,11 +1,17 @@
 # R8b — remote hosts API
 
-Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Base `f89234ae4f71acab9af00f1daa000ec77da833a6`. This document describes
-the additive API implemented in this branch; it is fixture/hermetic evidence
-only. Real SSH, real remote hosts, real remote Docker/Podman and remote engine
+Status: **PR #24 merged in master 2026-12-31 (squash
+`35a3529a647f51a14255094de6139376f9818c33`, tree
+`63d38a1fdc9efd158328b67e2859511a06daf0af`; accepted head
+`aeb0f7f3a88d6705b83ba7662bf98dda402342bf`) as limited fixture/source
+acceptance**; base was `f89234ae4f71acab9af00f1daa000ec77da833a6`. This
+document describes the additive API; it is fixture/hermetic evidence only.
+Real SSH, real remote hosts, real remote Docker/Podman and remote engine
 adapters are **BLOCKED / NOT VERIFIED** until separate owner approval. R8b does
-not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
+not close the R8a runtime gate (Issue #18 OPEN). R9 is a separate opt-in UI
+merged in limited scope as PR #30 (browser/visual acceptance **NOT VERIFIED**)
+and adds no R8b capability. The current unmerged `impl/core-hardening` branch
+(Issue #31) adds fixture-tested hardening only; no new remote/native evidence.
 
 ## Security invariants
 
@@ -16,20 +22,26 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   wrong token is `401 NOT_AUTHENTICATED`.
 - **Scoped grants:** `remote.host.read`, `remote.connect`,
   `remote.inventory.read`, `remote.events.read`, `session.read`,
-  `session.send`, `session.watch`, `session.attach`, `task.read`,
-  `task.cancel` are checked against the remote environment/installation/
-  session/task scope. `container.inspect`/`container.attach` require a
+  `history.read`, `session.send`, `session.watch`, `session.attach`,
+  `task.read`, `task.cancel` are checked against the remote environment/
+  installation/session/task scope. Remote history reuses the explicit
+  `history.read` operator grant and adapter capability (broad `session.read`
+  never implies history). `container.inspect`/`container.attach` require a
   separate container grant bound to host, environment, runtime, daemon id,
   full container id and optional Task id.
 - **Check before and after awaits:** grants and config generation are checked
   before any remote RPC and again after each awaited call, before parsing or
   exposing peer data, returning a response or persisting cursor/seen/attachment
-  state. Channel calls capture config generation, `connect_seq` and the exact
-  channel; a replaced/closed channel or changed generation fails closed and
-  never returns stale data. A connect attempt captures host/config
-  generation/runtime sequence under one lock and revalidates before launch and
-  after handshake/install. Container detail/attach require the exact daemon
-  and full container id to still be present in the latest inventory. A config
+  state. The final dispatch fence re-checks the binding, config generation and
+  live `session.send` grant under `hosts`/`config` locks immediately before the
+  `adapter.dispatch` channel RPC, then drops the locks before awaiting; refusal
+  persists zero adapter RPC and records `unknown`/no result. Channel calls
+  capture config generation, `connect_seq` and the exact channel; a
+  replaced/closed channel or changed generation fails closed and never returns
+  stale data. A connect attempt captures host/config generation/runtime
+  sequence under one lock and revalidates before launch and after
+  handshake/install. Container detail/attach require the exact daemon and full
+  container id to still be present in the latest inventory. A config
   replacement also invalidates already-open remote adapter transports.
 - **Detach identity:** observe detach is local-only with zero remote RPCs.
   DELETE without `daemon_id` fails with `409 CONFLICT` when multiple active
@@ -49,10 +61,14 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   locks after verifying config generation, live grant and captured grant
   scope; same-fingerprint duplicates never overwrite, and the 4096 hard cap
   fails closed without evicting pending, unknown or terminal tombstones. A
-  failed claim persists nothing and makes zero adapter calls. Duplicate Task
-  POST / same request id / reconnect / Core restart never resend; ambiguous
-  outcomes, terminal save failures and grant/config invalidation at save time
-  are returned as `outcome_unknown`/`unknown` or an error, never as success.
+  failed claim persists nothing and makes zero adapter calls. The final
+  dispatch fence runs just before the `adapter.dispatch` RPC and refuses a
+  revoked/expired grant or changed generation with a typed error, zero adapter
+  RPC and a durable `unknown` record; a duplicate then returns `outcome_unknown`
+  without resending. Duplicate Task POST / same request id / reconnect / Core
+  restart never resend; ambiguous outcomes, terminal save failures and
+  grant/config invalidation at save time are returned as
+  `outcome_unknown`/`unknown` or an error, never as success.
   Connector terminal writes use a `journal.commit` marker recovered on reopen
   before duplicate lookup; the connector returns `JOURNAL_UNAVAILABLE` and
   shuts the adapter if its terminal journal save fails, and corrupt/partial
@@ -62,17 +78,39 @@ not close the R8a runtime gate (Issue #18 OPEN) and does not start R9.
   deduplicates by `event_id`, and persists cursor/epoch across restarts. A
   changed epoch or evicted cursor is `409 CURSOR_GAP`; gaps are never silently
   skipped.
+- **Identity separation:** a remote `environment_id` that collides with a local
+  R7 environment or binding is rejected with `IDENTITY_MISMATCH` before remote
+  environment registration, discovery, grant mixing or SSH spawn. Remote
+  environments are registered before dependent sessions/tasks (FK safety).
+- **Bounded reconnect:** a transport EOF/connect timeout before the handshake is
+  treated as transient (retryable under the per-host bounded attempt counter and
+  backoff); only an explicit connector `NOT_AUTHENTICATED` is an authentication
+  failure and no retry follows. Hung launches consume the same bounded retry
+  budget; a stale connector idle produces honest reconnect/readiness without
+  duplicate dispatch, and adapter-specific failures are not reported as global
+  SSH disconnection. Pinned peer identity/version/epoch mismatches are never
+  retried.
 - **Legacy compatibility:** new DTOs/schemas are additive. Legacy
   `/v1/environments`, `/v1/events`, `EventEnvelope`/`EventPayload` and local
   `/v1/engines` behavior are unchanged; remote engines are listed only via
   `/v1/remote-hosts/{host_id}/engines` and are filtered out of local
   `/v1/engines`.
+- **Explicit bounded discovery refresh:** `POST /v1/engines/refresh` re-runs
+  per-binding discovery under single-flight and a bounded 120 s timeout. It
+  never launches SSH or auto-connects an offline host; only configured remote
+  bindings whose host is already `online` (after the explicit
+  `/v1/remote-hosts/{host_id}/connect`) are re-discovered. A late discovered
+  host/installation appears only through that explicit refresh, with the same
+  grant and generation rechecks before any adapter call and before publishing.
+  Remote results are returned as `remote_engines` and remain available via the
+  host-scoped engines route; local `GET /v1/engines` never includes them.
 
 ## Configuration
 
 `harnessportd --r8b-config <absolute.json>` loads an operator-only strict file
 (`deny_unknown_fields`; Unix mode check for not group/world writable is
-unconditional and fails closed on F: drvfs). Local SSH program/identity/
+unconditional and fails closed on F: drvfs). Config validation happens before
+`CoreState::new` creates state, token or registry. Local SSH program/identity/
 known_hosts/config/ssh_config files and the remote connector config get the
 same fail-closed POSIX mode treatment; no mode probe file is created. Missing
 config keeps R8b disabled. Full field semantics are in
@@ -97,14 +135,15 @@ id from `--r8b-config`.
 | POST | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` container grant (optional `?task_id=`) | Inspects exact container read-only, requires the candidate in the latest inventory, rechecks grant/generation under state lock, then stores a local observation record; `lifecycle_untouched: true`. |
 | DELETE | `/v1/remote-hosts/{host_id}/runtimes/{docker\|podman}/containers/{container_id}/attach` | `container.attach` grant for the stored full identity | Removes only the local observation record; works offline, zero remote RPCs, `remote_mutation: false`. Optional `?daemon_id=` disambiguates multiple active observations; ambiguity without it is `409 CONFLICT` and mutates nothing. |
 | GET | `/v1/remote-hosts/{host_id}/engines` | `session.read` | Requires online host; returns R7 discovery-shaped engines for the remote environment only; grant/generation rechecked before response. Local `/v1/engines` filters these out. |
+| POST | `/v1/engines/refresh` | R7 `session.read` (per binding) | Explicit bounded single-flight re-discovery; no auto-connect/SSH for offline hosts; returns local `items` plus freshly discovered `remote_engines`; same grant/generation/expiry rechecks as startup discovery. |
 | GET | `/v1/remote-hosts/{host_id}/events?stream=host&cursor=…&epoch=…&limit=…` | `remote.host.read` + `remote.events.read` | Finite scoped replay; default stream `host`, limit clamped 1..64; returns `events`, `next_cursor`, `journal_epoch`. Persists Core cursor and dedupe. |
 
 ### Existing R7 routes over remote bindings
 
 Configured `adapter_bindings` add synthetic remote R7 bindings (`r8b://host/
-adapter`). R7 discovery (`/v1/engines`, `/v1/projects`, `/v1/sessions/...`),
-remote session reads and R7 Task creation reuse the existing scoped-grant and
-Task lifecycle contracts. Remote Task `sendMessage` is at-most-once as above.
+adapter`). R7 discovery (`/v1/engines`, `/v1/engines/refresh`, `/v1/projects`,
+`/v1/sessions/...`), remote session reads and R7 Task creation reuse the
+existing scoped-grant and Task lifecycle contracts. Remote Task `sendMessage` is at-most-once as above.
 R7 MCP provisioning is explicitly `501 REMOTE_UNSUPPORTED` for remote
 bindings. Native remote cancel is **NOT IMPLEMENTED / NOT VERIFIED** (the
 existing R7 cancel route already rejects unsupported native cancel).
@@ -165,6 +204,15 @@ sanitized and never include stderr, key material or prompt/history.
   entry identity and the current record, config generation, connection/channel,
   host/binding and stored plus live grant scope all still match, and it never
   resends.
+- Core holds an exclusive OS lock (`core.lock`) on its state directory for its
+  lifetime; Unix `Drop` explicitly releases `flock` with `LOCK_UN` (Windows
+  uses `UnlockFileEx`), so a fork-inherited descriptor copy cannot keep the
+  lock held after the Core's own descriptor closes. A second Core for the same
+  state is rejected with typed `CONFLICT` before token/registry/R8b state
+  mutation or any SSH spawn, and unsupported platforms fail closed. The shipped
+  daemon validates watch arguments and all operator configs and binds its
+  loopback listener before state/config/token/registry/SSH setup; a busy port
+  or invalid config exits without side effects.
 
 ## Known limits (not implemented / not verified)
 
@@ -187,5 +235,6 @@ sanitized and never include stderr, key material or prompt/history.
   direct unit/dispatch tests bypass file-mode fixtures by constructing the
   config structure in memory, while production `ConnectorConfig::load` still
   rejects unsafe/unenforced modes.
-- R8b does not certify R8a runtime execution or close Issue #18; R9/UI was not
-  started.
+- R8b does not certify R8a runtime execution or close Issue #18; R9 merged
+  separately in limited scope as PR #30 (browser/visual acceptance NOT
+  VERIFIED) and was not part of R8b.

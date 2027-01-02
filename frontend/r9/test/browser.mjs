@@ -83,6 +83,13 @@ function writeConfig(dir) {
     { id: 'g-task-audit', permission: 'task.read', expires_at_unix_ms: expires, scope: scope('dsh', 'dsh-fixture', 'ses_audit', 'proj-r9') },
     { id: 'g-observe-audit', permission: 'tool.observe', expires_at_unix_ms: expires, scope: scope('dsh', 'dsh-fixture', 'ses_audit', 'proj-r9') },
     { id: 'g-observe-review', permission: 'tool.observe', expires_at_unix_ms: expires, scope: scope('dsh', 'dsh-fixture', 'ses_review', 'proj-r9') },
+    // history.read — отдельное явное право на конкретную сессию; broad
+    // session.read выше не должен его подразумевать.
+    { id: 'g-history-audit', permission: 'history.read', expires_at_unix_ms: expires, scope: scope('dsh', 'dsh-fixture', 'ses_audit', 'proj-r9') },
+    { id: 'g-history-dsh-review', permission: 'history.read', expires_at_unix_ms: expires, scope: scope('dsh', 'dsh-fixture', 'ses_review', 'proj-r9') },
+    { id: 'g-history-pi', permission: 'history.read', expires_at_unix_ms: expires, scope: scope('pi', 'pi-fixture', 'ses_pi', 'proj-pi') },
+    { id: 'g-history-pi-review', permission: 'history.read', expires_at_unix_ms: expires, scope: scope('pi', 'pi-fixture', 'ses_review', 'proj-pi') },
+    { id: 'g-history-unknown', permission: 'history.read', expires_at_unix_ms: expires, scope: scope('codex', 'codex-fixture', 'ses_unknown', 'proj-test') },
     { id: 'g-send-unknown', permission: 'session.send', expires_at_unix_ms: expires, scope: scope('codex', 'codex-fixture', 'ses_unknown', 'proj-test') },
     { id: 'g-task-unknown', permission: 'task.read', expires_at_unix_ms: expires, scope: scope('codex', 'codex-fixture', 'ses_unknown', 'proj-test') },
   ]

@@ -97,7 +97,7 @@ export class DshAdapter {
   #requests = new Map()
   #sessionTransport = new Map()
 
-  constructor({ sdk = null, web = null, installationId = 'dsh-install', logger = () => {} } = {}) {
+  constructor({ sdk = null, web = null, installationId = null, logger = () => {} } = {}) {
     if (sdk === null && web === null) fail('UNSUPPORTED', 'нет ни SDK stdio, ни Web mux транспорта')
     this.#sdk = sdk
     this.#web = web
@@ -105,9 +105,27 @@ export class DshAdapter {
     this.#logger = logger
   }
 
+  // Установка приходит из доверенного operator binding через RequestScope.
+  // Явно заданная установка конструктора (тесты/standalone) сохраняет
+  // проверку несовпадения, иначе используется scope.installation_id.
+  #installation(scope) {
+    const requested = scope?.installation_id
+    if (typeof this.#installationId === 'string' && this.#installationId.length > 0) {
+      if (requested !== undefined && requested !== this.#installationId) {
+        fail('PERMISSION_REQUIRED', 'scope.installation_id не совпадает с установкой адаптера')
+      }
+      return this.#installationId
+    }
+    if (typeof requested === 'string' && requested.length > 0) return requested
+    return 'dsh-install'
+  }
+
   #transport(name) {
     if (name === 'sdk') {
       if (!this.#sdk) fail('UNSUPPORTED', 'SDK stdio транспорт не сконфигурирован')
+      if (!this.#sdkReady()) {
+        fail('UNSUPPORTED', this.#sdk.unavailableReason?.() ?? 'SDK транспорт недоступен')
+      }
       return this.#sdk
     }
     if (name === 'web') {
@@ -117,17 +135,63 @@ export class DshAdapter {
     return fail('UNSUPPORTED', `неизвестный транспорт ${name}`)
   }
 
-  #pickTransport(params) {
+  #configuredTransports() {
+    const configured = []
+    // Только реально доступный SDK: недоступный бинарь не является
+    // сконфигурированным транспортом и не должен создавать ложную
+    // неоднозначность/fallback.
+    if (this.#sdkReady()) configured.push('sdk')
+    if (this.#web) configured.push('web')
+    return configured
+  }
+
+  #recordedTransports(key) {
+    return this.#sessionTransport.get(key) ?? null
+  }
+
+  /**
+   * Транспорт выбирается по discovery metadata, а не по догадке «SDK по
+   * умолчанию». При двух сконфигурированных транспортах без явного
+   * подтверждения discovery — fail-closed.
+   */
+  #resolveTransport(params, sessionKey, { fallbackSingle = true } = {}) {
     const requested = params?.transport
-    if (requested !== undefined) return this.#transport(requested)
-    if (this.#sdk) return this.#sdk
-    return this.#transport('web')
+    const recorded = this.#recordedTransports(sessionKey)
+    const configured = this.#configuredTransports()
+    if (requested !== undefined) {
+      if (typeof requested !== 'string' || requested.length === 0) {
+        fail('UNSUPPORTED', 'transport должен быть непустой строкой')
+      }
+      if (!configured.includes(requested)) {
+        // Явный запрос недоступного/неизвестного транспорта не получает
+        // fallback на другой транспорт: fail-closed.
+        fail('UNSUPPORTED', `транспорт ${requested} не сконфигурирован или недоступен`)
+      }
+      if (recorded && recorded.size > 0 && !recorded.has(requested)) {
+        fail('UNSUPPORTED', `транспорт ${requested} не подтверждён discovery для сессии ${sessionKey}`)
+      }
+      return requested
+    }
+    if (recorded && recorded.size === 1) {
+      const transportName = [...recorded][0]
+      if (!configured.includes(transportName)) {
+        fail('UNSUPPORTED', `записанный транспорт ${transportName} недоступен`)
+      }
+      return transportName
+    }
+    if (recorded && recorded.size > 1) {
+      fail('UNSUPPORTED', `сессия ${sessionKey} найдена в нескольких транспортах; укажите transport из discovery`)
+    }
+    if (!fallbackSingle) return null
+    if (configured.length === 1) return configured[0]
+    if (configured.length === 0) fail('UNSUPPORTED', 'нет сконфигурированного транспорта')
+    fail('UNSUPPORTED', 'транспорт сессии не подтверждён discovery; укажите transport из discovery metadata')
   }
 
   initialize(params = {}) {
     if (params.model !== undefined && params.model !== null) {
       // Модель задаётся на initialize текущего транспорта; web-модель отдельно.
-      if (this.#sdk) this.#sdk.setModel?.(params.model)
+      if (this.#sdk && this.#sdkReady()) this.#sdk.setModel?.(params.model)
     }
     return {
       sdkApi: SDK_API,
@@ -179,9 +243,17 @@ export class DshAdapter {
       },
       {
         name: 'session.send',
-        supported: sdkReady || Boolean(this.#web),
-        reason: sdkReady || this.#web ? null : this.#sdk?.unavailableReason?.() ?? 'dsh не найден: укажите HARNESSPORT_DSH_BIN',
-        limits: null,
+        // SDK stdio prompt запускает дочерний dsh, который владеет активным
+        // ходом. Core завершает adapter-процесс после ack, а убивать процесс
+        // с активным ходом нельзя; поэтому send поддержан только через web
+        // (сессией владеет долгоживущий web-сервер DSH), а SDK честно
+        // UNSUPPORTED без ложного завершения.
+        supported: Boolean(this.#web),
+        reason: this.#web
+          ? null
+          : (this.#sdk && !this.#sdkReady() ? this.#sdk.unavailableReason?.() : null)
+            ?? 'DSH SDK stdio send не поддержан через Core: процесс-владелец активного хода завершается вместе с адаптером; используйте web transport',
+        limits: this.#web ? { transport: 'web' } : null,
       },
     ]
   }
@@ -196,8 +268,10 @@ export class DshAdapter {
 
   async listSessions(params = {}, scope = {}) {
     const environmentId = requireScope(scope)
-    const transportName = params?.transport
-      ?? (this.#web ? 'web' : 'sdk')
+    const installationId = this.#installation(scope)
+    const transportName = params?.transport !== undefined
+      ? this.#resolveTransport(params, [environmentId, installationId, 'list'].join('/'))
+      : (this.#web ? 'web' : 'sdk')
     const transport = this.#transport(transportName)
     if (typeof transport.listSessions !== 'function') {
       fail('UNSUPPORTED', `${transportName} не умеет session/list`)
@@ -205,21 +279,23 @@ export class DshAdapter {
     const raw = await transport.listSessions()
     const sessions = normalizeSessions(raw, {
       environmentId,
-      installationId: this.#installationId,
+      installationId,
       transport: transportName,
     })
     for (const session of sessions) {
-      const key = [session.installation.environment_id, session.native_session_id].join('/')
-      this.#sessionTransport.set(key, transportName)
+      const key = [session.installation.environment_id, session.installation.installation_id, session.native_session_id].join('/')
+      const transports = this.#sessionTransport.get(key) ?? new Set()
+      transports.add(transportName)
+      for (const name of session.transports ?? []) transports.add(name)
+      this.#sessionTransport.set(key, transports)
     }
     return { sessions }
   }
 
   async getHistory(params = {}, scope = {}) {
-    const ref = requireRef(params, scope, this.#installationId)
-    const transportName = params?.transport ?? this.#sessionTransport.get(
-      [ref.installation.environment_id, ref.native_session_id].join('/'),
-    ) ?? (this.#web ? 'web' : 'sdk')
+    const ref = requireRef(params, scope, this.#installation(scope))
+    const key = [ref.installation.environment_id, ref.installation.installation_id, ref.native_session_id].join('/')
+    const transportName = this.#resolveTransport(params, key)
     const transport = this.#transport(transportName)
     if (typeof transport.getHistory !== 'function') {
       fail('UNSUPPORTED', `${transportName} не умеет getHistory`)
@@ -235,10 +311,15 @@ export class DshAdapter {
   }
 
   async watchSession(params = {}, scope = {}) {
-    const ref = requireRef(params, scope, this.#installationId)
-    const transportName = params?.transport
-      ?? this.#sessionTransport.get([ref.installation.environment_id, ref.native_session_id].join('/'))
-      ?? (this.#web?.watch ? 'web' : 'sdk')
+    const ref = requireRef(params, scope, this.#installation(scope))
+    const key = [ref.installation.environment_id, ref.installation.installation_id, ref.native_session_id].join('/')
+    // web watch безопаснее и предпочтительнее, если оба транспорта умеют
+    // watch; для SDK-only сохраняется единичный fallback.
+    const transportName = params?.transport !== undefined
+      ? this.#resolveTransport(params, key)
+      : (this.#recordedTransports(key)?.size
+          ? this.#resolveTransport(params, key)
+          : (this.#web?.watch ? 'web' : this.#resolveTransport(params, key)))
     const transport = this.#transport(transportName)
     if (typeof transport.watch !== 'function') {
       fail('UNSUPPORTED', `${transportName} не умеет session/follow`)
@@ -260,6 +341,7 @@ export class DshAdapter {
 
   async sendMessage(params = {}, scope = {}) {
     const environmentId = requireScope(scope)
+    const installationId = this.#installation(scope)
     if (typeof params?.text !== 'string' || params.text.length === 0) {
       fail('ENGINE_ERROR', 'sendMessage требует text')
     }
@@ -271,32 +353,36 @@ export class DshAdapter {
       fail('ENGINE_ERROR', 'sendMessage требует requestId для идемпотентности')
     }
     // Полный scope: installation/session в scope не должны расходиться с ref.
-    if (scope.installation_id !== undefined && scope.installation_id !== this.#installationId) {
-      fail('PERMISSION_REQUIRED', 'scope.installation_id не совпадает с установкой адаптера')
-    }
     const ref = params.sessionRef ?? null
-    if (ref) requireRef({ sessionRef: ref }, scope, this.#installationId)
+    if (ref) requireRef({ sessionRef: ref }, scope, installationId)
     const sessionId = ref?.native_session_id ?? (typeof params.sessionId === 'string' ? params.sessionId : null)
     if (!sessionId) fail('ENGINE_ERROR', 'sendMessage требует sessionRef или sessionId')
     if (scope.session_ref !== undefined) {
       const scoped = scope.session_ref
       if (scoped?.native_session_id !== sessionId
         || scoped?.installation?.environment_id !== environmentId
-        || scoped?.installation?.installation_id !== this.#installationId) {
+        || scoped?.installation?.installation_id !== installationId) {
         fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef/sessionId')
       }
     }
 
-    // Transport выбирается ДО кэша и входит в fingerprint.
-    const transportName = params.transport
-      ?? this.#sessionTransport.get([environmentId, sessionId].join('/'))
-      ?? (this.#sdk ? 'sdk' : 'web')
+    // Transport выбирается ДО кэша и входит в fingerprint. SDK send не
+    // поддержан: активный ход принадлежит дочернему процессу dsh, который
+    // завершается вместе с adapter-процессом.
+    const key = [environmentId, installationId, sessionId].join('/')
+    // Один web-транспорт допустим без карты (обычный fresh daemon); при двух
+    // транспортах без discovery metadata резолвер fail-closed, SDK send
+    // отклоняется отдельно.
+    const transportName = this.#resolveTransport(params, key)
+    if (transportName === 'sdk') {
+      fail('UNSUPPORTED', 'DSH SDK stdio send не поддержан через Core; требуется web transport')
+    }
     const transport = this.#transport(transportName)
     if (typeof transport.prompt !== 'function') fail('UNSUPPORTED', `${transportName} не умеет prompt`)
 
-    const key = scopedKey([environmentId, this.#installationId, sessionId, requestId])
+    const requestKey = scopedKey([environmentId, installationId, sessionId, requestId])
     const payload = scopedKey([params.text, transportName])
-    const existing = this.#requests.get(key)
+    const existing = this.#requests.get(requestKey)
     if (existing) {
       if (existing.payload !== payload) {
         fail('ENGINE_ERROR', 'requestId уже использован с другим payload/transport в этом scope')
@@ -331,7 +417,7 @@ export class DshAdapter {
       }
     })()
     const claim = { payload, state: 'pending', promise, value: null }
-    this.#requests.set(key, claim)
+    this.#requests.set(requestKey, claim)
     try {
       claim.value = await promise
       claim.state = 'done'
@@ -339,7 +425,7 @@ export class DshAdapter {
     } catch (error) {
       if (error?.beforeSend === true) {
         // Доказанный отказ до отправки: повтор безопасен.
-        this.#requests.delete(key)
+        this.#requests.delete(requestKey)
       } else {
         // Любая ошибка после передачи prompt: результат неизвестен.
         claim.state = 'ambiguous'

@@ -123,8 +123,72 @@ async fn manifest_loader_starts_dsh_adapter_through_core_policy() {
 
 #[tokio::test]
 async fn dsh_adapter_watch_returns_bounded_normalized_events() {
-    let mut process = dsh_process().await;
+    // Позитивный контракт watch проверяется на явном синтетическом fixture-
+    // транспорте: реальный DSH/бинарники не нужны, а SDK не является
+    // дефолтным fallback (без сконфигурированного транспорта — fail-closed).
+    let (mut process, dir) = fixture_adapter().await;
     let result = process
+        .call_scoped(
+            "watchSession",
+            serde_json::json!({
+                "sessionRef": {
+                    "installation": {
+                        "environment_id": "env-dsh",
+                        "engine_id": "dsh",
+                        "installation_id": "dsh-install"
+                    },
+                    "native_session_id": "native-a"
+                },
+                "maxEvents": 10,
+                "timeoutMs": 500
+            }),
+            Some(scope("env-dsh")),
+        )
+        .await
+        .expect("watchSession");
+    let events = result
+        .get("events")
+        .and_then(|v| v.as_array())
+        .expect("events — массив");
+    assert!(!events.is_empty(), "fixture отдаёт нормализованные события");
+    assert_eq!(
+        result.get("transport").and_then(|v| v.as_str()),
+        Some("web")
+    );
+    assert_eq!(
+        result
+            .pointer("/bounded/max_events")
+            .and_then(|v| v.as_u64()),
+        Some(10)
+    );
+    for event in events {
+        assert_eq!(
+            event
+                .pointer("/session_ref/native_session_id")
+                .and_then(|v| v.as_str()),
+            Some("native-a"),
+            "события принадлежат запрошенной сессии: {event:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    process.shutdown().await;
+}
+
+#[tokio::test]
+async fn dsh_adapter_watch_without_transports_fails_closed() {
+    // Ноль доступных транспортов — честный fail-closed: SDK без бинарника не
+    // считается сконфигурированным, дефолтного fallback нет.
+    let (mut process, dir) = no_transport_adapter().await;
+    let initialized = process
+        .call("initialize", serde_json::json!({}))
+        .await
+        .expect("initialize");
+    assert_eq!(
+        initialized.get("transports"),
+        Some(&serde_json::json!({"sdk": false, "web": false})),
+        "недоступные транспорты не должны считаться сконфигурированными"
+    );
+    let error = process
         .call_scoped(
             "watchSession",
             serde_json::json!({
@@ -142,18 +206,14 @@ async fn dsh_adapter_watch_returns_bounded_normalized_events() {
             Some(scope("env-dsh")),
         )
         .await
-        .expect("watchSession");
-    assert!(result.get("events").and_then(|v| v.as_array()).is_some());
-    assert_eq!(
-        result.get("transport").and_then(|v| v.as_str()),
-        Some("sdk")
+        .expect_err("без транспортов watch должен отклоняться");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(
+        error.message.contains("нет сконфигурированного транспорта"),
+        "{}",
+        error.message
     );
-    assert_eq!(
-        result
-            .pointer("/bounded/max_events")
-            .and_then(|v| v.as_u64()),
-        Some(10)
-    );
+    let _ = std::fs::remove_dir_all(dir);
     process.shutdown().await;
 }
 
@@ -163,6 +223,21 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
         .expect("время")
         .as_nanos();
     std::env::temp_dir().join(format!("harnessport-{tag}-{}-{stamp}", std::process::id()))
+}
+
+fn dsh_wrapper(dir: &std::path::Path, env_lines: &str) -> std::path::PathBuf {
+    let index = repository_root().join("adapters/dsh/index.mjs");
+    let url = format!("file:///{}", index.to_string_lossy().replace('\\', "/"));
+    let wrapper = dir.join("wrapper.mjs");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "{env_lines}await import({});\n",
+            serde_json::to_string(&url).expect("index url"),
+        ),
+    )
+    .expect("wrapper");
+    wrapper
 }
 
 async fn fixture_adapter() -> (PluginProcess, std::path::PathBuf) {
@@ -184,21 +259,33 @@ async fn fixture_adapter() -> (PluginProcess, std::path::PathBuf) {
         }"#,
     )
     .expect("fixture json");
-    let index = repository_root().join("adapters/dsh/index.mjs");
-    let wrapper = dir.join("wrapper.mjs");
-    let url = format!("file:///{}", index.to_string_lossy().replace('\\', "/"));
-    std::fs::write(
-        &wrapper,
-        format!(
-            "process.env.HARNESSPORT_DSH_FOLLOW_FIXTURE = {};\nawait import({});\n",
-            serde_json::to_string(&fixture.display().to_string()).expect("fixture path"),
-            serde_json::to_string(&url).expect("index url"),
-        ),
-    )
-    .expect("wrapper");
+    // Явно отключаем реальный SDK-бинарник и web-base, чтобы host env/PATH не
+    // могли выбрать настоящий DSH; остаётся только синтетический fixture.
+    let missing_bin = dir.join("missing-dsh-bin");
+    let env_lines = format!(
+        "process.env.HARNESSPORT_DSH_BIN = {};\nprocess.env.HARNESSPORT_DSH_WEB_BASE = '';\nprocess.env.HARNESSPORT_DSH_FOLLOW_FIXTURE = {};\n",
+        serde_json::to_string(&missing_bin.display().to_string()).expect("bin path"),
+        serde_json::to_string(&fixture.display().to_string()).expect("fixture path"),
+    );
+    let wrapper = dsh_wrapper(&dir, &env_lines);
     let process = PluginProcess::spawn(&["node".to_string(), wrapper.display().to_string()])
         .await
         .expect("fixture adapter стартует");
+    (process, dir)
+}
+
+async fn no_transport_adapter() -> (PluginProcess, std::path::PathBuf) {
+    let dir = unique_dir("dsh-no-transport");
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let missing_bin = dir.join("missing-dsh-bin");
+    let env_lines = format!(
+        "process.env.HARNESSPORT_DSH_BIN = {};\nprocess.env.HARNESSPORT_DSH_WEB_BASE = '';\n",
+        serde_json::to_string(&missing_bin.display().to_string()).expect("bin path"),
+    );
+    let wrapper = dsh_wrapper(&dir, &env_lines);
+    let process = PluginProcess::spawn(&["node".to_string(), wrapper.display().to_string()])
+        .await
+        .expect("adapter без транспортов стартует");
     (process, dir)
 }
 

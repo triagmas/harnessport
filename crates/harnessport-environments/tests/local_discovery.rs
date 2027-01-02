@@ -81,7 +81,7 @@ async fn host_descriptor_is_stable_and_kind_is_host() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_is_not_an_executable_candidate() {
+async fn symlink_to_executable_is_a_candidate_but_broken_or_nonexec_is_not() {
     use harnessport_environments::local::ExecutableProbe;
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().expect("root");
@@ -91,11 +91,67 @@ async fn symlink_is_not_an_executable_candidate() {
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let link = root.path().join("dsh");
     symlink(&real, &link).expect("symlink");
-    assert!(!FsProbe.is_executable(&link).await, "симлинк отклоняется");
+    assert!(
+        FsProbe.is_executable(&link).await,
+        "leaf-симлинк на исполняемый файл (Homebrew/npm) принимается"
+    );
     assert!(
         FsProbe.is_executable(&real).await,
         "обычный файл принимается"
     );
+    let missing = root.path().join("missing");
+    let broken = root.path().join("broken-dsh");
+    symlink(&missing, &broken).expect("broken symlink");
+    assert!(
+        !FsProbe.is_executable(&broken).await,
+        "битый симлинк отклоняется"
+    );
+    let plain = root.path().join("plain");
+    std::fs::write(&plain, b"data").expect("plain");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let nonexec_link = root.path().join("nonexec-dsh");
+    symlink(&plain, &nonexec_link).expect("nonexec symlink");
+    assert!(
+        !FsProbe.is_executable(&nonexec_link).await,
+        "симлинк на неисполняемый файл отклоняется"
+    );
+    let directory = root.path().join("dir");
+    std::fs::create_dir(&directory).expect("dir");
+    let dir_link = root.path().join("dir-dsh");
+    symlink(&directory, &dir_link).expect("dir symlink");
+    assert!(
+        !FsProbe.is_executable(&dir_link).await,
+        "симлинк на каталог отклоняется"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_engine_leaf_in_permitted_root_is_discovered() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().expect("root");
+    let cellar = tempfile::tempdir().expect("cellar");
+    let target = cellar.path().join("dsh-real");
+    std::fs::write(&target, b"#!/bin/sh\n").expect("write target");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let link = root.path().join("dsh");
+    symlink(&target, &link).expect("symlink");
+    let candidates = LocalProvider::new(FsProbe, current_host())
+        .discover_candidates(&DiscoveryScope {
+            permitted_hosts: vec![current_host()],
+            permitted_roots: vec![root.path().to_path_buf()],
+            include_stopped: false,
+        })
+        .await
+        .expect("candidates");
+    assert_eq!(
+        candidates.len(),
+        1,
+        "leaf-симлинк должен найтись: {candidates:?}"
+    );
+    assert_eq!(candidates[0].engine_id, "dsh");
+    assert_eq!(candidates[0].path, link);
 }
 
 #[cfg(unix)]

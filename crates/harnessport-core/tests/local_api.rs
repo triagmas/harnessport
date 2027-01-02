@@ -100,6 +100,16 @@ async fn spawn_api_with_events(
     with_environment: bool,
     extra_events: Vec<EventEnvelope>,
 ) -> (SocketAddr, String) {
+    let (address, token, _server) =
+        spawn_api_with_events_handle(state_dir, with_environment, extra_events).await;
+    (address, token)
+}
+
+async fn spawn_api_with_events_handle(
+    state_dir: &std::path::Path,
+    with_environment: bool,
+    extra_events: Vec<EventEnvelope>,
+) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
     let mut state = CoreState::new(state_dir).expect("состояние");
     state = state.with_capabilities(vec![
         Capability::supported("session.watch"),
@@ -146,10 +156,10 @@ async fn spawn_api_with_events(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
     let router = build_router(state);
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (address, token)
+    (address, token, server)
 }
 
 async fn request(address: SocketAddr, raw: &str) -> String {
@@ -442,7 +452,8 @@ async fn request_endpoint_rejects_duplicate_after_restart() {
     let body =
         r#"{"environment_id":"env-mock","installation_id":"install-1","request_id":"req-http-1"}"#;
 
-    let (first_address, token) = spawn_api(&directory.0, false).await;
+    let (first_address, token, first_server) =
+        spawn_api_with_events_handle(&directory.0, false, Vec::new()).await;
     let first = post_json(first_address, "/v1/requests", body, &token).await;
     assert!(first.starts_with("HTTP/1.1 201"), "{first}");
 
@@ -451,7 +462,10 @@ async fn request_endpoint_rejects_duplicate_after_restart() {
     assert!(duplicate.starts_with("HTTP/1.1 409"), "{duplicate}");
     assert!(duplicate.contains("BUSY"), "{duplicate}");
 
-    // «Перезапуск»: новый Core на том же каталоге, RAM пуст — отсекает SQLite.
+    // «Перезапуск»: останавливаем первый Core (OS-lock освобождается), новый
+    // Core на том же каталоге поднимается с пустым RAM — отсекает SQLite.
+    first_server.abort();
+    let _ = first_server.await;
     let (restarted_address, restarted_token) = spawn_api(&directory.0, false).await;
     let after_restart = post_json(restarted_address, "/v1/requests", body, &restarted_token).await;
     assert!(
@@ -948,4 +962,148 @@ async fn environments_endpoint_merges_discovered_without_duplicates() {
     let response = request(address, &get("/v1/environments", Some(&token))).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("wsl://Ubuntu"), "{response}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn second_core_same_state_is_rejected_before_token_or_registry_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new();
+    let state_dir = directory.0.join("state");
+    std::fs::create_dir_all(&state_dir).expect("state dir");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let first = CoreState::new(&state_dir).expect("first core");
+    assert!(
+        first
+            .claim_request_async("env-a", "install-1", "req-owner")
+            .await
+            .expect("claim"),
+        "владелец регистрирует бронь"
+    );
+    let token_before = std::fs::read(state_dir.join("api-token")).expect("token");
+    let error = CoreState::new(&state_dir).expect_err("второй Core отклоняется");
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(
+        error.to_string().contains("уже используется"),
+        "отказ должен объяснять занятость state dir: {error}"
+    );
+    assert_eq!(
+        std::fs::read(state_dir.join("api-token")).expect("token after"),
+        token_before,
+        "второй Core не мутирует token"
+    );
+    assert!(
+        !first
+            .claim_request_async("env-a", "install-1", "req-owner")
+            .await
+            .expect("duplicate claim"),
+        "первый Core сохраняет ownership брони"
+    );
+    assert!(
+        first
+            .claim_request_async("env-a", "install-1", "req-other")
+            .await
+            .expect("other claim"),
+        "первый Core продолжает принимать новые брони"
+    );
+    drop(first);
+    let reopened = CoreState::new(&state_dir).expect("после освобождения блокировки");
+    assert!(
+        !reopened
+            .claim_request_async("env-a", "install-1", "req-owner")
+            .await
+            .expect("durable duplicate"),
+        "durable бронь переживает перезапуск"
+    );
+}
+
+#[tokio::test]
+async fn event_watermark_persists_across_core_restart_and_old_or_ahead_cursor_is_gap() {
+    let directory = TempDir::new();
+    let make_event = |task: &str| {
+        EventEnvelope::new(
+            EnvironmentId::new("env-mock").expect("id"),
+            EventPayload::Task {
+                task_id: task.to_string(),
+                state: "created".to_string(),
+            },
+        )
+        .with_task(task)
+    };
+    {
+        let first = CoreState::new(&directory.0).expect("первый Core");
+        assert!(first.append_event(make_event("task-1")).expect("event 1"));
+        assert!(first.append_event(make_event("task-2")).expect("event 2"));
+        assert_eq!(
+            first.events.lock().expect("events").latest_sequence(),
+            2,
+            "sequence начинается с 1 и растёт"
+        );
+    }
+    let second = CoreState::new(&directory.0).expect("второй Core");
+    {
+        let log = second.events.lock().expect("events");
+        assert_eq!(
+            log.latest_sequence(),
+            2,
+            "watermark восстановлен из Registry"
+        );
+        assert!(
+            log.replay_after(2).expect("на watermark").is_empty(),
+            "на валидном watermark новых событий нет"
+        );
+    }
+    let token = std::fs::read_to_string(directory.0.join("api-token"))
+        .expect("токен")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(second.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let lost = request(address, &get("/v1/events?cursor=1", Some(&token))).await;
+    assert!(
+        lost.starts_with("HTTP/1.1 409"),
+        "старый cursor ниже watermark после рестарта обязан быть CursorGap, а не пустым 200: {lost}"
+    );
+    assert!(lost.contains("CURSOR_GAP"), "{lost}");
+    let ahead = request(address, &get("/v1/events?cursor=99", Some(&token))).await;
+    assert!(
+        ahead.starts_with("HTTP/1.1 409"),
+        "cursor впереди watermark обязан быть CursorGap: {ahead}"
+    );
+    assert!(ahead.contains("CURSOR_GAP"), "{ahead}");
+    let scoped = request(
+        address,
+        &get("/v1/events?cursor=99&environment_id=env-mock", Some(&token)),
+    )
+    .await;
+    assert!(scoped.starts_with("HTTP/1.1 200"), "{scoped}");
+    assert!(scoped.contains("\"gap\":true"), "{scoped}");
+    assert!(scoped.contains("\"cursor\":2"), "{scoped}");
+    assert!(second.append_event(make_event("task-3")).expect("event 3"));
+    {
+        let log = second.events.lock().expect("events");
+        assert_eq!(log.latest_sequence(), 3);
+        let replay = log.replay_after(2).expect("replay после watermark");
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].sequence, 3);
+        assert_eq!(
+            log.replay_after(1).expect_err("пропущенное событие 2").code,
+            ErrorCode::CursorGap,
+            "cursor ниже доступного окна после рестарта обязан быть gap"
+        );
+    }
+    let ok = request(address, &get("/v1/events?cursor=2", Some(&token))).await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(
+        ok.contains("task-3"),
+        "новое событие после рестарта доставляется: {ok}"
+    );
+    assert!(
+        !ok.contains("task-1") && !ok.contains("task-2"),
+        "старые события не переигрываются повторно: {ok}"
+    );
 }

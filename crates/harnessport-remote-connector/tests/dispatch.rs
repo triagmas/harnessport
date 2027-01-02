@@ -431,3 +431,63 @@ async fn pending_terminal_commit_marker_on_reopen_downgrades_without_resend() {
     close_adapter(&mut reopened).await;
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+const CRASH_AFTER_SEND_ADAPTER_PY: &str = r#"import json, sys
+counter = sys.argv[1]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id", 0)
+    method = req.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sdkApi": "1"}}) + "\n")
+        sys.stdout.flush()
+    elif method == "sendMessage":
+        with open(counter, "a", encoding="utf-8") as handle:
+            handle.write("send\n")
+        sys.exit(0)
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn post_dispatch_transport_failure_is_unknown_and_duplicate_never_resends() {
+    let fixture = fixture("post-dispatch-crash", CRASH_AFTER_SEND_ADAPTER_PY, false);
+    let mut connector = Connector::load(fixture.config.clone()).expect("load connector");
+    initialize(&mut connector).await;
+    let dispatch_id = "7".repeat(64);
+    let fingerprint = "6".repeat(64);
+    let params = dispatch_params(&dispatch_id, &fingerprint, "req-1", "ambiguous prompt");
+    let error = connector
+        .handle("adapter.dispatch", params.clone(), Some(scope()))
+        .await
+        .expect_err("crash after send must not report success");
+    assert_eq!(error.code, ErrorCode::Disconnected);
+    assert_eq!(send_count(&fixture.counter), 1);
+
+    let duplicate = connector
+        .handle("adapter.dispatch", params.clone(), Some(scope()))
+        .await
+        .expect("duplicate must return durable ambiguity record");
+    assert_eq!(duplicate["status"], "outcome_unknown", "{duplicate}");
+    assert_eq!(duplicate["deduplicated"], true, "{duplicate}");
+    assert_eq!(
+        send_count(&fixture.counter),
+        1,
+        "duplicate не должен повторять send"
+    );
+
+    let raw = std::fs::read_to_string(fixture.state.join("journal.json")).expect("journal");
+    assert!(
+        raw.contains("\"unknown\""),
+        "journal обязан хранить unknown: {raw}"
+    );
+    assert!(
+        !raw.contains("\"failed\""),
+        "journal не должен писать failed: {raw}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

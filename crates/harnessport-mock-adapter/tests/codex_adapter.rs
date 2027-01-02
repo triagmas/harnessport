@@ -164,6 +164,30 @@ fn grant(permission: &str) -> Grant {
         expires_at: SystemTime::now() + Duration::from_secs(300),
     }
 }
+
+fn grant_for(permission: &str, env: &str, installation: &str, engine: &str, native: &str) -> Grant {
+    Grant {
+        id: format!("g-{env}-{permission}-{native}"),
+        permission: permission.to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new(env).unwrap(),
+            installation_id: Some(installation.to_string()),
+            engine_id: Some(engine.to_string()),
+            session_ref: Some(SessionRef {
+                installation: EngineInstallationRef {
+                    environment_id: EnvironmentId::new(env).unwrap(),
+                    engine_id: engine.to_string(),
+                    installation_id: installation.to_string(),
+                },
+                native_session_id: native.to_string(),
+                project_id: None,
+            }),
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(300),
+    }
+}
+
 fn caps(names: &[&str]) -> CapabilitySet {
     CapabilitySet::from(
         names
@@ -189,6 +213,7 @@ async fn codex_typed_contract_detect_list_history_watch() {
                 grant_env("session.read", "env-codex"),
                 grant("session.read"),
                 grant("session.watch"),
+                grant("history.read"),
             ]),
         );
     let env = EnvironmentId::new("env-codex").unwrap();
@@ -285,7 +310,16 @@ async fn opencode_mock_http_typed_core_contract() {
         .unwrap()
         .with_policy(
             caps(&["session.read", "history.read", "session.watch"]),
-            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+            GrantStore::from(vec![
+                grant_env("session.read", "env-opencode"),
+                grant_for(
+                    "history.read",
+                    "env-opencode",
+                    "opencode-install",
+                    "opencode",
+                    "ses_mock",
+                ),
+            ]),
         );
     let env = EnvironmentId::new("env-opencode").unwrap();
     let detected = adapter.detect(env.clone()).await.unwrap();
@@ -389,6 +423,13 @@ async fn codex_oversized_history_is_typed_and_next_request_survives() {
             GrantStore::from(vec![
                 grant_env("session.read", "env-codex"),
                 grant("session.read"),
+                grant_for(
+                    "history.read",
+                    "env-codex",
+                    "codex-install",
+                    "codex",
+                    "codex-frame",
+                ),
             ]),
         );
     let history = adapter
@@ -434,7 +475,16 @@ async fn opencode_oversized_history_is_typed_and_next_request_survives() {
         .unwrap()
         .with_policy(
             caps(&["session.read", "history.read", "session.watch"]),
-            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+            GrantStore::from(vec![
+                grant_env("session.read", "env-opencode"),
+                grant_for(
+                    "history.read",
+                    "env-opencode",
+                    "opencode-install",
+                    "opencode",
+                    "ses_mock",
+                ),
+            ]),
         );
     let env = EnvironmentId::new("env-opencode").unwrap();
     let history = adapter
@@ -901,5 +951,74 @@ async fn opencode_post_ipc_expiry_denies_buffered_batch_without_events() {
     let after = adapter.next_attach_events(&id, 10).await;
     assert!(matches!(after, Err(e) if e.code == ErrorCode::PermissionRequired));
     adapter.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn codex_history_read_grant_is_not_implied_by_session_read() {
+    let root = codex_root();
+    let dir = unique("codex-history-grant");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = wrapper(&dir, "codex", "codex", "HARNESSPORT_CODEX_SESSIONS", &root);
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "history.read", "session.watch"]),
+            GrantStore::from(vec![
+                grant_env("session.read", "env-codex"),
+                grant("session.read"),
+            ]),
+        );
+    let history = adapter.get_history(session()).await;
+    assert!(
+        matches!(&history, Err(e) if e.code == ErrorCode::PermissionRequired),
+        "session.read не должен подразумевать history.read: {history:?}"
+    );
+    // List по-прежнему разрешён: отказ относится только к history.
+    adapter
+        .list_sessions(EnvironmentId::new("env-codex").unwrap())
+        .await
+        .expect("session.read list остаётся доступным");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn opencode_history_read_grant_is_not_implied_by_session_read() {
+    let (mut server, endpoint) = start_mock_server(false);
+    let dir = unique("opencode-history-grant");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = opencode_wrapper(&dir, Some(&endpoint), "");
+    let ledger = Arc::new(Mutex::new(RequestLedger::new()));
+    let mut adapter = ProcessAdapter::from_manifest_path_memory_only(&manifest, ledger)
+        .await
+        .unwrap()
+        .with_policy(
+            caps(&["session.read", "history.read", "session.watch"]),
+            GrantStore::from(vec![grant_env("session.read", "env-opencode")]),
+        );
+    let history = adapter
+        .get_history(SessionRef {
+            installation: EngineInstallationRef {
+                environment_id: EnvironmentId::new("env-opencode").unwrap(),
+                engine_id: "opencode".to_string(),
+                installation_id: "opencode-install".to_string(),
+            },
+            native_session_id: "ses_mock".to_string(),
+            project_id: None,
+        })
+        .await;
+    assert!(
+        matches!(&history, Err(e) if e.code == ErrorCode::PermissionRequired),
+        "session.read не должен подразумевать history.read: {history:?}"
+    );
+    adapter
+        .list_sessions(EnvironmentId::new("env-opencode").unwrap())
+        .await
+        .expect("list остаётся доступным");
+    let _ = server.kill();
+    let _ = server.wait();
     let _ = std::fs::remove_dir_all(dir);
 }

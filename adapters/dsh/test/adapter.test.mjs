@@ -42,6 +42,22 @@ function fakes({ sdkList = false } = {}) {
 
 const scope = { environment_id: 'env-dsh', installation_id: 'dsh-install' }
 
+function webOnly(promptImpl = null) {
+  const calls = { prompts: [] }
+  const web = {
+    async listSessions() { return [{ sessionId: 'web-1' }] },
+    async getHistory() { throw Object.assign(new Error('web history'), { code: 'UNSUPPORTED' }) },
+    async prompt(target, text, requestId) {
+      calls.prompts.push({ ref: target ?? null, text, requestId })
+      if (promptImpl) return promptImpl(target, text, requestId, calls)
+      return { sessionId: target?.native_session_id ?? 'web-1', accepted: true }
+    },
+    async watch() { return [] },
+    async close() {},
+  }
+  return { web, calls }
+}
+
 test('initialize reports sdkApi/plugin/transports', async () => {
   const { sdk, web } = fakes()
   const adapter = createAdapter({ sdk, web })
@@ -66,7 +82,7 @@ test('detect reports send unsupported when dsh binary missing', () => {
   const adapter = createAdapter({ sdk })
   const send = adapter.detect().find(item => item.name === 'session.send')
   assert.equal(send.supported, false)
-  assert.match(send.reason, /HARNESSPORT_DSH_BIN/)
+  assert.match(send.reason, /HARNESSPORT_DSH_BIN|web transport/)
 })
 
 test('listSessions uses web and normalizes SessionRef', async () => {
@@ -98,9 +114,9 @@ test('foreign environment sessionRef is rejected', async () => {
 })
 
 test('sendMessage deduplicates by scoped requestId and never mixes model', async () => {
-  const { sdk, calls } = fakes()
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  const { web, calls } = webOnly()
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   const first = await adapter.sendMessage({ text: 'hi', requestId: 'r1', sessionRef }, scope)
   const second = await adapter.sendMessage({ text: 'hi', requestId: 'r1', sessionRef }, scope)
   assert.equal(calls.prompts.length, 1)
@@ -110,16 +126,14 @@ test('sendMessage deduplicates by scoped requestId and never mixes model', async
 })
 
 test('concurrent same scoped requestId sends one prompt', async () => {
-  const { sdk, calls } = fakes()
   let release
   const gate = new Promise(resolve => { release = resolve })
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
+  const { web, calls } = webOnly(async (target, text, requestId, recorded) => {
     await gate
     return { sessionId: target.native_session_id, accepted: true }
-  }
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  })
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   const a = adapter.sendMessage({ text: 'hi', requestId: 'same', sessionRef }, scope)
   const b = adapter.sendMessage({ text: 'hi', requestId: 'same', sessionRef }, scope)
   release()
@@ -129,9 +143,9 @@ test('concurrent same scoped requestId sends one prompt', async () => {
 })
 
 test('conflicting payload for same scoped requestId is rejected', async () => {
-  const { sdk } = fakes()
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  const { web } = webOnly()
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   await adapter.sendMessage({ text: 'one', requestId: 'conflict', sessionRef }, scope)
   await assert.rejects(
     () => adapter.sendMessage({ text: 'two', requestId: 'conflict', sessionRef }, scope),
@@ -140,8 +154,8 @@ test('conflicting payload for same scoped requestId is rejected', async () => {
 })
 
 test('cross-scope requestId reuse does not leak cached result', async () => {
-  const { sdk, calls } = fakes()
-  const adapter = createAdapter({ sdk })
+  const { web, calls } = webOnly()
+  const adapter = createAdapter({ web })
   await adapter.sendMessage({ text: 'hi', requestId: 'shared', sessionRef: ref('n1', 'env-a') }, { environment_id: 'env-a' })
   const other = await adapter.sendMessage(
     { text: 'hi', requestId: 'shared', sessionRef: ref('n2', 'env-b') },
@@ -152,13 +166,11 @@ test('cross-scope requestId reuse does not leak cached result', async () => {
 })
 
 test('ambiguous timeout blocks duplicate prompt', async () => {
-  const { sdk, calls } = fakes()
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
+  const { web, calls } = webOnly(async () => {
     throw new Error('mux session/prompt: таймаут 30000 мс')
-  }
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  })
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'amb', sessionRef }, scope), /таймаут/)
   await assert.rejects(
     () => adapter.sendMessage({ text: 'hi', requestId: 'amb', sessionRef }, scope),
@@ -201,8 +213,8 @@ test('malformed jsonrpc gets INCOMPATIBLE_VERSION', async () => {
 })
 
 test('length-prefixed scoped key has no delimiter collision', async () => {
-  const { sdk, calls } = fakes()
-  const adapter = createAdapter({ sdk })
+  const { web, calls } = webOnly()
+  const adapter = createAdapter({ web })
   const first = await adapter.sendMessage({ text: 'x', requestId: 'c', sessionId: 'a/b' }, scope)
   const second = await adapter.sendMessage({ text: 'x', requestId: 'b/c', sessionId: 'a' }, scope)
   assert.equal(calls.prompts.length, 2)
@@ -210,8 +222,8 @@ test('length-prefixed scoped key has no delimiter collision', async () => {
 })
 
 test('scope installation/session_ref mismatch is rejected', async () => {
-  const { sdk, calls } = fakes()
-  const adapter = createAdapter({ sdk })
+  const { web, calls } = webOnly()
+  const adapter = createAdapter({ web, installationId: 'dsh-install' })
   await assert.rejects(
     () => adapter.sendMessage({ text: 'x', requestId: 'r', sessionId: 's' }, { ...scope, installation_id: 'other' }),
     /installation_id/,
@@ -226,26 +238,57 @@ test('scope installation/session_ref mismatch is rejected', async () => {
   assert.equal(calls.prompts.length, 0)
 })
 
-test('cached requestId with different transport is a conflict', async () => {
-  const { sdk, web, calls } = fakes()
-  const adapter = createAdapter({ sdk, web })
-  const sessionRef = ref()
-  await adapter.sendMessage({ text: 'hi', requestId: 'tr', sessionRef, transport: 'sdk' }, scope)
+test('SDK transport send is typed UNSUPPORTED and never prompts', async () => {
+  const { sdk, calls } = fakes()
+  const adapter = createAdapter({ sdk })
   await assert.rejects(
-    () => adapter.sendMessage({ text: 'hi', requestId: 'tr', sessionRef, transport: 'web' }, scope),
-    /payload\/transport/,
+    () => adapter.sendMessage({ text: 'hi', requestId: 'sdk-1', sessionRef: ref() }, scope),
+    error => error.code === 'UNSUPPORTED' && /web transport/.test(error.message),
   )
+  assert.equal(calls.prompts.length, 0)
+})
+
+test('mixed transports require discovery metadata or explicit transport; never guess SDK', async () => {
+  const { sdk, web, calls } = fakes()
+  const fresh = createAdapter({ sdk, web })
+  await assert.rejects(
+    () => fresh.sendMessage({ text: 'hi', requestId: 'guess', sessionRef: ref('web-1') }, scope),
+    error => error.code === 'UNSUPPORTED' && /discovery/.test(error.message),
+  )
+  assert.equal(calls.prompts.length, 0)
+  // discovery через web фиксирует транспорт; fresh-процесс с явным transport
+  // из discovery metadata отправляет в тот же web и не трогает SDK.
+  const listed = await fresh.listSessions({}, scope)
+  assert.deepEqual(listed.sessions[0].transports, ['web'])
+  await assert.rejects(
+    () => fresh.sendMessage({ text: 'hi', requestId: 'wrong', sessionRef: ref('web-1'), transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  const sent = await fresh.sendMessage({
+    text: 'hi', requestId: 'right', sessionRef: ref('web-1'),
+  }, scope)
+  assert.equal(sent.accepted, true)
+  assert.equal(sent.transport, 'web')
   assert.equal(calls.prompts.length, 1)
+
+  // Core создаёт новый процесс адаптера на задачу: discovery metadata из
+  // прошлого процесса передаётся явным transport, и fresh-процесс не уходит в SDK.
+  const restarted = createAdapter({ sdk, web })
+  const explicit = await restarted.sendMessage({
+    text: 'hi', requestId: 'right-new-process', sessionRef: ref('web-1'), transport: 'web',
+  }, scope)
+  assert.equal(explicit.accepted, true)
+  assert.equal(explicit.transport, 'web')
+  assert.equal(calls.prompts.length, 2)
+  await restarted.shutdown()
 })
 
 test('disconnect after send keeps ambiguous and never repeats prompt', async () => {
-  const { sdk, calls } = fakes()
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
+  const { web, calls } = webOnly(async () => {
     throw new Error('socket reset (EOF)')
-  }
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  })
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'eof', sessionRef }, scope), /reset/)
   await assert.rejects(
     () => adapter.sendMessage({ text: 'hi', requestId: 'eof', sessionRef }, scope),
@@ -255,20 +298,18 @@ test('disconnect after send keeps ambiguous and never repeats prompt', async () 
 })
 
 test('proven pre-send rejection is recoverable', async () => {
-  const { sdk, calls } = fakes()
   let attempt = 0
-  sdk.prompt = async (target, text, requestId) => {
+  const { web, calls } = webOnly(async target => {
     attempt += 1
-    calls.prompts.push({ target, text, requestId })
     if (attempt === 1) {
       const error = new Error('dsh не найден')
       error.beforeSend = true
       throw error
     }
     return { sessionId: target.native_session_id, accepted: true }
-  }
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  })
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   await assert.rejects(() => adapter.sendMessage({ text: 'hi', requestId: 'pre', sessionRef }, scope), /не найден/)
   const result = await adapter.sendMessage({ text: 'hi', requestId: 'pre', sessionRef }, scope)
   assert.equal(result.accepted, true)
@@ -276,29 +317,24 @@ test('proven pre-send rejection is recoverable', async () => {
 })
 
 test('accepted is derived from upstream and mismatched session is not accepted', async () => {
-  const { sdk, calls } = fakes()
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
-    return { sessionId: target.native_session_id, accepted: true, raw: { accepted: false } }
-  }
-  const adapter = createAdapter({ sdk })
-  const sessionRef = ref()
+  let mode = 'false'
+  const { web, calls } = webOnly(async target => {
+    if (mode === 'false') return { sessionId: target.native_session_id, accepted: true, raw: { accepted: false } }
+    if (mode === 'true') return { sessionId: target.native_session_id, accepted: true, raw: { accepted: true } }
+    return { sessionId: 'other-session', accepted: true, raw: { accepted: true } }
+  })
+  const adapter = createAdapter({ web })
+  const sessionRef = ref('web-1')
   const rejected = await adapter.sendMessage({ text: 'hi', requestId: 'false', sessionRef }, scope)
   assert.equal(rejected.accepted, false)
   assert.deepEqual(rejected.session_ref, sessionRef)
 
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
-    return { sessionId: target.native_session_id, accepted: true, raw: { accepted: true } }
-  }
+  mode = 'true'
   const accepted = await adapter.sendMessage({ text: 'hi', requestId: 'true', sessionRef }, scope)
   assert.equal(accepted.accepted, true)
   assert.deepEqual(accepted.session_ref, sessionRef)
 
-  sdk.prompt = async (target, text, requestId) => {
-    calls.prompts.push({ target, text, requestId })
-    return { sessionId: 'other-session', accepted: true, raw: { accepted: true } }
-  }
+  mode = 'foreign'
   const foreign = await adapter.sendMessage({ text: 'hi', requestId: 'foreign-session', sessionRef }, scope)
   assert.equal(foreign.accepted, false)
   assert.equal(calls.prompts.length, 3)
@@ -343,4 +379,96 @@ test('SDK history is normalized to versioned blocks with full session_ref', asyn
     () => adapter.getHistory({ sessionRef }, scope),
     error => error.code === 'INCOMPATIBLE_VERSION',
   )
+})
+
+test('unavailable SDK is excluded from configured transports and single web works without explicit', async () => {
+  const { sdk, web, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден или не executable: missing-dsh'
+  const adapter = createAdapter({ sdk, web })
+  const init = adapter.initialize({ model: 'm1' })
+  assert.deepEqual(init.transports, { sdk: false, web: true })
+  assert.equal(calls.model, undefined)
+  const listed = await adapter.listSessions({}, scope)
+  assert.deepEqual(listed.sessions[0].transports, ['web'])
+  const sent = await adapter.sendMessage({ text: 'hi', requestId: 'only-web', sessionRef: ref('web-1') }, scope)
+  assert.equal(sent.accepted, true)
+  assert.equal(sent.transport, 'web')
+  assert.equal(calls.prompts.length, 1)
+  assert.equal(calls.lists.length, 1)
+})
+
+test('explicit unavailable or unknown transport fails closed before any prompt', async () => {
+  const { sdk, web, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден'
+  const adapter = createAdapter({ sdk, web })
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'sdk-off', sessionRef: ref('web-1'), transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED' && /не сконфигурирован или недоступен/.test(error.message),
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'unknown', sessionRef: ref('web-1'), transport: 'bogus' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'empty', sessionRef: ref('web-1'), transport: '' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'num', sessionRef: ref('web-1'), transport: 7 }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 0)
+  await assert.rejects(
+    () => adapter.listSessions({ transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.listSessions({ transport: 'bogus' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+})
+
+test('unavailable SDK only fails listSessions and send closes as UNSUPPORTED', async () => {
+  const { sdk, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден'
+  const adapter = createAdapter({ sdk })
+  await assert.rejects(
+    () => adapter.listSessions({}, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'no-transport', sessionRef: ref() }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 0)
+})
+
+test('recorded discovery transport rules: single recorded, ambiguous recorded and explicit mismatch', async () => {
+  const { sdk, web, calls } = fakes()
+  const adapter = createAdapter({ sdk, web })
+  await adapter.listSessions({}, scope)
+  const recorded = await adapter.sendMessage({ text: 'hi', requestId: 'rec-1', sessionRef: ref('web-1') }, scope)
+  assert.equal(recorded.transport, 'web')
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'rec-mismatch', sessionRef: ref('web-1'), transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 1)
+  // Discovery по обоим транспортам для одной сессии: без явного transport fail-closed.
+  const { sdk: sdkBoth, web: webBoth, calls: bothCalls } = fakes({ sdkList: true })
+  sdkBoth.listSessions = async () => {
+    bothCalls.lists.push('sdk')
+    return [{ sessionId: 'web-1' }]
+  }
+  const both = createAdapter({ sdk: sdkBoth, web: webBoth })
+  await both.listSessions({ transport: 'web' }, scope)
+  await both.listSessions({ transport: 'sdk' }, scope)
+  await assert.rejects(
+    () => both.sendMessage({ text: 'hi', requestId: 'ambig', sessionRef: ref('web-1') }, scope),
+    error => error.code === 'UNSUPPORTED' && /нескольких транспортах/.test(error.message),
+  )
+  assert.equal(bothCalls.prompts.length, 0)
 })

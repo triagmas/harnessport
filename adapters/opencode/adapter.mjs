@@ -66,7 +66,7 @@ export class OpenCodeAdapter {
 
   constructor({
     environmentId = process.env.HARNESSPORT_OPENCODE_ENVIRONMENT ?? null,
-    installationId = process.env.HARNESSPORT_OPENCODE_INSTALLATION ?? 'opencode',
+    installationId = process.env.HARNESSPORT_OPENCODE_INSTALLATION ?? null,
     endpoint = process.env.HARNESSPORT_OPENCODE_ENDPOINT ?? null,
     auth = process.env.HARNESSPORT_OPENCODE_AUTH ?? null,
     dataRoot = process.env.HARNESSPORT_OPENCODE_DATA ?? resolve(homedir(), '.local/share/opencode'),
@@ -120,10 +120,28 @@ export class OpenCodeAdapter {
 
   #dataRoot
   #binding(scope) {
-    if (!this.#environmentId) fail('NOT_INSTALLED', 'OpenCode environment binding не сконфигурирован (HARNESSPORT_OPENCODE_ENVIRONMENT)')
-    if (scope?.environment_id !== this.#environmentId) fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует OpenCode binding')
-    if (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId) fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует OpenCode installation')
-    return scope.environment_id
+    const environmentId = scope?.environment_id
+    if (typeof this.#environmentId === 'string' && this.#environmentId.length > 0) {
+      if (environmentId !== this.#environmentId) fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует OpenCode binding')
+    } else if (typeof environmentId !== 'string' || environmentId.length === 0) {
+      fail('NOT_INSTALLED', 'OpenCode environment binding не сконфигурирован (HARNESSPORT_OPENCODE_ENVIRONMENT)')
+    }
+    this.#installation(scope)
+    return environmentId
+  }
+
+  // Явная установка конструктора (standalone/env) фиксирована; иначе
+  // установка приходит из доверенного operator binding через RequestScope.
+  #installation(scope) {
+    const requested = scope?.installation_id
+    if (typeof this.#installationId === 'string' && this.#installationId.length > 0) {
+      if (requested !== undefined && requested !== this.#installationId) {
+        fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует OpenCode installation')
+      }
+      return this.#installationId
+    }
+    if (typeof requested === 'string' && requested.length > 0) return requested
+    return 'opencode'
   }
 
   #availability() {
@@ -273,6 +291,7 @@ export class OpenCodeAdapter {
 
   async listSessions(params, scope) {
     const environmentId = this.#binding(scope)
+    const installationId = this.#installation(scope)
     if (!this.#endpoint) {
       const available = this.#availability()
       if (available.cli || available.data) fail('UNSUPPORTED', 'OpenCode найден, но endpoint не сконфигурирован')
@@ -292,7 +311,7 @@ export class OpenCodeAdapter {
         seen.add(item.id)
         if (item.projectID !== undefined && item.projectID !== null && typeof item.projectID !== 'string') fail('INCOMPATIBLE_VERSION', 'OpenCode projectID некорректен')
         sessions.push(sessionRef({
-          environmentId, installationId: this.#installationId, nativeSessionId: item.id,
+          environmentId, installationId, nativeSessionId: item.id,
           projectId: typeof item.projectID === 'string' ? item.projectID : null,
         }))
       }
@@ -309,6 +328,7 @@ export class OpenCodeAdapter {
 
   async getHistory(params, scope) {
     const environmentId = this.#binding(scope)
+    const installationId = this.#installation(scope)
     if (!this.#endpoint) {
       const available = this.#availability()
       if (available.cli || available.data) fail('UNSUPPORTED', 'OpenCode найден, но endpoint не сконфигурирован')
@@ -317,7 +337,7 @@ export class OpenCodeAdapter {
     const ref = params?.sessionRef
     if (!ref || ref.installation?.engine_id !== ENGINE_ID
       || ref.installation?.environment_id !== environmentId
-      || ref.installation?.installation_id !== this.#installationId
+      || ref.installation?.installation_id !== installationId
       || typeof ref.native_session_id !== 'string' || ref.native_session_id.length === 0) {
       fail('PERMISSION_REQUIRED', 'OpenCode sessionRef вне trusted scope')
     }
@@ -326,7 +346,7 @@ export class OpenCodeAdapter {
       const scoped = scope.session_ref
       if (scoped?.native_session_id !== ref.native_session_id
         || scoped?.installation?.environment_id !== environmentId
-        || scoped?.installation?.installation_id !== this.#installationId
+        || scoped?.installation?.installation_id !== installationId
         || scoped?.installation?.engine_id !== ENGINE_ID) fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef')
     }
     const budget = this.#operationBudget()
@@ -364,13 +384,12 @@ export class OpenCodeAdapter {
   }
 
   #attachmentRef(params, scope) {
-    if (!this.#environmentId) fail('NOT_INSTALLED', 'OpenCode environment binding не сконфигурирован')
-    if (scope?.environment_id !== this.#environmentId) fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует OpenCode binding')
-    if (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId) fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует OpenCode installation')
+    const environmentId = this.#binding(scope)
+    const installationId = this.#installation(scope)
     const ref = params?.sessionRef
     if (!ref || ref.installation?.engine_id !== ENGINE_ID
-      || ref.installation?.environment_id !== this.#environmentId
-      || ref.installation?.installation_id !== this.#installationId
+      || ref.installation?.environment_id !== environmentId
+      || ref.installation?.installation_id !== installationId
       || typeof ref.native_session_id !== 'string' || !SESSION_ID.test(ref.native_session_id)) {
       fail('PERMISSION_REQUIRED', 'OpenCode attach sessionRef вне trusted scope')
     }
@@ -439,8 +458,10 @@ export class OpenCodeAdapter {
   #boundAttachment(params, scope) {
     const attachment = this.#attachments.get(params?.attachmentId)
     if (!attachment) fail('SESSION_NOT_FOUND', 'OpenCode attachment не найден')
-    if (scope?.environment_id !== this.#environmentId
-      || (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId)
+    const environmentId = this.#binding(scope)
+    const installationId = this.#installation(scope)
+    if (environmentId !== attachment.sessionRef.installation.environment_id
+      || installationId !== attachment.sessionRef.installation.installation_id
       || !scope?.session_ref || !this.#sameRef(scope.session_ref, attachment.sessionRef)) {
       fail('PERMISSION_REQUIRED', 'attachment scope не совпадает с привязанным SessionRef')
     }
@@ -505,7 +526,14 @@ export class OpenCodeAdapter {
         let buffer = ''
         let discarding = false
         let progressed = false
-        let idleTimer = setTimeout(() => controller.abort(), this.#attachIdleTimeoutMs)
+        let idleTimer = null
+        // Idle — это отсутствие подтверждённых событий, а не возраст соединения:
+        // активный поток не должен переподключаться каждые attachIdleTimeoutMs.
+        const armIdleTimer = () => {
+          clearTimeout(idleTimer)
+          idleTimer = setTimeout(() => controller.abort(), this.#attachIdleTimeoutMs)
+        }
+        armIdleTimer()
         try {
           for (;;) {
             const { done, value } = await reader.read()
@@ -527,7 +555,11 @@ export class OpenCodeAdapter {
               const normalized = this.#normalizeEvent(parsed.raw, attachment.sessionRef)
               if (!normalized) continue
               if (parsed.id) attachment.lastEventId = parsed.id
-              if (this.#pushEvent(attachment, normalized)) { progressed = true; attachment.attempts = 0 }
+              if (this.#pushEvent(attachment, normalized)) {
+                progressed = true
+                attachment.attempts = 0
+                armIdleTimer()
+              }
             }
             if (buffer.length > this.#attachFrameBytes) {
               attachment.gap = true

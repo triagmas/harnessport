@@ -95,6 +95,18 @@ async fn mock_adapter_lists_sessions_and_history() {
             },
             expires_at: SystemTime::now() + Duration::from_secs(300),
         },
+        Grant {
+            id: "grant-history-session".to_string(),
+            permission: "history.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: Some("mock-install".to_string()),
+                engine_id: Some("mock".to_string()),
+                session_ref: Some(session_for_read.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
     ]);
     let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
@@ -128,6 +140,66 @@ async fn mock_adapter_lists_sessions_and_history() {
         history.get("source").and_then(|v| v.as_str()),
         Some("mock"),
         "история помечена как mock"
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn mock_history_read_requires_exact_grant_not_session_read() {
+    use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+    use std::time::{Duration, SystemTime};
+    let session_for_read = session_for("mock");
+    let grants = GrantStore::from([
+        Grant {
+            id: "grant-read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: None,
+                engine_id: None,
+                session_ref: None,
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+        Grant {
+            id: "grant-read-session".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: Some("mock-install".to_string()),
+                engine_id: Some("mock".to_string()),
+                session_ref: Some(session_for_read.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+    ]);
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([
+                Capability::supported("session.read"),
+                Capability::supported("history.read"),
+            ]),
+            grants,
+        );
+    let history = adapter.get_history(session_for_read).await;
+    assert!(
+        matches!(&history, Err(error) if error.code == ErrorCode::PermissionRequired),
+        "session.read не должен подразумевать history.read: {history:?}"
+    );
+    let sessions = adapter
+        .list_sessions(environment("env-mock"))
+        .await
+        .expect("list остаётся доступным");
+    assert_eq!(
+        sessions
+            .get("sessions")
+            .and_then(|value| value.as_array())
+            .map(Vec::len),
+        Some(1)
     );
     adapter.shutdown().await;
 }
@@ -1343,6 +1415,270 @@ async fn db_refusal_releases_ram_so_retry_after_release_works() {
         .claim_request("env-mock", "install-1", "req-ram")
         .expect("повтор после снятия строки");
     assert!(retried, "RAM-бронь не должна помнить отказ БД");
+    drop(state);
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn final_dispatch_gate_denial_after_ledger_wait_blocks_ipc_and_duplicate() {
+    // Финальный admission fence вызывается внутри owned send-задачи после
+    // durable mark/RAM-ledger/process-lock и до IPC. Держим RAM-ledger guard,
+    // дожидаемся dispatched-строки, затем отзываем policy: отправка обязана
+    // завершиться PermissionRequired без единого IPC, а повтор — deduplicated.
+    use harnessport_protocol::capability::CapabilitySet;
+    use harnessport_protocol::errors::PortError;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let directory = std::env::temp_dir().join(format!("dedupe-final-fence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+    let session = session_for("mock");
+    let deny = Arc::new(AtomicBool::new(false));
+    let gate_deny = Arc::clone(&deny);
+    let adapter = state
+        .start_adapter(mock_manifest_for_send())
+        .await
+        .expect("адаптер")
+        .with_policy(
+            CapabilitySet::from([Capability::supported("session.send")]),
+            grants_for(&session),
+        )
+        .with_dispatch_gate(move || {
+            if gate_deny.load(Ordering::SeqCst) {
+                Err(PortError::permission_required(
+                    "policy revoked before dispatch",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+    let adapter_slot = Arc::new(tokio::sync::Mutex::new(adapter));
+
+    // Захватываем RAM-ledger ДО отправки: воркер дойдёт до dispatched-строки
+    // в SQLite и остановится на ожидании ledger-guard, не дойдя до финального
+    // gate и IPC.
+    let ledger = state.idempotency_ledger();
+    let ledger_guard = ledger.lock().await;
+    let send_slot = Arc::clone(&adapter_slot);
+    let send_task = tokio::spawn(async move {
+        let mut adapter = send_slot.lock().await;
+        adapter
+            .send_message(
+                session.clone(),
+                "раз".to_string(),
+                "req-final-fence".to_string(),
+            )
+            .await
+    });
+
+    let connection = rusqlite::Connection::open(directory.join("registry.sqlite")).expect("conn");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status: Option<String> = connection
+            .query_row(
+                "SELECT status FROM request_ledger
+                 WHERE environment_id = 'env-mock' AND installation_id = 'mock-install'
+                   AND engine_id = 'mock' AND request_id = 'req-final-fence'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if status.as_deref() == Some("dispatched") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dispatched-строка не появилась: {status:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    deny.store(true, Ordering::SeqCst);
+    drop(ledger_guard);
+    let error = send_task
+        .await
+        .expect("send task")
+        .expect_err("финальный gate обязан отклонить отправку");
+    assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+    assert_eq!(error.message, "policy revoked before dispatch");
+
+    {
+        let mut adapter = adapter_slot.lock().await;
+        let count = adapter
+            .call("sendCount", serde_json::json!({}))
+            .await
+            .expect("счётчик");
+        assert_eq!(count.as_u64(), Some(0), "отказ fence не должен делать IPC");
+    }
+    {
+        let ledger = state.idempotency_ledger();
+        assert!(
+            ledger.lock().await.is_empty(),
+            "RAM-бронь должна быть снята после финального отказа"
+        );
+    }
+    let status: String = connection
+        .query_row(
+            "SELECT status FROM request_ledger
+             WHERE environment_id = 'env-mock' AND installation_id = 'mock-install'
+               AND engine_id = 'mock' AND request_id = 'req-final-fence'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("dispatched-строка остаётся");
+    assert_eq!(
+        status, "dispatched",
+        "durable dispatched остаётся и блокирует повтор"
+    );
+
+    let duplicate = {
+        let mut adapter = adapter_slot.lock().await;
+        adapter
+            .send_message(
+                session.clone(),
+                "два".to_string(),
+                "req-final-fence".to_string(),
+            )
+            .await
+            .expect("повтор после dispatched — deduplicated, не ошибка")
+    };
+    assert_eq!(
+        duplicate.get("deduplicated").and_then(|v| v.as_bool()),
+        Some(true),
+        "{duplicate:?}"
+    );
+    assert_eq!(
+        duplicate.get("status").and_then(|v| v.as_str()),
+        Some("outcome_unknown"),
+        "{duplicate:?}"
+    );
+    {
+        let mut adapter = adapter_slot.lock().await;
+        let count = adapter
+            .call("sendCount", serde_json::json!({}))
+            .await
+            .expect("счётчик");
+        assert_eq!(
+            count.as_u64(),
+            Some(0),
+            "повтор после отказа не должен отправлять"
+        );
+        adapter.shutdown().await;
+    }
+    drop(connection);
+    drop(adapter_slot);
+    drop(state);
+    std::fs::remove_dir_all(&directory).expect("очистка");
+}
+
+fn write_manifest_file(dir: &std::path::Path, value: &serde_json::Value) -> PathBuf {
+    let path = dir.join("manifest.json");
+    std::fs::write(&path, serde_json::to_vec(value).expect("manifest json")).expect("manifest");
+    path
+}
+
+fn mock_manifest_value(engine: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "harnessport-mock-adapter",
+        "kind": "engine-adapter",
+        "version": "0.1.0",
+        "sdk_api": "1",
+        "engine": engine,
+        "entry": [env!("CARGO_BIN_EXE_harnessport-mock-adapter")],
+        "permissions": ["session.read", "history.read"]
+    })
+}
+
+#[tokio::test]
+async fn strict_manifest_revalidation_blocks_foreign_engine_and_invalid_shape_before_spawn() {
+    let directory =
+        std::env::temp_dir().join(format!("dedupe-strict-manifest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("tmp");
+    let state = harnessport_core::api::CoreState::new(&directory).expect("Core");
+
+    // Валидный манифест с точным engine запускает адаптер.
+    let valid = write_manifest_file(&directory, &mock_manifest_value("mock"));
+    let mut adapter = state
+        .start_adapter_from_manifest_path_for_engine(&valid, "mock")
+        .await
+        .expect("валидный манифест запускается");
+    adapter.shutdown().await;
+
+    // Чужой engine отклоняется до spawn (PermissionRequired, не ошибка spawn).
+    let foreign = write_manifest_file(&directory, &mock_manifest_value("dsh"));
+    let error = state
+        .start_adapter_from_manifest_path_for_engine(&foreign, "mock")
+        .await
+        .expect_err("manifest.engine обязан совпасть с binding");
+    assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+    assert!(
+        error.message.contains("manifest.engine"),
+        "{}",
+        error.message
+    );
+
+    // Неизвестное поле файла — strict parse до spawn.
+    let mut unknown = mock_manifest_value("mock");
+    unknown["extra"] = serde_json::json!(true);
+    let unknown_path = write_manifest_file(&directory, &unknown);
+    let error = state
+        .start_adapter_from_manifest_path_for_engine(&unknown_path, "mock")
+        .await
+        .expect_err("unknown field");
+    assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+    assert!(error.message.contains("unknown field"), "{}", error.message);
+
+    // Битый JSON и чужой kind — fail-closed до spawn.
+    std::fs::write(&unknown_path, r#"{"id":"broken"#).expect("broken");
+    let error = state
+        .start_adapter_from_manifest_path_for_engine(&unknown_path, "mock")
+        .await
+        .expect_err("malformed JSON");
+    assert_eq!(error.code, ErrorCode::InvalidInput, "{error:?}");
+    assert!(error.message.contains("манифест JSON"), "{}", error.message);
+
+    let mut runtime = mock_manifest_value("mock");
+    runtime["kind"] = serde_json::json!("runtime-provider");
+    runtime["engine"] = serde_json::Value::Null;
+    let runtime_path = write_manifest_file(&directory, &runtime);
+    let error = state
+        .start_adapter_from_manifest_path_for_engine(&runtime_path, "mock")
+        .await
+        .expect_err("RuntimeProvider rejected");
+    assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
+    assert!(error.message.contains("EngineAdapter"), "{}", error.message);
+
+    // Подмена файла после конфигурации: повторный запуск снова читает и
+    // проверяет strict-манифест и отклоняет запуск до spawn.
+    let changed = write_manifest_file(&directory, &mock_manifest_value("dsh"));
+    let error = state
+        .start_adapter_from_manifest_path_for_engine(&changed, "mock")
+        .await
+        .expect_err("подменённый engine отклонён");
+    assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real = write_manifest_file(&directory, &mock_manifest_value("mock"));
+        let link = directory.join("link-manifest.json");
+        let _ = std::fs::remove_file(&link);
+        symlink(&real, &link).expect("symlink");
+        let error = state
+            .start_adapter_from_manifest_path_for_engine(&link, "mock")
+            .await
+            .expect_err("symlink отклоняется");
+        assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+        assert!(
+            error.message.contains("не обычный файл"),
+            "{}",
+            error.message
+        );
+    }
+
     drop(state);
     std::fs::remove_dir_all(&directory).expect("очистка");
 }

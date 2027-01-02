@@ -359,3 +359,379 @@ for raw in sys.stdin:
     }
     assert!(!invocation.contains("PRIVATE-KEY-CANARY"));
 }
+
+const FAKE_REMOTE_CONNECTOR: &str = r#"#!/usr/bin/python3
+import sys, json, time
+MARKER = __MARKER__
+sessions = [{
+    "installation": {"environment_id": "env-remote", "engine_id": "dsh", "installation_id": "remote-install"},
+    "native_session_id": "remote-ses-1",
+    "project_id": "remote-proj"
+}]
+caps = [
+    {"name": "session.read", "supported": True, "reason": None, "limits": None},
+    {"name": "history.read", "supported": True, "reason": None, "limits": None},
+    {"name": "session.send", "supported": True, "reason": None, "limits": None}
+]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    request = json.loads(line)
+    rid = request.get("id")
+    method = request.get("method")
+    params = request.get("params") or {}
+    if method == "initialize":
+        result = {"protocol_version": "r8b/1", "environment_id": "env-remote", "connector_id": "connector-1",
+                  "host_os": "linux", "capabilities": [], "journal_epoch": 5}
+    elif method == "runtime.inventory":
+        result = {"inventory": {"runtimes": [], "containers": []}}
+    elif method == "adapter.open":
+        result = {"adapter_id": params.get("adapter_id"), "engine_id": "dsh", "opened": True}
+    elif method == "adapter.close":
+        result = {"adapter_id": params.get("adapter_id"), "closed": True}
+    elif method == "adapter.rpc":
+        m = params.get("method")
+        if m == "detect":
+            result = caps
+        elif m == "listSessions":
+            result = {"sessions": sessions}
+        elif m == "getHistory":
+            result = {"schema": "harnessport.history.v1", "session_ref": sessions[0], "messages": []}
+        else:
+            result = {}
+    elif method == "adapter.dispatch":
+        payload = params.get("params") or {}
+        with open(MARKER, "a", encoding="utf-8") as handle:
+            handle.write("dispatch\n")
+        time.sleep(30)
+        result = {"accepted": True, "requestId": payload.get("requestId"), "status": "completed",
+                  "sendCount": 1, "session_ref": payload.get("sessionRef")}
+    elif method == "adapter.dispatch_status":
+        result = {"found": False, "entry": None}
+    elif method == "events.subscribe":
+        result = {"cursor": 0, "journal_epoch": 5}
+    elif method == "events.poll":
+        result = {"events": [], "next_cursor": params.get("cursor", 0), "journal_epoch": 5}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn env_grant(permission: &str, expires: u64) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("g-{permission}"),
+        "permission": permission,
+        "expires_at_unix_ms": expires,
+        "scope": {"environment_id": "env-remote", "installation_id": null, "session_ref": null, "task_id": null}
+    })
+}
+
+fn write_fake_connector_ssh(ssh: &Path, marker: &Path) {
+    let marker_json = serde_json::to_string(&marker.display().to_string()).expect("marker json");
+    let script = FAKE_REMOTE_CONNECTOR.replace("__MARKER__", &marker_json);
+    std::fs::write(ssh, script).expect("fake ssh");
+    std::fs::set_permissions(ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+}
+
+#[test]
+fn r8b_only_startup_discovers_remote_session_and_recovers_task_after_restart() {
+    let root = temp_root("binding-startup");
+    let (ssh, identity, known, _ssh_config) = write_ssh_files(&root);
+    let marker = root.join("dispatch.marker");
+    write_fake_connector_ssh(&ssh, &marker);
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+        + 300_000;
+    let mut config = base_config(&ssh, &identity, &known, true);
+    config["adapter_bindings"] = serde_json::json!([{
+        "host_id": "prod",
+        "adapter_id": "remote-adapter",
+        "installation_id": "remote-install",
+        "engine_id": "dsh"
+    }]);
+    let mut grants = config["grants"].as_array().expect("grants").clone();
+    for permission in [
+        "session.read",
+        "history.read",
+        "session.send",
+        "task.read",
+        "task.cancel",
+    ] {
+        grants.push(env_grant(permission, expires));
+    }
+    config["grants"] = serde_json::Value::Array(grants);
+    let config_path = write_config(&root, &config);
+
+    let daemon = start_daemon(&root, Some(&config_path));
+    let environments = request(&daemon, "GET", "/v1/environments", "");
+    assert!(environments.starts_with("HTTP/1.1 200"), "{environments}");
+    assert!(
+        body(&environments).contains("env-remote") && body(&environments).contains("remote_host"),
+        "r8b-only startup обязан зарегистрировать remote environment: {environments}"
+    );
+    let engines = request(&daemon, "GET", "/v1/remote-hosts/prod/engines", "");
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let engines: serde_json::Value = serde_json::from_str(body(&engines)).expect("engines json");
+    let listed = engines["engines"].as_array().expect("engine list");
+    assert!(
+        listed.iter().any(|engine| {
+            engine["installation_id"] == "remote-install"
+                && engine["sessions"][0]["native_session_id"] == "remote-ses-1"
+        }),
+        "remote discovery без ручного env setup должен вернуть сессию: {engines}"
+    );
+    let sessions = request(&daemon, "GET", "/v1/sessions?environment_id=env-remote", "");
+    assert!(sessions.starts_with("HTTP/1.1 200"), "{sessions}");
+    assert!(
+        body(&sessions).contains("remote-ses-1"),
+        "FK-зависимая session row должна сохраниться после регистрации environment: {sessions}"
+    );
+
+    let task_body = serde_json::json!({
+        "session_ref": {
+            "installation": {"environment_id": "env-remote", "engine_id": "dsh", "installation_id": "remote-install"},
+            "native_session_id": "remote-ses-1",
+            "project_id": "remote-proj"
+        },
+        "request_id": "remote-restart-1",
+        "text": "interrupted remote task"
+    })
+    .to_string();
+    let address = daemon.address.clone();
+    let token = daemon.token.clone();
+    let worker = std::thread::spawn(move || {
+        let _ = request_raw(&address, Some(&token), "POST", "/v1/tasks", &task_body);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "remote dispatch не дошёл до фейкового коннектора"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    drop(daemon);
+    let _ = worker.join();
+
+    let restarted = start_daemon(&root, Some(&config_path));
+    let tasks = request(&restarted, "GET", "/v1/tasks", "");
+    assert!(tasks.starts_with("HTTP/1.1 200"), "{tasks}");
+    assert!(
+        body(&tasks).contains("disconnected"),
+        "r8b-only restart обязан восстановить прерванную задачу: {tasks}"
+    );
+}
+
+#[test]
+fn r8b_remote_environment_colliding_with_local_binding_is_rejected_before_ssh() {
+    let root = temp_root("collision");
+    let (ssh, identity, known, _ssh_config) = write_ssh_files(&root);
+    let marker = root.join("ssh-spawned");
+    std::fs::write(
+        &ssh,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .expect("ssh");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    let r8b = base_config(&ssh, &identity, &known, false);
+    let r8b_path = write_config(&root, &r8b);
+
+    let manifest = std::fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/pi/manifest.json"),
+    )
+    .expect("manifest");
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+        + 120_000;
+    let r7 = serde_json::json!({
+        "bindings": [{
+            "manifest": manifest.display().to_string(),
+            "environment_id": "env-remote",
+            "installation_id": "local-install",
+            "engine_id": "pi"
+        }],
+        "environments": [{
+            "id": "env-remote", "host_os": "linux", "kind": "wsl_distro",
+            "locator": "local://env-remote", "state": "online"
+        }],
+        "grants": [{
+            "id": "g-read", "permission": "session.read", "expires_at_unix_ms": expires,
+            "scope": {"environment_id": "env-remote"}
+        }]
+    });
+    let r7_path = root.join("r7.json");
+    std::fs::write(&r7_path, serde_json::to_vec_pretty(&r7).expect("json")).expect("r7 config");
+
+    let state_dir = root.join("state");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--state")
+        .arg(&state_dir)
+        .arg("--r7-config")
+        .arg(&r7_path)
+        .arg("--r8b-config")
+        .arg(&r8b_path)
+        .env("HARNESSPORT_ALLOW_BOOT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn harnessportd");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            assert!(
+                !status.success(),
+                "коллизия environment id должна завершить запуск"
+            );
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            assert!(
+                stderr.contains("IdentityMismatch") || stderr.contains("конфликт"),
+                "ожидался typed отказ коллизии: {stderr}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon не отклонил коллизию environment id"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !marker.exists(),
+        "SSH не должен запускаться при отклонённой коллизии"
+    );
+}
+
+#[test]
+fn second_core_same_state_is_rejected_before_ssh_and_first_stays_owner() {
+    let root = temp_root("second-core");
+    let first = start_daemon(&root, None);
+    let token_before = std::fs::read_to_string(root.join("state/api-token")).expect("token");
+
+    let (ssh, identity, known, _ssh_config) = write_ssh_files(&root);
+    let marker = root.join("ssh-spawned");
+    std::fs::write(
+        &ssh,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .expect("ssh");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    let config = base_config(&ssh, &identity, &known, true);
+    let config_path = write_config(&root, &config);
+
+    let mut second = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--state")
+        .arg(root.join("state"))
+        .arg("--r8b-config")
+        .arg(&config_path)
+        .env("HARNESSPORT_ALLOW_BOOT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn second harnessportd");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stderr = loop {
+        if let Some(status) = second.try_wait().expect("try_wait") {
+            assert!(!status.success(), "второй Core не должен стартовать");
+            let mut stderr = String::new();
+            if let Some(mut pipe) = second.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            break stderr;
+        }
+        assert!(Instant::now() < deadline, "второй Core не завершился");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        stderr.contains("уже используется") || stderr.contains("Conflict"),
+        "ожидался typed отказ блокировки: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "второй Core не должен запускать SSH до блокировки"
+    );
+    let token_after = std::fs::read_to_string(root.join("state/api-token")).expect("token");
+    assert_eq!(
+        token_before, token_after,
+        "второй Core не должен переписывать token"
+    );
+    let hosts = request(&first, "GET", "/v1/remote-hosts", "");
+    assert!(
+        hosts.starts_with("HTTP/1.1 200"),
+        "первый Core должен остаться рабочим: {hosts}"
+    );
+    assert_eq!(body(&hosts), r#"{"hosts":[]}"#);
+}
+
+#[test]
+fn busy_loopback_port_writes_no_state_and_spawns_no_child() {
+    let root = temp_root("busy-port");
+    let (ssh, identity, known, _ssh_config) = write_ssh_files(&root);
+    let marker = root.join("ssh-spawned");
+    std::fs::write(
+        &ssh,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .expect("ssh");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    let config = base_config(&ssh, &identity, &known, true);
+    let config_path = write_config(&root, &config);
+    let state_dir = root.join("state");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hold port");
+    let address = listener.local_addr().expect("addr");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+        .arg("--bind")
+        .arg(address.to_string())
+        .arg("--state")
+        .arg(&state_dir)
+        .arg("--r8b-config")
+        .arg(&config_path)
+        .env("HARNESSPORT_ALLOW_BOOT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn harnessportd on busy port");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stderr = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            assert!(
+                !status.success(),
+                "занятый порт должен завершить запуск ошибкой"
+            );
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            break stderr;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon не завершился на занятом порту"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        stderr.contains("bind") || stderr.contains("Address already in use"),
+        "ожидалась ошибка bind: {stderr}"
+    );
+    assert!(
+        !state_dir.exists(),
+        "занятый порт не должен создавать каталог состояния"
+    );
+    assert!(!marker.exists(), "занятый порт не должен запускать SSH");
+    drop(listener);
+}

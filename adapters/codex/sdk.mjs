@@ -31,6 +31,7 @@ export class CodexSource {
   #limits
   #opendir
   #skipped
+  #scanInfo = { truncated: false, reason: null }
 
   constructor({ sessionsRoot, limits = {}, opendir = opendirSync }) {
     this.#root = resolve(sessionsRoot)
@@ -40,6 +41,8 @@ export class CodexSource {
   }
 
   skipped() { return { ...this.#skipped } }
+
+  scanInfo() { return { ...this.#scanInfo } }
 
   #assertReady() {
     if (!existsSync(this.#root)) throw new CodexError('NOT_INSTALLED', `каталог Codex sessions не найден: ${this.#root}`)
@@ -200,14 +203,18 @@ export class CodexSource {
   async list() {
     this.#assertReady()
     this.#skipped = { malformed: 0, symlink: 0, oversized: 0, nested: 0, unsupported: 0 }
+    this.#scanInfo = { truncated: false, reason: null }
     const files = []
     const state = { dirs: 0, entries: 0, candidates: 0, bytes: 0 }
+    let stop = false
     const walk = async (dir, depth) => {
+      if (stop) return
       if (state.dirs >= this.#limits.max_dirs) throw new CodexError('ENGINE_ERROR', 'превышен лимит каталогов Codex')
       state.dirs += 1
       const handle = this.#opendir(dir)
       try {
         for (;;) {
+          if (stop) break
           const entry = handle.readSync()
           if (!entry) break
           state.entries += 1
@@ -225,14 +232,18 @@ export class CodexSource {
           const real = realpathSync(path)
           if (!this.#contained(real)) continue
           const stat = statSync(real)
-          state.bytes += stat.size
-          if (state.bytes > this.#limits.max_scan_bytes) {
-            throw new CodexError('ENGINE_ERROR', 'превышен общий бюджет чтения Codex')
-          }
           if (!stat.isFile() || stat.size > this.#limits.max_file_bytes) {
             this.#skipped.oversized += 1
             continue
           }
+          if (state.bytes + stat.size > this.#limits.max_scan_bytes) {
+            // Явный partial discovery: не читаем header за пределами бюджета
+            // и не притворяемся, что список полон.
+            this.#scanInfo = { truncated: true, reason: 'max_scan_bytes' }
+            stop = true
+            break
+          }
+          state.bytes += stat.size
           const header = await this.#header(real, stat)
           if (!header) continue
           const meta = header.payload
@@ -261,7 +272,12 @@ export class CodexSource {
   async #info(id) {
     const files = await this.list()
     const matches = files.filter(file => file.id === id)
-    if (matches.length === 0) throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id} не найдена`)
+    if (matches.length === 0) {
+      if (this.#scanInfo.truncated) {
+        throw new CodexError('ENGINE_ERROR', `Codex session ${id} не проверена: discovery ограничена (${this.#scanInfo.reason})`)
+      }
+      throw new CodexError('SESSION_NOT_FOUND', `Codex session ${id} не найдена`)
+    }
     if (matches.length > 1) throw new CodexError('ENGINE_ERROR', `Codex session ${id} неоднозначна: несколько файлов`)
     return matches[0]
   }

@@ -496,8 +496,24 @@ fn owner_alive(sandbox: &OwnedSandbox) -> bool {
         && crate::r7::pid_start(pid).map(|value| value as u64) == Some(sandbox.owner_start)
 }
 
-fn reclaimable_planned(sandbox: &OwnedSandbox) -> bool {
-    sandbox.state == SandboxState::Planned && !owner_alive(sandbox)
+/// Осиротевшая durable запись бывшего Core: владелец мёртв (PID не существует
+/// либо переиспользован с другим временем старта). Для неё cleanup/conversion
+/// допустим только после bounded owned-inspect; живой чужой владелец никогда
+/// не перехватывается.
+fn orphaned_record(sandbox: &OwnedSandbox) -> bool {
+    !owned_by_current(sandbox) && !owner_alive(sandbox)
+}
+
+/// Claim/cleanup разрешён: либо текущий владелец, либо мёртвая запись в
+/// Planned/Stopped/Interrupted. Planned без container_id — cleanup-only без
+/// runtime-вызова; Stopped/Interrupted с container_id проходят точный
+/// owned-inspect перед мутацией.
+fn reclaimable_after_restart(sandbox: &OwnedSandbox) -> bool {
+    orphaned_record(sandbox)
+        && matches!(
+            sandbox.state,
+            SandboxState::Planned | SandboxState::Stopped | SandboxState::Interrupted
+        )
 }
 
 fn key(runtime: RuntimeKind, container_id: &str) -> String {
@@ -1258,7 +1274,7 @@ async fn stop_sandbox(
     let Some(sandbox) = sandbox else {
         return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
     };
-    if !owned_by_current(&sandbox) && !reclaimable_planned(&sandbox) {
+    if !owned_by_current(&sandbox) && !reclaimable_after_restart(&sandbox) {
         return fail(PortError::new(
             ErrorCode::Conflict,
             "sandbox принадлежит другому Core",
@@ -1332,7 +1348,7 @@ async fn remove_sandbox(
     let Some(sandbox) = sandbox else {
         return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
     };
-    if !owned_by_current(&sandbox) && !reclaimable_planned(&sandbox) {
+    if !owned_by_current(&sandbox) && !reclaimable_after_restart(&sandbox) {
         return fail(PortError::new(
             ErrorCode::Conflict,
             "sandbox принадлежит другому Core",
@@ -1375,6 +1391,7 @@ async fn remove_sandbox(
         if current.container_id.is_some()
             || current.state == SandboxState::Executing
             || current.environment_id != sandbox.environment_id
+            || (!owned_by_current(current) && !reclaimable_after_restart(current))
         {
             return fail(PortError::new(
                 ErrorCode::Conflict,
@@ -1447,7 +1464,7 @@ async fn approve_sandbox(
     let Some(sandbox) = sandbox else {
         return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
     };
-    if !owned_by_current(&sandbox) && !reclaimable_planned(&sandbox) {
+    if !owned_by_current(&sandbox) && !reclaimable_after_restart(&sandbox) {
         return fail(PortError::new(
             ErrorCode::Conflict,
             "sandbox принадлежит другому Core",
@@ -1517,23 +1534,17 @@ async fn approve_sandbox(
         }
         previous
     };
-    let mut sandbox = sandbox;
-    sandbox.owner_pid = std::process::id();
-    sandbox.owner_start = owner_start();
-    let plan = match action_plan(&sandbox, action) {
-        Ok(plan) => plan,
-        Err(error) => {
-            if let Err(error) = set_state(&state, &id, previous_state) {
-                return fail(error);
-            }
-            return fail(error);
-        }
-    };
-    // create-план уже сохранён с pinned endpoint; повторно не оборачиваем.
-    let plan = if action == "create" {
-        plan
-    } else {
-        match binder(plan, &sandbox.endpoint) {
+    let action_owned = action.to_string();
+    // После durable claim исполнение отделено от HTTP-handler: обрыв клиента
+    // не снимает будущее executor-а, ownership получает терминальное
+    // состояние (verified / approval_required / interrupted), а не зависает
+    // навсегда в executing. Handler только ждёт результат для ответа.
+    let operation = tokio::spawn(async move {
+        let action = action_owned.as_str();
+        let mut sandbox = sandbox;
+        sandbox.owner_pid = std::process::id();
+        sandbox.owner_start = owner_start();
+        let plan = match action_plan(&sandbox, action) {
             Ok(plan) => plan,
             Err(error) => {
                 if let Err(error) = set_state(&state, &id, previous_state) {
@@ -1541,249 +1552,272 @@ async fn approve_sandbox(
                 }
                 return fail(error);
             }
-        }
-    };
-    let digest = plan_digest(PlanIdentity::from_sandbox(&sandbox), &plan);
-    let plan_matches = match action {
-        "create" => sandbox.plan_digest.as_deref() == Some(digest.as_str()),
-        _ => true,
-    };
-    if !plan_matches || digest != body.plan_digest {
-        if let Err(error) = set_state(&state, &id, previous_state) {
-            return fail(error);
-        }
-        return fail(PortError::permission_required(
-            "plan_digest не совпадает с точным сохранённым планом",
-        ));
-    }
-    if action != "create" {
-        if let Err(error) = inspect_owned_bounded(&config, &sandbox).await {
-            if let Err(save_error) = set_state(&state, &id, previous_state) {
-                return fail(save_error);
+        };
+        // create-план уже сохранён с pinned endpoint; повторно не оборачиваем.
+        let plan = if action == "create" {
+            plan
+        } else {
+            match binder(plan, &sandbox.endpoint) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if let Err(error) = set_state(&state, &id, previous_state) {
+                        return fail(error);
+                    }
+                    return fail(error);
+                }
             }
-            return fail(error);
-        }
-    }
-    let outcome = match execute_bounded(&config, &plan).await {
-        Ok(outcome) => outcome,
-        Err(error) if error.code == ErrorCode::ApprovalRequired => {
+        };
+        let digest = plan_digest(PlanIdentity::from_sandbox(&sandbox), &plan);
+        let plan_matches = match action {
+            "create" => sandbox.plan_digest.as_deref() == Some(digest.as_str()),
+            _ => true,
+        };
+        if !plan_matches || digest != body.plan_digest {
             if let Err(error) = set_state(&state, &id, previous_state) {
                 return fail(error);
             }
-            return (
-                status_for(error.code),
-                Json(json!({
-                    "plan": plan,
-                    "plan_digest": digest,
-                    "approval_required": true,
-                    "error": error,
-                    "native": "NOT_VERIFIED"
-                })),
-            )
-                .into_response();
+            return fail(PortError::permission_required(
+                "plan_digest не совпадает с точным сохранённым планом",
+            ));
         }
-        Err(error) if error.code == ErrorCode::NotVerified => {
-            // Доказанный отказ сертифицированного/тестового исполнителя до
-            // dispatch (валидация плана или identity): мутация не выполнялась,
-            // ownership возвращается к предыдущему состоянию; нужен новый план.
-            if let Err(save_error) = set_state(&state, &id, previous_state) {
-                return fail(save_error);
-            }
-            return fail(error);
-        }
-        Err(error) => {
-            // Неоднозначный исход: не откатываем и не повторяем; запись
-            // помечается interrupted до ручной сверки.
-            if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+        if action != "create" {
+            if let Err(error) = inspect_owned_bounded(&config, &sandbox).await {
+                if let Err(save_error) = set_state(&state, &id, previous_state) {
+                    return fail(save_error);
+                }
                 return fail(error);
             }
-            return fail(error);
         }
-    };
-    let expected = match action {
-        "create" => PlanAction::Create,
-        "stop" => PlanAction::Stop,
-        _ => PlanAction::Remove,
-    };
-    if outcome.action != expected {
-        if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
-            return fail(error);
-        }
-        return fail(PortError::new(
-            ErrorCode::EngineError,
-            "executor вернул чужое действие",
-        ));
-    }
-    match action {
-        "create" => {
-            let Some(container_id) = outcome.container_id.clone() else {
+        let outcome = match execute_bounded(&config, &plan).await {
+            Ok(outcome) => outcome,
+            Err(error) if error.code == ErrorCode::ApprovalRequired => {
+                if let Err(error) = set_state(&state, &id, previous_state) {
+                    return fail(error);
+                }
+                return (
+                    status_for(error.code),
+                    Json(json!({
+                        "plan": plan,
+                        "plan_digest": digest,
+                        "approval_required": true,
+                        "error": error,
+                        "native": "NOT_VERIFIED"
+                    })),
+                )
+                    .into_response();
+            }
+            Err(error) if error.code == ErrorCode::NotVerified => {
+                // Доказанный отказ сертифицированного/тестового исполнителя до
+                // dispatch (валидация плана или identity): мутация не выполнялась,
+                // ownership возвращается к предыдущему состоянию; нужен новый план.
+                if let Err(save_error) = set_state(&state, &id, previous_state) {
+                    return fail(save_error);
+                }
+                return fail(error);
+            }
+            Err(error) => {
+                // Неоднозначный исход: не откатываем и не повторяем; запись
+                // помечается interrupted до ручной сверки.
                 if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
                     return fail(error);
                 }
-                return fail(PortError::new(
-                    ErrorCode::EngineError,
-                    "create не вернул container id: результат неизвестен",
-                ));
-            };
-            let mut updated = sandbox.clone();
-            updated.container_id = Some(container_id.clone());
-            // Claim продолжается до завершения start: конкурентные stop/remove
-            // не могут захватить запись, пока start в полёте.
-            updated.state = SandboxState::Executing;
-            {
-                let mut r8a = state.r8a.lock().expect("r8a");
-                r8a.sandboxes.insert(id.clone(), updated.clone());
-                let directory = state.state_dir.as_ref().clone();
-                if let Err(error) = r8a.save(&directory) {
-                    return fail(error);
-                }
-            }
-            let config = state.r8a_config.lock().expect("r8a config").clone();
-            if let Err(error) = real_execution_gate(&config, &updated, runtime) {
-                if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
-                    return fail(save_error);
-                }
                 return fail(error);
             }
-            if let Err(error) = policy_allows(&config, &updated, "create") {
-                if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
-                    return fail(save_error);
-                }
+        };
+        let expected = match action {
+            "create" => PlanAction::Create,
+            "stop" => PlanAction::Stop,
+            _ => PlanAction::Remove,
+        };
+        if outcome.action != expected {
+            if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
                 return fail(error);
             }
-            let runtime = match parse_runtime(&updated.runtime) {
-                Ok(runtime) => runtime,
-                Err(error) => return fail(error),
-            };
-            let start = match binder(
-                sandbox_start_plan(runtime, &container_id),
-                &updated.endpoint,
-            ) {
-                Ok(plan) => plan,
-                Err(error) => return fail(error),
-            };
-            match execute_bounded(&config, &start).await {
-                Ok(start_outcome) if start_outcome.action == PlanAction::Start => {
-                    // Успешный start обязан вернуть тот же container id; чужой
-                    // или отсутствующий id — неопределённый исход.
-                    if start_outcome.container_id.as_deref() != Some(container_id.as_str()) {
-                        if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
-                            return fail(error);
-                        }
-                        return fail(PortError::new(
-                            ErrorCode::EngineError,
-                            "start вернул чужой или отсутствующий container id; запись interrupted",
-                        ));
-                    }
-                    updated.state = SandboxState::Running;
-                    if let Err(error) =
-                        sync_container_environment(&state, &mut updated, EnvironmentState::Online)
-                    {
+            return fail(PortError::new(
+                ErrorCode::EngineError,
+                "executor вернул чужое действие",
+            ));
+        }
+        match action {
+            "create" => {
+                let Some(container_id) = outcome.container_id.clone() else {
+                    if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
                         return fail(error);
                     }
+                    return fail(PortError::new(
+                        ErrorCode::EngineError,
+                        "create не вернул container id: результат неизвестен",
+                    ));
+                };
+                let mut updated = sandbox.clone();
+                updated.container_id = Some(container_id.clone());
+                // Claim продолжается до завершения start: конкурентные stop/remove
+                // не могут захватить запись, пока start в полёте.
+                updated.state = SandboxState::Executing;
+                {
                     let mut r8a = state.r8a.lock().expect("r8a");
                     r8a.sandboxes.insert(id.clone(), updated.clone());
                     let directory = state.state_dir.as_ref().clone();
                     if let Err(error) = r8a.save(&directory) {
                         return fail(error);
                     }
-                    Json(json!({
-                        "sandbox": updated,
-                        "plan_digest": digest,
-                        "executed": true,
-                        "native": "NOT_VERIFIED"
-                    }))
-                    .into_response()
                 }
-                Ok(_) => {
-                    if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
-                        return fail(error);
-                    }
-                    fail(PortError::new(
-                        ErrorCode::EngineError,
-                        "executor вернул чужое действие на start",
-                    ))
-                }
-                Err(error) if error.code == ErrorCode::ApprovalRequired => {
-                    // Доказанный отказ до dispatch: контейнер создан, но не
-                    // запущен; ownership сохраняется как created.
+                let config = state.r8a_config.lock().expect("r8a config").clone();
+                if let Err(error) = real_execution_gate(&config, &updated, runtime) {
                     if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
                         return fail(save_error);
                     }
-                    (
-                        status_for(error.code),
+                    return fail(error);
+                }
+                if let Err(error) = policy_allows(&config, &updated, "create") {
+                    if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                        return fail(save_error);
+                    }
+                    return fail(error);
+                }
+                let runtime = match parse_runtime(&updated.runtime) {
+                    Ok(runtime) => runtime,
+                    Err(error) => return fail(error),
+                };
+                let start = match binder(
+                    sandbox_start_plan(runtime, &container_id),
+                    &updated.endpoint,
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => return fail(error),
+                };
+                match execute_bounded(&config, &start).await {
+                    Ok(start_outcome) if start_outcome.action == PlanAction::Start => {
+                        // Успешный start обязан вернуть тот же container id; чужой
+                        // или отсутствующий id — неопределённый исход.
+                        if start_outcome.container_id.as_deref() != Some(container_id.as_str()) {
+                            if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                                return fail(error);
+                            }
+                            return fail(PortError::new(
+                                ErrorCode::EngineError,
+                                "start вернул чужой или отсутствующий container id; запись interrupted",
+                            ));
+                        }
+                        updated.state = SandboxState::Running;
+                        if let Err(error) = sync_container_environment(
+                            &state,
+                            &mut updated,
+                            EnvironmentState::Online,
+                        ) {
+                            return fail(error);
+                        }
+                        let mut r8a = state.r8a.lock().expect("r8a");
+                        r8a.sandboxes.insert(id.clone(), updated.clone());
+                        let directory = state.state_dir.as_ref().clone();
+                        if let Err(error) = r8a.save(&directory) {
+                            return fail(error);
+                        }
                         Json(json!({
-                            "plan": start,
-                            "approval_required": true,
-                            "error": error,
+                            "sandbox": updated,
+                            "plan_digest": digest,
+                            "executed": true,
                             "native": "NOT_VERIFIED"
-                        })),
-                    )
+                        }))
                         .into_response()
-                }
-                Err(error) if error.code == ErrorCode::NotVerified => {
-                    // Отказ до dispatch (start не запускался): контейнер остаётся
-                    // созданным, ownership сохраняется как created; новый план/approval.
-                    if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
-                        return fail(save_error);
                     }
-                    fail(error)
-                }
-                Err(error) => {
-                    // Неопределённый исход start: сохраняем Interrupted и ID.
-                    if let Err(save_error) = set_state(&state, &id, SandboxState::Interrupted) {
-                        return fail(save_error);
+                    Ok(_) => {
+                        if let Err(error) = set_state(&state, &id, SandboxState::Interrupted) {
+                            return fail(error);
+                        }
+                        fail(PortError::new(
+                            ErrorCode::EngineError,
+                            "executor вернул чужое действие на start",
+                        ))
                     }
-                    fail(error)
+                    Err(error) if error.code == ErrorCode::ApprovalRequired => {
+                        // Доказанный отказ до dispatch: контейнер создан, но не
+                        // запущен; ownership сохраняется как created.
+                        if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                            return fail(save_error);
+                        }
+                        (
+                            status_for(error.code),
+                            Json(json!({
+                                "plan": start,
+                                "approval_required": true,
+                                "error": error,
+                                "native": "NOT_VERIFIED"
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Err(error) if error.code == ErrorCode::NotVerified => {
+                        // Отказ до dispatch (start не запускался): контейнер остаётся
+                        // созданным, ownership сохраняется как created; новый план/approval.
+                        if let Err(save_error) = set_state(&state, &id, SandboxState::Created) {
+                            return fail(save_error);
+                        }
+                        fail(error)
+                    }
+                    Err(error) => {
+                        // Неопределённый исход start: сохраняем Interrupted и ID.
+                        if let Err(save_error) = set_state(&state, &id, SandboxState::Interrupted) {
+                            return fail(save_error);
+                        }
+                        fail(error)
+                    }
                 }
             }
+            "stop" => {
+                let mut updated = sandbox.clone();
+                updated.state = SandboxState::Stopped;
+                if let Err(error) =
+                    sync_container_environment(&state, &mut updated, EnvironmentState::Online)
+                {
+                    return fail(error);
+                }
+                let mut r8a = state.r8a.lock().expect("r8a");
+                r8a.sandboxes.insert(id.clone(), updated.clone());
+                let directory = state.state_dir.as_ref().clone();
+                if let Err(error) = r8a.save(&directory) {
+                    return fail(error);
+                }
+                Json(json!({
+                    "sandbox": updated,
+                    "plan_digest": digest,
+                    "executed": true,
+                    "native": "NOT_VERIFIED"
+                }))
+                .into_response()
+            }
+            _ => {
+                let mut updated = sandbox.clone();
+                updated.state = SandboxState::Removed;
+                if let Err(error) =
+                    sync_container_environment(&state, &mut updated, EnvironmentState::Offline)
+                {
+                    return fail(error);
+                }
+                let mut r8a = state.r8a.lock().expect("r8a");
+                r8a.sandboxes.remove(&id);
+                // Tombstone по request_key сохраняется: тот же ключ не создаст ресурс.
+                let directory = state.state_dir.as_ref().clone();
+                if let Err(error) = r8a.save(&directory) {
+                    return fail(error);
+                }
+                Json(json!({
+                    "sandbox": updated,
+                    "plan_digest": digest,
+                    "executed": true,
+                    "removed": true,
+                    "native": "NOT_VERIFIED"
+                }))
+                .into_response()
+            }
         }
-        "stop" => {
-            let mut updated = sandbox.clone();
-            updated.state = SandboxState::Stopped;
-            if let Err(error) =
-                sync_container_environment(&state, &mut updated, EnvironmentState::Online)
-            {
-                return fail(error);
-            }
-            let mut r8a = state.r8a.lock().expect("r8a");
-            r8a.sandboxes.insert(id.clone(), updated.clone());
-            let directory = state.state_dir.as_ref().clone();
-            if let Err(error) = r8a.save(&directory) {
-                return fail(error);
-            }
-            Json(json!({
-                "sandbox": updated,
-                "plan_digest": digest,
-                "executed": true,
-                "native": "NOT_VERIFIED"
-            }))
-            .into_response()
-        }
-        _ => {
-            let mut updated = sandbox.clone();
-            updated.state = SandboxState::Removed;
-            if let Err(error) =
-                sync_container_environment(&state, &mut updated, EnvironmentState::Offline)
-            {
-                return fail(error);
-            }
-            let mut r8a = state.r8a.lock().expect("r8a");
-            r8a.sandboxes.remove(&id);
-            // Tombstone по request_key сохраняется: тот же ключ не создаст ресурс.
-            let directory = state.state_dir.as_ref().clone();
-            if let Err(error) = r8a.save(&directory) {
-                return fail(error);
-            }
-            Json(json!({
-                "sandbox": updated,
-                "plan_digest": digest,
-                "executed": true,
-                "removed": true,
-                "native": "NOT_VERIFIED"
-            }))
-            .into_response()
-        }
+    });
+    match operation.await {
+        Ok(response) => response,
+        Err(_) => fail(PortError::new(
+            ErrorCode::EngineError,
+            "sandbox operation завершилась без результата",
+        )),
     }
 }
 
@@ -2156,10 +2190,12 @@ async fn reconcile_sandbox(
             "sandbox принадлежит живому другому Core",
         ));
     }
-    if sandbox.state != SandboxState::Interrupted {
+    if sandbox.state != SandboxState::Interrupted
+        && !(sandbox.state == SandboxState::Stopped && orphaned_record(&sandbox))
+    {
         return fail(PortError::new(
             ErrorCode::Conflict,
-            "reconcile допускается только для interrupted",
+            "reconcile допускается только для interrupted или осиротевшего stopped",
         ));
     }
     let Some(container_id) = sandbox.container_id.clone() else {
@@ -2201,8 +2237,11 @@ async fn reconcile_sandbox(
         let Some(current) = r8a.sandboxes.get(&id).cloned() else {
             return fail(PortError::new(ErrorCode::NotFound, "sandbox не найден"));
         };
-        if current.state != SandboxState::Interrupted
+        let state_allowed = current.state == SandboxState::Interrupted
+            || (current.state == SandboxState::Stopped && orphaned_record(&current));
+        if !state_allowed
             || current.container_id.as_deref() != Some(container_id.as_str())
+            || (!owned_by_current(&current) && owner_alive(&current))
         {
             return fail(PortError::new(
                 ErrorCode::Conflict,
@@ -2386,6 +2425,50 @@ mod tests {
         });
         let error = missing.validate(&policy).expect_err("missing");
         assert_eq!(error.code, ErrorCode::Unsupported, "{error:?}");
+    }
+
+    #[test]
+    fn mount_policy_rejects_broad_roots_and_canonical_escape() {
+        for broad_root in ["/", "/home", "/var"] {
+            let policy = MountPolicy {
+                allowed_roots: vec![PathBuf::from(broad_root)],
+            };
+            let error = profile().validate(&policy).expect_err("broad root");
+            assert_eq!(
+                error.code,
+                ErrorCode::PermissionRequired,
+                "{broad_root}: {error:?}"
+            );
+        }
+        let base = std::env::temp_dir().join(format!(
+            "harnessport-mount-canonical-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&inside).expect("inside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, inside.join("escape")).expect("escape symlink");
+            let policy = MountPolicy {
+                allowed_roots: vec![base.clone()],
+            };
+            let mut escaped = profile();
+            escaped.mounts.push(ProfileMount {
+                source: inside.join("escape"),
+                target: PathBuf::from("/workspace"),
+                read_only: true,
+            });
+            let error = escaped.validate(&policy).expect_err("canonical escape");
+            assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     struct RuntimeExecutor;

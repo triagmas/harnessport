@@ -15,7 +15,14 @@ test('OpenCode unavailable: typed detect/list, no native read', async () => {
   await assert.rejects(() => adapter.watchSession({}, { environment_id: ENV }), e => e.code === 'UNSUPPORTED')
 })
 
-test('OpenCode unbound detect returns empty capabilities', async () => {
+test('OpenCode unbound detect: без scope пусто, scope.environment_id — доверенный binding', async () => {
   const adapter = createAdapter({ environmentId: null, dataRoot: '/nonexistent/opencode', cliPaths: [] })
-  assert.deepEqual(await adapter.detect({ environment_id: ENV }), [])
+  assert.deepEqual(await adapter.detect({}), [])
+  const detect = await adapter.detect({ environment_id: ENV, installation_id: 'scope-install' })
+  assert.equal(detect.find(c => c.name === 'session.read').supported, false)
+  assert.match(detect.find(c => c.name === 'session.read').reason, /не установлен/)
+  await assert.rejects(
+    () => adapter.listSessions({}, { environment_id: ENV, installation_id: 'scope-install' }),
+    error => error.code === 'NOT_INSTALLED',
+  )
 })

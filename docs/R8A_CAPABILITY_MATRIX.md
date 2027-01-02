@@ -17,8 +17,10 @@ certification was performed. `runtime_test_mode` is limited to disposable
 fixtures and is **NOT production certification**; production
 `allow_real_execution=true` remains default-deny (`NOT_VERIFIED`). R8b was
 delivered separately (PR #24, merged in limited fixture/source scope); R9 is a
-separate Issue #27 PR on review (not merged) and does not close or change the
-R8a runtime gate. Issue #18 remains OPEN.
+separate opt-in UI merged in limited scope as PR #30 (browser/visual acceptance
+**NOT VERIFIED**) and does not close or change the R8a runtime gate. The
+current unmerged `impl/core-hardening` branch (Issue #31) adds fixture-tested
+Core hardening only; no new native runtime evidence. Issue #18 remains OPEN.
 
 ## Scenario × runtime × platform
 

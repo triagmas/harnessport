@@ -39,9 +39,10 @@ function requireRef(params, scope, adapter) {
   const ref = params?.sessionRef
   if (!ref || typeof ref !== 'object') fail('ENGINE_ERROR', 'sessionRef обязателен')
   const environmentId = adapter.binding(scope)
+  const installationId = adapter.installationFor(scope)
   if (ref.installation?.engine_id !== ENGINE_ID) fail('ENGINE_ERROR', 'sessionRef.engine_id должен быть pi')
   if (ref.installation?.environment_id !== environmentId) fail('PERMISSION_REQUIRED', 'sessionRef вне trusted environment')
-  if (ref.installation?.installation_id !== adapter.installation) fail('PERMISSION_REQUIRED', 'sessionRef вне installation scope')
+  if (ref.installation?.installation_id !== installationId) fail('PERMISSION_REQUIRED', 'sessionRef вне installation scope')
   if (typeof ref.native_session_id !== 'string' || ref.native_session_id.length === 0) {
     fail('ENGINE_ERROR', 'sessionRef.native_session_id обязателен')
   }
@@ -49,7 +50,7 @@ function requireRef(params, scope, adapter) {
     const scoped = scope.session_ref
     if (scoped?.native_session_id !== ref.native_session_id
       || scoped?.installation?.environment_id !== environmentId
-      || scoped?.installation?.installation_id !== adapter.installation
+      || scoped?.installation?.installation_id !== installationId
       || scoped?.installation?.engine_id !== ENGINE_ID) {
       fail('PERMISSION_REQUIRED', 'scope.session_ref не совпадает с sessionRef')
     }
@@ -66,7 +67,7 @@ export class PiAdapter {
   #sdkState = null
   #source = null
 
-  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? 'pi', sdk = null, limits = {}, opendir = null } = {}) {
+  constructor({ sessionsRoot = process.env.HARNESSPORT_PI_SESSIONS ?? join(homedir(), '.pi/agent/sessions'), environmentId = process.env.HARNESSPORT_PI_ENVIRONMENT ?? null, installationId = process.env.HARNESSPORT_PI_INSTALLATION ?? null, sdk = null, limits = {}, opendir = null } = {}) {
     if (typeof sessionsRoot !== 'string' || sessionsRoot.length === 0) {
       fail('ENGINE_ERROR', 'sessionsRoot обязателен')
     }
@@ -79,22 +80,35 @@ export class PiAdapter {
   }
 
   #requireBinding(scope) {
-    if (typeof this.#environmentId !== 'string' || this.#environmentId.length === 0) {
+    const environmentId = scope?.environment_id
+    if (typeof this.#environmentId === 'string' && this.#environmentId.length > 0) {
+      if (environmentId !== this.#environmentId) {
+        fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует trusted Pi binding')
+      }
+    } else if (typeof environmentId !== 'string' || environmentId.length === 0) {
       fail('NOT_INSTALLED', 'Pi environment binding не сконфигурирован (HARNESSPORT_PI_ENVIRONMENT)')
     }
-    const environmentId = scope?.environment_id
-    if (environmentId !== this.#environmentId) {
-      fail('PERMISSION_REQUIRED', 'scope.environment_id не соответствует trusted Pi binding')
-    }
-    if (scope?.installation_id !== undefined && scope.installation_id !== this.#installationId) {
-      fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует Pi installation')
-    }
+    this.#installation(scope)
     return environmentId
+  }
+
+  // Явная установка конструктора (standalone/env) фиксирована; иначе
+  // установка приходит из доверенного operator binding через RequestScope.
+  #installation(scope) {
+    const requested = scope?.installation_id
+    if (typeof this.#installationId === 'string' && this.#installationId.length > 0) {
+      if (requested !== undefined && requested !== this.#installationId) {
+        fail('PERMISSION_REQUIRED', 'scope.installation_id не соответствует Pi installation')
+      }
+      return this.#installationId
+    }
+    if (typeof requested === 'string' && requested.length > 0) return requested
+    return 'pi'
   }
 
   binding(scope) { return this.#requireBinding(scope) }
 
-  get installation() { return this.#installationId }
+  installationFor(scope) { return this.#installation(scope) }
 
   async #ensureSdk() {
     if (this.#sdkState) {
@@ -168,6 +182,7 @@ export class PiAdapter {
 
   async listSessions(params, scope) {
     const environmentId = this.binding(scope)
+    const installationId = this.installationFor(scope)
     const source = await this.#ensureSource()
     let raw
     try {
@@ -176,7 +191,7 @@ export class PiAdapter {
       fail(safeCode(error.code), error.message)
     }
     return {
-      sessions: normalizeSessions(raw, { environmentId, installationId: this.#installationId }),
+      sessions: normalizeSessions(raw, { environmentId, installationId }),
       skipped: source.skipped?.() ?? null,
       source: 'pi',
       mode: 'read-only',
@@ -185,6 +200,7 @@ export class PiAdapter {
 
   async getHistory(params, scope) {
     const ref = requireRef(params, scope, this)
+    const installationId = ref.installation.installation_id
     const source = await this.#ensureSource()
     let data
     try {
@@ -198,7 +214,7 @@ export class PiAdapter {
         tree: data.tree,
         leafId: data.leafId,
         contextMessages: data.contextMessages,
-        installationId: this.#installationId,
+        installationId,
         environmentId: ref.installation.environment_id,
         nativeSessionId: ref.native_session_id,
         cwd: data.info?.cwd ?? null,
@@ -214,6 +230,7 @@ export class PiAdapter {
 
   async watchSession(params, scope) {
     const ref = requireRef(params, scope, this)
+    const installationId = ref.installation.installation_id
     const source = await this.#ensureSource()
     const maxEvents = Number.isInteger(params.maxEvents) && params.maxEvents > 0
       ? Math.min(params.maxEvents, 1000)
@@ -232,7 +249,7 @@ export class PiAdapter {
         maxEvents,
         sessionRef: sessionRef({
           environmentId: ref.installation.environment_id,
-          installationId: this.#installationId,
+          installationId,
           nativeSessionId: ref.native_session_id,
           projectId: data.info?.cwd ?? null,
         }),

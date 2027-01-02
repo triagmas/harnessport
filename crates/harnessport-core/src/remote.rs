@@ -13,7 +13,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::identity::{EnvironmentId, HostOs};
+use harnessport_protocol::identity::{
+    EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState, HostOs,
+};
 use harnessport_protocol::ipc::{MAX_FRAME_BYTES, Request, RequestScope, Response as WireResponse};
 use harnessport_protocol::remote::{
     R8B_API_VERSION, R8B_PROTOCOL_VERSION, R8bMeta, RemoteCapabilities, RemoteError, RemoteEvent,
@@ -155,7 +157,7 @@ pub struct ContainerGrantFile {
     pub task_id: Option<String>,
 }
 
-const R8B_GRANT_PERMISSIONS: [&str; 12] = [
+const R8B_GRANT_PERMISSIONS: [&str; 13] = [
     "remote.host.read",
     "remote.connect",
     "remote.inventory.read",
@@ -163,6 +165,7 @@ const R8B_GRANT_PERMISSIONS: [&str; 12] = [
     "container.inspect",
     "container.attach",
     "session.read",
+    "history.read",
     "session.send",
     "session.watch",
     "session.attach",
@@ -1108,31 +1111,41 @@ impl SshInner {
             return Err(PortError::invalid_input("request frame превышает лимит"));
         }
         self.stdin.write_all(line.as_bytes()).await.map_err(|_| {
+            self.closed = true;
             PortError::new(ErrorCode::Disconnected, "ssh transport запись не удалась")
         })?;
         self.stdin.flush().await.map_err(|_| {
+            self.closed = true;
             PortError::new(ErrorCode::Disconnected, "ssh transport flush не удался")
         })?;
         let response_line = self.read_line().await?;
         if response_line.len() > MAX_FRAME_BYTES {
+            self.closed = true;
             return Err(PortError::new(
                 ErrorCode::EngineError,
                 "ssh frame превышает лимит",
             ));
         }
         let response: WireResponse = serde_json::from_str(&response_line).map_err(|_| {
+            // A malformed frame means the stream can no longer be framed
+            // reliably; close it instead of parsing the next response as if it
+            // belonged to this request.
+            self.closed = true;
             PortError::new(
                 ErrorCode::EngineError,
                 "malformed JSON-RPC ответ ssh transport",
             )
         })?;
         if response.jsonrpc != "2.0" || response.id != id {
+            self.closed = true;
             return Err(PortError::new(
                 ErrorCode::IncompatibleVersion,
                 "ssh transport ответ не соответствует запросу",
             ));
         }
         if let Some(error) = response.error {
+            // Application/connector errors are scoped to the adapter call and
+            // must not tear down the whole SSH host session.
             return Err(PortError::new(error.code, error.message));
         }
         Ok(response.result.unwrap_or(Value::Null))
@@ -1161,12 +1174,14 @@ impl RemoteChannel for SshChannel {
         .await
         {
             Ok(result) => {
-                if let Err(error) = &result {
-                    if matches!(error.code, ErrorCode::Disconnected | ErrorCode::EngineError) {
-                        inner.closed = true;
-                        self.atomic_closed
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                // Only the transport layer (handled inside SshInner::call and
+                // SshInner::read_line) invalidates the channel. Connector
+                // application errors (ENGINE_ERROR, UNSUPPORTED, NOT_FOUND,
+                // etc.) are scoped to one adapter call and leave the host
+                // session usable.
+                if inner.closed {
+                    self.atomic_closed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 result
             }
@@ -1251,20 +1266,7 @@ impl RemoteLauncher for SshLauncher {
                 }),
                 None,
             )
-            .await
-            .map_err(|error| {
-                // Before a verified handshake a closed ssh channel means ssh
-                // failed to authenticate/connect; keep that explicit instead
-                // of retrying a credential failure.
-                if error.code == ErrorCode::Disconnected {
-                    PortError::new(
-                        ErrorCode::NotAuthenticated,
-                        "ssh transport завершился до handshake",
-                    )
-                } else {
-                    error
-                }
-            })?;
+            .await?;
         let handshake: RemoteHandshake = serde_json::from_value(response).map_err(|_| {
             PortError::new(
                 ErrorCode::IdentityMismatch,
@@ -1750,13 +1752,14 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TestBarrierStage {
+pub(crate) enum TestBarrierStage {
     BeforeLifecycleCommit,
     MonitorAfterSnapshot,
+    BeforeDispatchRpc,
 }
 
 #[cfg(test)]
-struct TestBarrier {
+pub(crate) struct TestBarrier {
     stage: TestBarrierStage,
     reached: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -1897,7 +1900,7 @@ impl R8bManager {
     }
 
     #[cfg(test)]
-    fn arm_test_barrier(&self, stage: TestBarrierStage) -> Arc<TestBarrier> {
+    pub(crate) fn arm_test_barrier(&self, stage: TestBarrierStage) -> Arc<TestBarrier> {
         let barrier = Arc::new(TestBarrier {
             stage,
             reached: Arc::new(tokio::sync::Notify::new()),
@@ -1908,7 +1911,7 @@ impl R8bManager {
     }
 
     #[cfg(test)]
-    async fn test_barrier_pass(&self, stage: TestBarrierStage) {
+    pub(crate) async fn test_barrier_pass(&self, stage: TestBarrierStage) {
         let barrier = {
             let mut guard = self.test_barrier.lock().expect("test barrier");
             match guard.as_ref() {
@@ -2241,7 +2244,7 @@ impl R8bManager {
             .get(host_id)
             .copied();
         let launcher = Arc::clone(&*self.launcher.lock().expect("launcher"));
-        let outcome = launcher.launch(&host, expected_epoch).await;
+        let outcome = self.launch_bounded(&launcher, &host, expected_epoch).await;
         let session = match outcome {
             Ok(session) => session,
             Err(error) => {
@@ -2317,8 +2320,24 @@ impl R8bManager {
                 return Err(error);
             }
         };
-        self.run_post_connect(host_id, &host, &binding).await;
+        self.run_post_connect(host_id, &host, &binding, 0).await;
         self.bound_status(host_id, &binding)
+    }
+
+    /// Bounds a single launcher call (including the connector handshake so a
+    /// hung transport cannot occupy a worker indefinitely). A timeout is a
+    /// retryable transport failure like any other per-host attempt.
+    async fn launch_bounded(
+        &self,
+        launcher: &Arc<dyn RemoteLauncher>,
+        host: &RemoteHostConfig,
+        expected_epoch: Option<u64>,
+    ) -> Result<RemoteSession, PortError> {
+        let limit = Duration::from_millis(host.connect_timeout_ms.saturating_add(2_000).max(1_000));
+        match tokio::time::timeout(limit, launcher.launch(host, expected_epoch)).await {
+            Ok(result) => result,
+            Err(_) => Err(PortError::new(ErrorCode::Timeout, "remote connect истёк")),
+        }
     }
 
     /// Best-effort post-connect helpers for one exact captured binding. A helper
@@ -2329,6 +2348,7 @@ impl R8bManager {
         host_id: &str,
         host: &RemoteHostConfig,
         binding: &ChannelBinding,
+        attempt: u32,
     ) {
         // Best-effort re-subscribe of persisted streams; Core keeps its own
         // confirmed cursor and resumes polling from it.
@@ -2337,11 +2357,34 @@ impl R8bManager {
         let _ = self
             .reconcile_dispatches_with_binding(host_id, binding)
             .await;
-        // Best-effort initial read-only inventory refresh.
+        // Bounded initial read-only inventory refresh. A transport failure
+        // here marks the host Reconnecting; when this was a reconnect attempt,
+        // that attempt must consume the per-host retry budget instead of
+        // resetting the counter to zero forever.
         let _ = self
             .refresh_inventory_with_binding(host_id, host, binding, Some(binding.generation))
             .await;
+        self.restore_reconnect_attempt(host_id, binding, attempt);
         self.spawn_monitor(host_id, binding.generation, binding.connect_seq);
+    }
+
+    /// Preserves the retry counter when a reconnect launched successfully but
+    /// post-connect readiness (inventory/subscribe/reconcile) immediately hit a
+    /// transport failure and moved the host back to Reconnecting.
+    fn restore_reconnect_attempt(&self, host_id: &str, binding: &ChannelBinding, attempt: u32) {
+        if attempt == 0 {
+            return;
+        }
+        let mut hosts = self.hosts.lock().expect("r8b hosts");
+        let Some(runtime) = hosts.get_mut(host_id) else {
+            return;
+        };
+        if runtime_matches_binding(runtime, binding)
+            && runtime.desired_online
+            && runtime.status.state == RemoteHostState::Reconnecting
+        {
+            runtime.status.attempt = runtime.status.attempt.max(attempt);
+        }
     }
 
     fn bound_status(
@@ -2520,8 +2563,41 @@ impl R8bManager {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        if let Some(binding_error) = self.binding_error(host_id, binding) {
-            return Err(binding_error);
+        self.call_on_binding_checked(host_id, binding, method, params, scope, None)
+            .await
+    }
+
+    /// RPC на exact binding с опциональной финальной проверкой R8b grant под
+    /// теми же `hosts`/`config` блокировками, что и generation/binding fence.
+    /// Блокировки отпускаются до `channel.call(...).await`; между проверкой и
+    /// фактическим RPC нет await-точки.
+    async fn call_on_binding_checked(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+        grant_scope: Option<&GrantScope>,
+    ) -> Result<Value, PortError> {
+        {
+            let hosts = self.hosts.lock().expect("r8b hosts");
+            let config = self.config.lock().expect("r8b config");
+            if let Some(error) = binding_error_locked(&config, &hosts, host_id, binding) {
+                return Err(error);
+            }
+            if let Some(grant_scope) = grant_scope {
+                if config.generation != binding.generation
+                    || config
+                        .grants
+                        .expiry_for("session.send", grant_scope, SystemTime::now())
+                        .is_none()
+                {
+                    return Err(PortError::permission_required(
+                        "R8b grant session.send истёк/отозван до отправки dispatch",
+                    ));
+                }
+            }
         }
         let result = binding.channel.call(method, params, scope).await;
         if let Some(binding_error) = self.binding_error(host_id, binding) {
@@ -2533,7 +2609,7 @@ impl R8bManager {
                 ErrorCode::Disconnected | ErrorCode::RemoteUnavailable | ErrorCode::Timeout
             ) || binding.channel.is_closed()
             {
-                self.mark_reconnecting(host_id, binding);
+                self.mark_reconnecting(host_id, binding, Some(error));
             }
         }
         result
@@ -2562,7 +2638,12 @@ impl R8bManager {
     /// touched only after re-checking that same binding under
     /// `state`→`hosts`→`config`. The per-host monitor task drives bounded
     /// backoff, keeping async future types acyclic across the reconnect path.
-    fn mark_reconnecting(&self, host_id: &str, binding: &ChannelBinding) {
+    fn mark_reconnecting(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+        failure: Option<&PortError>,
+    ) {
         let mut hosts = self.hosts.lock().expect("r8b hosts");
         let Some(runtime) = hosts.get_mut(host_id) else {
             return;
@@ -2573,11 +2654,14 @@ impl R8bManager {
         {
             return;
         }
+        let code = failure
+            .map(|error| error.code)
+            .unwrap_or(ErrorCode::RemoteUnavailable);
         runtime.status.state = RemoteHostState::Reconnecting;
         runtime.status.connected_since = None;
         runtime.status.last_error = Some(RemoteError {
-            code: ErrorCode::RemoteUnavailable,
-            message: sanitize_error(ErrorCode::RemoteUnavailable),
+            code,
+            message: sanitize_error(code),
         });
         runtime.inventory = None;
         runtime.status.attempt = 0;
@@ -2620,6 +2704,7 @@ impl R8bManager {
         host_id: &str,
         host: &RemoteHostConfig,
         binding: &ChannelBinding,
+        attempt: u32,
     ) -> Result<ChannelBinding, PortError> {
         if let Some(error) = self.lifecycle_error(host_id, host, binding) {
             return Err(error);
@@ -2632,7 +2717,7 @@ impl R8bManager {
             .get(host_id)
             .copied();
         let launcher = Arc::clone(&*self.launcher.lock().expect("launcher"));
-        let session = launcher.launch(host, expected_epoch).await?;
+        let session = self.launch_bounded(&launcher, host, expected_epoch).await?;
         if let Err(error) = validate_handshake(host, &session.handshake, expected_epoch) {
             session.channel.close().await;
             return Err(error);
@@ -2655,7 +2740,8 @@ impl R8bManager {
                 return Err(error);
             }
         };
-        self.run_post_connect(host_id, host, &new_binding).await;
+        self.run_post_connect(host_id, host, &new_binding, attempt)
+            .await;
         Ok(new_binding)
     }
 
@@ -2765,7 +2851,7 @@ impl R8bManager {
                 match state {
                     RemoteHostState::Online => {
                         if closed {
-                            manager.mark_reconnecting(&host_id, &binding);
+                            manager.mark_reconnecting(&host_id, &binding, None);
                         }
                     }
                     RemoteHostState::Reconnecting => {
@@ -2830,7 +2916,10 @@ impl R8bManager {
                         if !still_wanted {
                             return;
                         }
-                        match manager.reconnect_once(&host_id, &host, &binding).await {
+                        match manager
+                            .reconnect_once(&host_id, &host, &binding, next_attempt)
+                            .await
+                        {
                             Ok(new_binding) => {
                                 binding = new_binding;
                             }
@@ -3111,6 +3200,27 @@ impl R8bManager {
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
         self.channel_call_expected(host_id, expected_generation, method, params, scope)
+            .await
+    }
+
+    /// Dispatch RPC: та же generation/binding проверка, плюс финальная
+    /// проверка `session.send` grant/expiry немедленно перед channel RPC.
+    pub async fn guarded_dispatch_call(
+        self: &Arc<Self>,
+        host_id: &str,
+        expected_generation: u64,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+        grant_scope: &GrantScope,
+    ) -> Result<Value, PortError> {
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != expected_generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время вызова",
+            ));
+        }
+        self.call_on_binding_checked(host_id, &binding, method, params, scope, Some(grant_scope))
             .await
     }
 
@@ -5150,9 +5260,61 @@ fn validate_container_identity(container_id: &str) -> Result<(), PortError> {
 
 impl CoreState {
     /// Replaces R8b configuration and syncs R7 remote bindings/grants.
-    pub fn set_r8b_config(&self, config: R8bConfig) {
-        self.r8b.set_config(config.clone());
+    pub fn set_r8b_config(&self, config: R8bConfig) -> Result<(), PortError> {
+        let remote_environments: Vec<EnvironmentDescriptor> = config
+            .hosts
+            .iter()
+            .map(|host| EnvironmentDescriptor {
+                id: host.environment_id.clone(),
+                host_os: host.host_os,
+                kind: EnvironmentKind::RemoteHost,
+                locator: format!("r8b://{}", host.id),
+                state: EnvironmentState::Unknown,
+            })
+            .collect();
+        {
+            let r7 = self.r7_config.lock().expect("r7 config");
+            for environment in &remote_environments {
+                let previous_remote = r7
+                    .remote_environment_ids
+                    .iter()
+                    .any(|id| id == &environment.id);
+                let collides_local = (!previous_remote
+                    && r7
+                        .environments
+                        .iter()
+                        .any(|local| local.id == environment.id))
+                    || r7
+                        .bindings
+                        .iter()
+                        .any(|binding| binding.environment_id == environment.id);
+                if collides_local {
+                    return Err(PortError::new(
+                        ErrorCode::IdentityMismatch,
+                        "remote environment_id конфликтует с локальным environment/binding",
+                    ));
+                }
+            }
+        }
+        // Регистрируем remote environment до discovery/session записей:
+        // sessions и tasks ссылаются на environments по FK.
+        {
+            let registry = self.registry.lock().expect("registry");
+            for environment in &remote_environments {
+                registry
+                    .upsert_environment(environment)
+                    .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+            }
+        }
         let mut r7 = self.r7_config.lock().expect("r7 config");
+        let previous_remote_ids = r7.remote_environment_ids.clone();
+        r7.environments
+            .retain(|environment| !previous_remote_ids.iter().any(|id| id == &environment.id));
+        r7.remote_environment_ids = remote_environments
+            .iter()
+            .map(|environment| environment.id.clone())
+            .collect();
+        r7.environments.extend(remote_environments);
         r7.remote_bindings = config
             .bindings
             .iter()
@@ -5160,6 +5322,9 @@ impl CoreState {
             .collect();
         r7.remote_grants = config.grants.clone();
         r7.generation = r7.generation.wrapping_add(1);
+        drop(r7);
+        self.r8b.set_config(config);
+        Ok(())
     }
 
     /// R8b manager handle.
@@ -5213,16 +5378,37 @@ impl CoreState {
                 entry: vec!["remote-relay".to_string()],
                 permissions: Vec::new(),
             };
-            return crate::plugin_process::ProcessAdapter::from_transport(
+            let adapter = crate::plugin_process::ProcessAdapter::from_transport(
                 manifest,
                 Box::new(transport),
                 self.idempotency_ledger(),
                 Some(Arc::clone(&self.registry)),
             )
-            .await;
+            .await?;
+            return Ok(adapter.with_installation_id(binding.installation_id.clone()));
         }
-        self.start_adapter_from_manifest_path(&binding.manifest)
-            .await
+        let env = {
+            let config = self.r7_config.lock().expect("r7 config");
+            config
+                .binding_envs
+                .iter()
+                .find(|entry| {
+                    entry.binding.manifest == binding.manifest
+                        && entry.binding.environment_id == binding.environment_id
+                        && entry.binding.installation_id == binding.installation_id
+                        && entry.binding.engine_id == binding.engine_id
+                })
+                .map(|entry| entry.env.clone())
+                .unwrap_or_default()
+        };
+        let adapter = self
+            .start_adapter_from_manifest_path_with_env_for_engine(
+                &binding.manifest,
+                env,
+                &binding.engine_id,
+            )
+            .await?;
+        Ok(adapter.with_installation_id(binding.installation_id.clone()))
     }
 
     /// R7 discovered engines filtered by remote environment (per-host route).
@@ -5376,6 +5562,110 @@ mod tests {
         for item in &argv {
             assert!(!item.contains("PRIVATE-KEY-CANARY"), "секрет в argv");
         }
+    }
+
+    #[tokio::test]
+    async fn ssh_launcher_transport_eof_is_transient_not_auth_failure() {
+        let fixture = Fixture::new("ssh-eof");
+        let host = validate_host(&fixture.host(None)).expect("valid host");
+        let error = match SshLauncher.launch(&host, None).await {
+            Ok(_) => panic!("synthetic ssh exits before initialize"),
+            Err(error) => error,
+        };
+        assert_ne!(
+            error.code,
+            ErrorCode::NotAuthenticated,
+            "transport EOF до handshake — временный сетевой сбой, не auth failure"
+        );
+        assert_eq!(error.code, ErrorCode::Disconnected);
+        assert!(
+            retryable(&error),
+            "transient transport error must be retryable"
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_inner_application_error_keeps_channel_open_and_transport_errors_close_it() {
+        let fixture = Fixture::new("app-error");
+        let script = r#"import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req['id']
+    if rid == 1:
+        sys.stdout.write('{"jsonrpc":"2.0","id":1,"error":{"code":"ENGINE_ERROR","message":"adapter failed"}}\n')
+    else:
+        sys.stdout.write('{"jsonrpc":"2.0","id":' + str(rid) + ',"result":{"ok":true}}\n')
+    sys.stdout.flush()
+"#;
+        let mut child = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn synthetic peer");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = stdout_from_child(&mut child).expect("stdout");
+        let mut inner = SshInner {
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            closed: false,
+        };
+        let error = inner
+            .call("adapter.rpc", json!({}), None)
+            .await
+            .expect_err("application error must surface");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        assert!(
+            !inner.closed,
+            "connector ENGINE_ERROR must not close the shared SSH transport"
+        );
+        let ok = inner
+            .call("ping", json!({}), None)
+            .await
+            .expect("next call");
+        assert_eq!(ok["ok"], true);
+        assert!(!inner.closed);
+
+        // A mismatched/corrupted response must close the channel so the next
+        // request can never consume someone else's answer.
+        let script_mismatch = r#"import sys
+for line in sys.stdin:
+    sys.stdout.write('{"jsonrpc":"2.0","id":999,"result":{"stale":true}}\n')
+    sys.stdout.flush()
+"#;
+        let _ = child.kill().await;
+        let mut child = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(script_mismatch)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn synthetic peer");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = stdout_from_child(&mut child).expect("stdout");
+        let mut inner = SshInner {
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            closed: false,
+        };
+        let error = inner
+            .call("ping", json!({}), None)
+            .await
+            .expect_err("mismatched id must fail");
+        assert_eq!(error.code, ErrorCode::IncompatibleVersion);
+        assert!(
+            inner.closed,
+            "mismatched response must invalidate the channel"
+        );
+        let _ = child.kill().await;
+        drop(fixture);
     }
 
     #[tokio::test]
@@ -6917,6 +7207,89 @@ mod tests {
         );
     }
 
+    /// P2-2: обрыв HTTP-клиента/вызывающего после durable claim не должен
+    /// оставлять dispatch в `dispatching` и не должен заставлять повторять
+    /// отправку. Проверяется без реального SSH через synthetic channel.
+    #[tokio::test]
+    async fn dispatch_client_drop_finishes_terminal_without_duplicate_send() {
+        let fixture = Fixture::new("dispatch-client-drop");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(GatedChannel::new(Ok(json!({
+            "accepted": true,
+            "requestId": "req-1",
+            "status": "completed",
+            "sendCount": 1
+        }))));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "drop",
+            "requestId": "req-1"
+        });
+        let mut transport =
+            RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
+        // Доводим durable claim и RPC до in-flight, затем роняем future handler
+        // (аналог обрыва клиента) до ответа канала. Область видимости
+        // завершает future без вызова drop() на Pin<&mut _>.
+        {
+            let call = transport.call_scoped("sendMessage", params.clone(), Some(scope.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("RPC должен ждать release"),
+                _ = channel.started.notified() => {}
+            }
+        }
+        // Будущий вызов не видит вечного dispatching после завершения операции.
+        channel.release.notify_one();
+        let mut finished = false;
+        for _ in 0..100 {
+            let statuses: Vec<String> = manager
+                .state
+                .lock()
+                .expect("state")
+                .dispatches
+                .values()
+                .map(|record| record.status.clone())
+                .collect();
+            if statuses.iter().any(|status| status == "completed") {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            finished,
+            "detached dispatch обязан зафиксировать завершение"
+        );
+        assert_eq!(channel.calls(), 1, "повторной отправки быть не должно");
+        // Повтор с тем же request_id возвращает durable результат, не шлёт снова.
+        let mut again = RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
+        let duplicate = again
+            .call_scoped("sendMessage", params, Some(scope))
+            .await
+            .expect("duplicate durable result");
+        assert_eq!(duplicate["accepted"], true);
+        assert_eq!(duplicate["requestId"], "req-1");
+        assert_eq!(channel.calls(), 1, "дубликат не должен делать второй RPC");
+    }
+
     #[tokio::test]
     async fn concurrent_dispatch_claims_send_at_most_one_channel_rpc() {
         let fixture = Fixture::new("dispatch-concurrent");
@@ -7858,6 +8231,122 @@ mod tests {
             "replacement must not receive captured channel"
         );
         assert_eq!(runtime.status.state, RemoteHostState::Configured);
+    }
+
+    #[tokio::test]
+    async fn dispatch_grant_expiry_after_claim_before_rpc_is_refused_without_channel_call() {
+        let fixture = Fixture::new("dispatch-grant-expiry");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(ScriptedChannel::new().with(
+            "adapter.dispatch",
+            json!({
+                "accepted": true,
+                "requestId": "req-1",
+                "status": "completed",
+                "sendCount": 1
+            }),
+        ));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "hello",
+            "requestId": "req-1"
+        });
+        // Барьер BeforeDispatchRpc стоит ПОСЛЕ durable claim и ДО финальной
+        // проверки grant/channel RPC: истекаем grant, не меняя generation,
+        // затем отпускаем RPC-путь.
+        let barrier = manager.arm_test_barrier(TestBarrierStage::BeforeDispatchRpc);
+        let mut transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host.clone(), binding.clone());
+        let task = tokio::spawn(async move {
+            transport
+                .call_scoped("sendMessage", params, Some(scope))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), barrier.reached.notified())
+            .await
+            .expect("dispatch reaches pre-RPC barrier");
+        manager
+            .config
+            .lock()
+            .expect("config")
+            .grants
+            .expire_all_for_test();
+        barrier.release.notify_one();
+        let error = task
+            .await
+            .expect("dispatch task")
+            .expect_err("истёкший grant обязан отклонить RPC");
+        assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+        assert!(
+            channel.calls().is_empty(),
+            "истёкший grant не должен делать adapter.dispatch RPC"
+        );
+        {
+            let state = manager.state.lock().expect("state");
+            let record = state.dispatches.values().next().expect("dispatch record");
+            assert_eq!(record.status, "unknown", "{record:?}");
+            assert!(record.result.is_none(), "{record:?}");
+        }
+
+        // Повтор с тем же payload — outcome_unknown без повторного RPC.
+        // Восстанавливаем живой grant без смены generation: duplicate обязан
+        // найти уже существующую unknown-запись и не повторять RPC.
+        manager.config.lock().expect("config").grants =
+            GrantStore::from(vec![send_grant(&env, &session, 60_000)]);
+        let env_dup = env.clone();
+        let session_dup = session.clone();
+        let mut duplicate_transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host, binding);
+        let duplicate = duplicate_transport
+            .call_scoped(
+                "sendMessage",
+                json!({
+                    "sessionRef": serde_json::to_value(&session).expect("session"),
+                    "text": "hello",
+                    "requestId": "req-1"
+                }),
+                Some(RequestScope {
+                    environment_id: env_dup,
+                    installation_id: Some("install-1".to_string()),
+                    session_ref: Some(session_dup),
+                    task_id: None,
+                    request_id: Some("req-1".to_string()),
+                }),
+            )
+            .await
+            .expect("duplicate lookup is not an error");
+        assert_eq!(
+            duplicate.get("deduplicated").and_then(Value::as_bool),
+            Some(true),
+            "{duplicate:?}"
+        );
+        assert_eq!(
+            duplicate.get("status").and_then(Value::as_str),
+            Some("outcome_unknown"),
+            "{duplicate:?}"
+        );
+        assert!(
+            channel.calls().is_empty(),
+            "duplicate после unknown не должен повторять RPC"
+        );
     }
 
     fn stdout_from_child(child: &mut Child) -> Option<ChildStdout> {

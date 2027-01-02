@@ -2,6 +2,7 @@
 
 use harnessport_core::events::{EventLog, RequestLedger};
 use harnessport_protocol::errors::ErrorCode;
+use harnessport_protocol::errors::PortError;
 use harnessport_protocol::events::{EVENT_PROTOCOL_VERSION, EventEnvelope, EventPayload};
 use harnessport_protocol::identity::EnvironmentId;
 
@@ -136,9 +137,58 @@ fn request_scope_key_keeps_field_boundaries() {
 }
 
 #[test]
-fn cursor_at_u64_max_does_not_overflow() {
+fn cursor_at_u64_max_is_gap_not_empty_replay() {
     let mut log = EventLog::new(10);
     log.append(event("a", "1")).expect("append");
-    let events = log.replay_after(u64::MAX).expect("без переполнения");
-    assert!(events.is_empty(), "после максимального cursor событий нет");
+    let error = log
+        .replay_after(u64::MAX)
+        .expect_err("cursor впереди watermark не является валидным пустым replay");
+    assert_eq!(error.code, ErrorCode::CursorGap);
+    assert!(!error.message.is_empty());
+}
+
+#[test]
+fn resume_continues_watermark_and_flags_old_or_ahead_cursor() {
+    let mut log = EventLog::resume("core", 10, 5).expect("resume");
+    assert_eq!(log.latest_sequence(), 5);
+    assert!(log.replay_after(5).expect("на watermark").is_empty());
+    assert_eq!(
+        log.replay_after(4).expect_err("потерянное окно").code,
+        ErrorCode::CursorGap
+    );
+    assert_eq!(
+        log.replay_after(6).expect_err("cursor впереди").code,
+        ErrorCode::CursorGap
+    );
+    log.append(event("a", "6")).expect("append");
+    assert_eq!(log.latest_sequence(), 6);
+    let replay = log.replay_after(5).expect("новое событие");
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].sequence, 6);
+    assert_eq!(
+        log.replay_after(0).expect_err("старое окно потеряно").code,
+        ErrorCode::CursorGap
+    );
+}
+
+#[test]
+fn durable_append_failure_does_not_consume_sequence_or_event() {
+    let mut log = EventLog::new(10);
+    let error = log
+        .append_durable(event("a", "1"), |_| {
+            Err(PortError::new(ErrorCode::EngineError, "disk full"))
+        })
+        .expect_err("persist failure");
+    assert_eq!(error.code, ErrorCode::EngineError);
+    assert_eq!(log.len(), 0, "событие не попало в память");
+    assert_eq!(log.latest_sequence(), 0, "sequence не израсходован");
+    assert!(log.append(event("a", "1")).expect("retry"));
+    assert_eq!(log.latest_sequence(), 1);
+    assert_eq!(log.replay_after(0).expect("replay").len(), 1);
+}
+
+#[test]
+fn resume_rejects_overflowing_watermark() {
+    let error = EventLog::resume("core", 10, u64::MAX).expect_err("overflow");
+    assert_eq!(error.code, ErrorCode::EngineError);
 }

@@ -70,10 +70,16 @@ export function normalizeEntry(entry) {
 /** Дерево Pi → плоский список с parentId и branch-маркерами. */
 export function normalizeTree(tree) {
   const nodes = []
-  const walk = (node, depth) => {
-    if (!node?.entry || node.entry.type === 'session') {
-      for (const child of node?.children ?? []) walk(child, depth)
-      return
+  const stack = []
+  const roots = tree ?? []
+  for (let index = roots.length - 1; index >= 0; index -= 1) stack.push([roots[index], 0])
+  while (stack.length > 0) {
+    const [node, depth] = stack.pop()
+    if (!node?.entry) continue
+    if (node.entry.type === 'session') {
+      const children = node.children ?? []
+      for (let index = children.length - 1; index >= 0; index -= 1) stack.push([children[index], depth])
+      continue
     }
     nodes.push({
       id: node.entry.id,
@@ -83,9 +89,9 @@ export function normalizeTree(tree) {
       label: node.label ?? null,
       children: (node.children ?? []).length,
     })
-    for (const child of node.children ?? []) walk(child, depth + 1)
+    const children = node.children ?? []
+    for (let index = children.length - 1; index >= 0; index -= 1) stack.push([children[index], depth + 1])
   }
-  for (const root of tree ?? []) walk(root, 0)
   return nodes
 }
 
@@ -143,6 +149,7 @@ export function buildHistory({ entries, tree, leafId, contextMessages, installat
       timestamp: raw.timestamp,
     }]
   })
+  const normalizedTree = normalizeTree(tree)
   return {
     schema: HISTORY_SCHEMA,
     session_ref: sessionRef({ environmentId, installationId, nativeSessionId, projectId: cwd ?? null }),
@@ -154,8 +161,8 @@ export function buildHistory({ entries, tree, leafId, contextMessages, installat
       timestamp: entry.timestamp ?? null,
       message: entry.type === 'message' ? normalizeEntry(entry) : null,
     })),
-    tree: normalizeTree(tree),
-    branches: normalizeTree(tree).filter(node => node.children > 1),
+    tree: normalizedTree,
+    branches: normalizedTree.filter(node => node.children > 1),
     messages,
   }
 }

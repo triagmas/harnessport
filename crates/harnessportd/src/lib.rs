@@ -769,10 +769,13 @@ mod tests {
 
     #[test]
     fn valid_config_loads_gated_by_default() {
+        // Собственный временный root вместо машинно-зависимого пути
+        // разработчика: тест обязан работать на Windows/macOS/Linux.
+        let root = temp_dir();
         let path = write_json(
             "r8a.json",
             &serde_json::json!({
-                "mount_roots": ["/mnt/f/_Project"],
+                "mount_roots": [root.to_string_lossy().to_string()],
                 "profiles": profile_json(),
                 "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
             }),
@@ -787,6 +790,26 @@ mod tests {
                 .runtime_sockets
                 .contains(&PathBuf::from("/var/run/docker.sock"))
         );
+    }
+
+    #[test]
+    fn broad_mount_root_is_rejected_at_config_load() {
+        for root in ["/", "/home", "/root", "/var", "/run"] {
+            let path = write_json(
+                "broad-root.json",
+                &serde_json::json!({
+                    "mount_roots": [root],
+                    "profiles": profile_json(),
+                    "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
+                }),
+            );
+            let error = load_r8a_config(&path).expect_err("broad mount root");
+            assert_eq!(
+                error.code,
+                ErrorCode::PermissionRequired,
+                "{root}: {error:?}"
+            );
+        }
     }
 
     #[test]
