@@ -3,11 +3,13 @@
 
 use harnessport_core::api::{CoreState, WatchBinding, build_router};
 use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+use harnessport_core::r7_config::BindingEnv;
 use harnessport_core::registry::Registry;
 use harnessport_protocol::identity::{
     EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
     HostOs, SessionRef,
 };
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2331,5 +2333,964 @@ async fn r7_remote_mcp_provisioning_rejected_before_any_side_effect() {
         listed["items"].as_array().expect("items").len(),
         0,
         "отклонённый remote provision не должен оставлять handle: {listed}"
+    );
+}
+
+fn env_descriptor(id: &str) -> EnvironmentDescriptor {
+    EnvironmentDescriptor {
+        id: EnvironmentId::new(id).expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: format!("fixture://{id}"),
+        state: EnvironmentState::Online,
+    }
+}
+
+fn dsh_binding(manifest: PathBuf) -> WatchBinding {
+    WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "dsh-install".to_string(),
+        engine_id: "dsh".to_string(),
+    }
+}
+
+fn dsh_binding_env(
+    binding: &WatchBinding,
+    root: &std::path::Path,
+    frames: &str,
+    counter: &std::path::Path,
+    mode: &str,
+    launch_trace: &std::path::Path,
+    transports: Option<&str>,
+) -> BindingEnv {
+    let frames_path = root.join("frames.json");
+    std::fs::write(&frames_path, frames).expect("frames");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "HARNESSPORT_DSH_BIN".to_string(),
+        root.join("missing-dsh-bin").display().to_string(),
+    );
+    env.insert(
+        "HARNESSPORT_DSH_FOLLOW_FIXTURE".to_string(),
+        frames_path.display().to_string(),
+    );
+    env.insert("HARNESSPORT_DSH_GW_KEY".to_string(), "adapter".to_string());
+    env.insert(
+        "HARNESSPORT_DSH_FIXTURE_PROMPT_COUNTER".to_string(),
+        counter.display().to_string(),
+    );
+    if !mode.is_empty() {
+        env.insert(
+            "HARNESSPORT_DSH_FIXTURE_PROMPT_MODE".to_string(),
+            mode.to_string(),
+        );
+    }
+    env.insert(
+        "HARNESSPORT_DSH_FIXTURE_LAUNCH_TRACE".to_string(),
+        launch_trace.display().to_string(),
+    );
+    if let Some(value) = transports {
+        env.insert(
+            "HARNESSPORT_DSH_FIXTURE_TRANSPORTS".to_string(),
+            value.to_string(),
+        );
+    }
+    BindingEnv {
+        binding: binding.clone(),
+        env,
+    }
+}
+
+fn dsh_grants() -> GrantStore {
+    GrantStore::from(vec![
+        Grant {
+            id: "dsh-read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: EnvironmentId::new("env-r7").expect("env"),
+                installation_id: None,
+                engine_id: None,
+                session_ref: None,
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(120),
+        },
+        Grant {
+            id: "dsh-send".to_string(),
+            permission: "session.send".to_string(),
+            scope: GrantScope {
+                environment_id: EnvironmentId::new("env-r7").expect("env"),
+                installation_id: Some("dsh-install".to_string()),
+                engine_id: Some("dsh".to_string()),
+                session_ref: Some(dsh_session()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(120),
+        },
+        Grant {
+            id: "dsh-task-read".to_string(),
+            permission: "task.read".to_string(),
+            scope: GrantScope {
+                environment_id: EnvironmentId::new("env-r7").expect("env"),
+                installation_id: Some("dsh-install".to_string()),
+                engine_id: Some("dsh".to_string()),
+                session_ref: Some(dsh_session()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(120),
+        },
+    ])
+}
+
+async fn start_dsh_state(
+    dir: &std::path::Path,
+    grants: GrantStore,
+    env: BindingEnv,
+) -> (CoreState, WatchBinding, String) {
+    let manifest =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/dsh/manifest.json");
+    assert!(manifest.is_file(), "shipped DSH manifest missing");
+    let binding = dsh_binding(manifest);
+    let state = CoreState::new(dir).expect("state");
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding.clone()]);
+    state.set_r7_binding_envs(vec![env]);
+    state.set_r7_environments(vec![env_descriptor("env-r7")]);
+    state.set_r7_grants(grants);
+    state.set_r7_mcp_server(PathBuf::from(env!("CARGO_BIN_EXE_harnessport-mcp-echo")));
+    state.recover_r7_tasks().expect("recover");
+    let token = std::fs::read_to_string(dir.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    (state, binding, token)
+}
+
+#[tokio::test]
+async fn r7_two_installations_do_not_broaden_each_others_grants() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let trace_a = dir.0.join("launch-a.log");
+    let trace_b = dir.0.join("launch-b.log");
+    let manifest_a = installation_binding(&dir.0, "inst-a", "ses-a", 0);
+    let manifest_b = {
+        let manifest_dir = dir.0.join("inst-b");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        WatchBinding {
+            manifest: manifest_with_env(
+                &manifest_dir,
+                true,
+                false,
+                None,
+                None,
+                &[
+                    ("R7_FIXTURE_INSTALLATION", "inst-b"),
+                    ("R7_FIXTURE_SESSION", "ses-b"),
+                    ("R7_FIXTURE_LAUNCH_TRACE", &trace_b.display().to_string()),
+                ],
+            ),
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: "inst-b".to_string(),
+            engine_id: "r7-fixture".to_string(),
+        }
+    };
+    let manifest_a = WatchBinding {
+        manifest: manifest_with_env(
+            &dir.0.join("inst-a"),
+            true,
+            false,
+            None,
+            None,
+            &[
+                ("R7_FIXTURE_INSTALLATION", "inst-a"),
+                ("R7_FIXTURE_SESSION", "ses-a"),
+                ("R7_FIXTURE_LAUNCH_TRACE", &trace_a.display().to_string()),
+            ],
+        ),
+        ..manifest_a
+    };
+    discovery_env(&state, vec![manifest_a, manifest_b]);
+    state.set_r7_grants(GrantStore::from(vec![Grant {
+        id: "r7-read-inst-a".to_string(),
+        permission: "session.read".to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: Some("inst-a".to_string()),
+            engine_id: Some("r7-fixture".to_string()),
+            session_ref: None,
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(120),
+    }]));
+    state
+        .discover_r7()
+        .await
+        .expect("discovery with one denied installation");
+    let trace = std::fs::read_to_string(&trace_a).unwrap_or_default();
+    assert!(
+        trace.lines().count() >= 1,
+        "допущенная установка должна запускать адаптер: {trace:?}"
+    );
+    assert!(
+        !trace_b.exists(),
+        "отказанная установка не должна запускаться"
+    );
+    let stored = state
+        .registry
+        .lock()
+        .expect("registry")
+        .list_sessions()
+        .expect("sessions");
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].session.installation.installation_id, "inst-a");
+    assert_eq!(stored[0].session.native_session_id, "ses-a");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state).await;
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let items = json["items"].as_array().expect("items");
+    let a = items
+        .iter()
+        .find(|item| item["installation_id"] == "inst-a")
+        .expect("inst-a present");
+    assert_eq!(a["status"], "available");
+    let b = items
+        .iter()
+        .find(|item| item["installation_id"] == "inst-b")
+        .expect("denied install must still be reported unavailable");
+    assert_eq!(b["status"], "unavailable", "{b}");
+    assert_eq!(b["sessions"], serde_json::json!([]), "{b}");
+    assert_eq!(b["error"]["code"], "PERMISSION_REQUIRED", "{b}");
+    assert!(!engines.contains("ses-b"), "{engines}");
+}
+
+#[tokio::test]
+async fn r7_missing_manifest_is_unavailable_without_aborting_other_installations() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let trace_a = dir.0.join("launch-a.log");
+    std::fs::create_dir_all(dir.0.join("inst-a")).expect("manifest dir");
+    let manifest_a = WatchBinding {
+        manifest: manifest_with_env(
+            &dir.0.join("inst-a"),
+            true,
+            false,
+            None,
+            None,
+            &[
+                ("R7_FIXTURE_INSTALLATION", "inst-a"),
+                ("R7_FIXTURE_SESSION", "ses-a"),
+                ("R7_FIXTURE_LAUNCH_TRACE", &trace_a.display().to_string()),
+            ],
+        ),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "inst-a".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    let missing = WatchBinding {
+        manifest: dir.0.join("absent-manifest.json"),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "inst-b".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    discovery_env(&state, vec![manifest_a, missing]);
+    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.discover_r7().await.expect("discovery");
+    let stored = state
+        .registry
+        .lock()
+        .expect("registry")
+        .list_sessions()
+        .expect("sessions");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].session.native_session_id, "ses-a");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state).await;
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    let json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let items = json["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{engines}");
+    let missing_item = items
+        .iter()
+        .find(|item| item["installation_id"] == "inst-b")
+        .expect("inst-b unavailable item");
+    assert_eq!(missing_item["status"], "unavailable", "{missing_item}");
+    assert_eq!(
+        missing_item["sessions"],
+        serde_json::json!([]),
+        "{missing_item}"
+    );
+    assert_eq!(
+        missing_item["error"]["code"], "ENGINE_ERROR",
+        "{missing_item}"
+    );
+}
+
+async fn wait_task_terminal(address: SocketAddr, token: &str, task_id: &str) -> serde_json::Value {
+    for _ in 0..100 {
+        let response = request(address, &get(&format!("/v1/tasks/{task_id}"), token)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+        let state = value["state"].as_str().expect("state");
+        if ["completed", "failed", "unknown", "disconnected", "canceled"].contains(&state) {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("task {task_id} did not reach terminal state");
+}
+
+#[tokio::test]
+async fn r7_slow_detect_client_drop_finishes_via_owned_worker_once() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("counter");
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+    ]);
+    let manifest = {
+        let binding = WatchBinding {
+            manifest: manifest_with_env(
+                &dir.0,
+                true,
+                false,
+                Some(&counter),
+                None,
+                &[
+                    ("R7_FIXTURE_DETECT_DELAY_MS", "700"),
+                    ("R7_FIXTURE_DETECT_FAIL_AFTER_FIRST", "1"),
+                    ("R7_FIXTURE_DETECT_MODE", "malformed"),
+                    (
+                        "R7_FIXTURE_DETECT_MARKER",
+                        &dir.0.join("discovery-detect.marker").display().to_string(),
+                    ),
+                ],
+            ),
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: "r7-install".to_string(),
+            engine_id: "r7-fixture".to_string(),
+        };
+        binding.manifest
+    };
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![env_descriptor("env-r7")]);
+    state.set_r7_grants(grants);
+    state.recover_r7_tasks().expect("recover");
+    state.discover_r7().await.expect("discovery");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let registry = state.registry.clone();
+    let address = serve(state).await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-slow-detect-drop","text":"owned worker"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let raw = format!(
+        "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{task_body}",
+        task_body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(stream);
+    // Handler не владеет задачей: обрыв клиента не должен оставить accepted.
+    let terminal = wait_task_terminal(
+        address,
+        &token,
+        &task_id_for_request(&registry, "req-slow-detect-drop"),
+    )
+    .await;
+    assert_eq!(terminal["state"], "failed", "{terminal}");
+    assert_eq!(terminal["error_code"], "ENGINE_ERROR", "{terminal}");
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        0,
+        "send не должен запускаться: {sends:?}"
+    );
+    let task_body_repeat = format!(
+        r#"{{"session_ref":{},"request_id":"req-slow-detect-drop","text":"owned worker"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let repeat = post(address, "/v1/tasks", &token, &task_body_repeat).await;
+    assert!(repeat.starts_with("HTTP/1.1 200"), "{repeat}");
+    let repeat_json: serde_json::Value = serde_json::from_str(body(&repeat)).expect("json");
+    assert_eq!(repeat_json["state"], "failed", "{repeat}");
+    let sends_after = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(sends_after.lines().count(), 0);
+}
+
+fn task_id_for_request(registry: &Arc<Mutex<Registry>>, request_id: &str) -> String {
+    for _ in 0..100 {
+        let tasks = registry
+            .lock()
+            .expect("registry")
+            .list_r7_tasks(100)
+            .expect("tasks");
+        if let Some(record) = tasks
+            .iter()
+            .find(|record| record.task.request_id == request_id)
+        {
+            return record.task.task_id.clone();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("task for {request_id} not found");
+}
+
+#[tokio::test]
+async fn r7_slow_initialize_client_drop_finishes_via_owned_worker() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("counter");
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+    ]);
+    let (address, token, registry, _server) = start_custom_env_handle(
+        &dir.0,
+        grants,
+        true,
+        false,
+        Some(&counter),
+        None,
+        &[("R7_FIXTURE_INIT_DELAY_MS", "700")],
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-slow-init-drop","text":"owned init"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let raw = format!(
+        "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{task_body}",
+        task_body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(stream);
+    let task_id = task_id_for_request(&registry, "req-slow-init-drop");
+    let terminal = wait_task_terminal(address, &token, &task_id).await;
+    // initialize succeeded (delayed 700ms), затем detect/send выполняются
+    // owned worker-ом; задача обязана завершиться completed, а не остаться
+    // accepted после обрыва HTTP-клиента.
+    assert_eq!(terminal["state"], "completed", "{terminal}");
+    let listed = request(address, &get("/v1/tasks", &token)).await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let listed_json: serde_json::Value = serde_json::from_str(body(&listed)).expect("json");
+    let items = listed_json["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["task"]["task_id"], task_id, "{listed}");
+    let repeat = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(repeat.starts_with("HTTP/1.1 200"), "{repeat}");
+    let repeat_json: serde_json::Value = serde_json::from_str(body(&repeat)).expect("json");
+    assert_eq!(repeat_json["task"]["task_id"], task_id);
+    assert_eq!(repeat_json["state"], terminal["state"]);
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        1,
+        "send должен быть ровно один: {sends:?}"
+    );
+}
+
+fn dsh_manifest_path() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/dsh/manifest.json")
+}
+
+fn launch_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn r7_dsh_core_web_send_is_accepted_only_unknown_and_not_redispatched() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("dsh-prompts.log");
+    let trace = dir.0.join("dsh-launch.log");
+    let manifest = dsh_manifest_path();
+    let binding = dsh_binding(manifest);
+    let env = dsh_binding_env(
+        &binding,
+        &dir.0,
+        r#"{"web-1":[]}"#,
+        &counter,
+        "",
+        &trace,
+        None,
+    );
+    let (state, _binding, token) = start_dsh_state(&dir.0, dsh_grants(), env).await;
+    state.discover_r7().await.expect("discovery");
+    let registry = state.registry.clone();
+    let address = serve(state).await;
+
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let engines_json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let engine = engines_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["engine_id"] == "dsh")
+        .expect("dsh engine");
+    assert_eq!(engine["status"], "available", "{engine}");
+    assert_eq!(
+        engine["sessions"][0]["native_session_id"], "web-1",
+        "{engine}"
+    );
+    assert!(
+        !engines.contains("\"transports\""),
+        "transport metadata не должна утекать в /v1/engines: {engines}"
+    );
+    let send_cap = engine["capabilities"]
+        .as_array()
+        .expect("capabilities")
+        .iter()
+        .find(|item| item["name"] == "session.send")
+        .expect("session.send capability");
+    assert_eq!(send_cap["supported"], true, "{send_cap}");
+    assert_eq!(send_cap["limits"]["transport"], "web", "{send_cap}");
+
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-dsh-core","text":"привет dsh"}}"#,
+        serde_json::to_string(&dsh_session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(value["state"], "unknown", "{value}");
+    let task_id = value["task"]["task_id"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "prompt должен уйти ровно один раз"
+    );
+    let after_first = launch_lines(&trace);
+    assert_eq!(
+        after_first.len(),
+        2,
+        "discovery + task adapter: {after_first:?}"
+    );
+    let mut unique = after_first.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        2,
+        "task использует свежий adapter-процесс: {after_first:?}"
+    );
+
+    let record = get(&format!("/v1/tasks/{task_id}"), &token);
+    let record_response = request(address, &record).await;
+    assert!(
+        record_response.starts_with("HTTP/1.1 200"),
+        "{record_response}"
+    );
+    let record_json: serde_json::Value =
+        serde_json::from_str(body(&record_response)).expect("json");
+    assert_eq!(record_json["state"], "unknown", "{record_json}");
+
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_json: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(
+        duplicate_json["task"]["task_id"], task_id,
+        "{duplicate_json}"
+    );
+    assert_eq!(duplicate_json["state"], "unknown", "{duplicate_json}");
+    assert_eq!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "duplicate не должен повторять prompt"
+    );
+    assert_eq!(
+        launch_lines(&trace).len(),
+        2,
+        "duplicate не запускает новый adapter"
+    );
+    let tasks = registry
+        .lock()
+        .expect("registry")
+        .list_r7_tasks(100)
+        .expect("tasks");
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+}
+
+#[tokio::test]
+async fn r7_dsh_core_invalid_transport_metadata_fails_closed_without_send() {
+    for (index, override_value) in [
+        "[\"bogus\"]",
+        "[\"web\",\"sdk\"]",
+        "[]",
+        "\"web\"",
+        "[\"web\",\"web\"]",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = TempDir::new();
+        let counter = dir.0.join(format!("dsh-prompts-neg-{index}.log"));
+        let trace = dir.0.join(format!("dsh-launch-neg-{index}.log"));
+        let manifest = dsh_manifest_path();
+        let binding = dsh_binding(manifest);
+        let env = dsh_binding_env(
+            &binding,
+            &dir.0,
+            r#"{"web-1":[]}"#,
+            &counter,
+            "",
+            &trace,
+            Some(override_value),
+        );
+        let (state, _binding, token) = start_dsh_state(&dir.0, dsh_grants(), env).await;
+        state
+            .discover_r7()
+            .await
+            .expect("discovery records unavailable");
+        let address = serve(state).await;
+        let engines = request(address, &get("/v1/engines", &token)).await;
+        assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+        let engines_json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+        let engine = engines_json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["engine_id"] == "dsh")
+            .expect("dsh engine");
+        assert_eq!(
+            engine["status"], "unavailable",
+            "override={override_value}: {engine}"
+        );
+        assert_eq!(
+            engine["sessions"],
+            serde_json::json!([]),
+            "override={override_value}: {engine}"
+        );
+        assert_eq!(
+            engine["error"]["code"], "ENGINE_ERROR",
+            "override={override_value}: {engine}"
+        );
+        assert!(
+            !engines.contains("web-1"),
+            "override={override_value}: некорректный transport не должен публиковать сессию: {engines}"
+        );
+
+        let task_body = format!(
+            r#"{{"session_ref":{},"request_id":"req-dsh-neg-{index}","text":"x"}}"#,
+            serde_json::to_string(&dsh_session()).expect("json")
+        );
+        let response = post(address, "/v1/tasks", &token, &task_body).await;
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "override={override_value}: task не должен создаваться: {response}"
+        );
+        assert!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .is_empty(),
+            "override={override_value}: prompt не должен уходить"
+        );
+        assert_eq!(
+            launch_lines(&trace).len(),
+            1,
+            "override={override_value}: только discovery-процесс"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r7_dsh_core_denied_send_grant_never_dispatches() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("dsh-prompts-denied.log");
+    let trace = dir.0.join("dsh-launch-denied.log");
+    let manifest = dsh_manifest_path();
+    let binding = dsh_binding(manifest);
+    let env = dsh_binding_env(
+        &binding,
+        &dir.0,
+        r#"{"web-1":[]}"#,
+        &counter,
+        "",
+        &trace,
+        None,
+    );
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        Grant {
+            id: "dsh-task-read-only".to_string(),
+            permission: "task.read".to_string(),
+            scope: GrantScope {
+                environment_id: EnvironmentId::new("env-r7").expect("env"),
+                installation_id: Some("dsh-install".to_string()),
+                engine_id: Some("dsh".to_string()),
+                session_ref: Some(dsh_session()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(120),
+        },
+    ]);
+    let (state, _binding, token) = start_dsh_state(&dir.0, grants, env).await;
+    state.discover_r7().await.expect("discovery");
+    let registry = state.registry.clone();
+    let address = serve(state).await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-dsh-denied","text":"x"}}"#,
+        serde_json::to_string(&dsh_session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        body(&response).contains("PERMISSION_REQUIRED"),
+        "{response}"
+    );
+    assert!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .is_empty(),
+        "send без grant не должен запускаться"
+    );
+    assert_eq!(
+        launch_lines(&trace).len(),
+        1,
+        "task worker не должен стартовать"
+    );
+    assert!(
+        registry
+            .lock()
+            .expect("registry")
+            .list_r7_tasks(100)
+            .expect("tasks")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn r7_dsh_core_missing_session_read_grant_fails_closed() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("dsh-prompts-noread.log");
+    let trace = dir.0.join("dsh-launch-noread.log");
+    let manifest = dsh_manifest_path();
+    let binding = dsh_binding(manifest);
+    let env = dsh_binding_env(
+        &binding,
+        &dir.0,
+        r#"{"web-1":[]}"#,
+        &counter,
+        "",
+        &trace,
+        None,
+    );
+    let grants = GrantStore::from(vec![Grant {
+        id: "dsh-send-only".to_string(),
+        permission: "session.send".to_string(),
+        scope: GrantScope {
+            environment_id: EnvironmentId::new("env-r7").expect("env"),
+            installation_id: Some("dsh-install".to_string()),
+            engine_id: Some("dsh".to_string()),
+            session_ref: Some(dsh_session()),
+            task_id: None,
+        },
+        expires_at: SystemTime::now() + Duration::from_secs(120),
+    }]);
+    let (state, _binding, _token) = start_dsh_state(&dir.0, grants, env).await;
+    let error = state
+        .discover_r7()
+        .await
+        .expect_err("discovery без session.read обязан отказать");
+    assert_eq!(
+        error.code,
+        harnessport_protocol::errors::ErrorCode::PermissionRequired
+    );
+    assert!(
+        state
+            .registry
+            .lock()
+            .expect("registry")
+            .list_sessions()
+            .expect("sessions")
+            .is_empty()
+    );
+    assert!(!counter.exists(), "send не должен запускаться");
+    assert!(
+        !trace.exists(),
+        "discovery не должен запускать adapter без grant"
+    );
+}
+
+#[tokio::test]
+async fn r7_dsh_core_revoked_send_grant_between_accept_and_dispatch_is_failed_without_send() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("r7-revoke-counter");
+    let manifest = manifest_with_env(
+        &dir.0,
+        true,
+        false,
+        Some(&counter),
+        None,
+        &[("R7_FIXTURE_DETECT_DELAY_MS", "700")],
+    );
+    let full_grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+    ]);
+    let revoked_grants =
+        GrantStore::from(vec![environment_scope("session.read"), scope("task.read")]);
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![env_descriptor("env-r7")]);
+    state.set_r7_grants(full_grants.clone());
+    state.discover_r7().await.expect("discovery");
+    let control = state.clone();
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state).await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-revoke-dispatch","text":"revoked mid-detect"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let revoker = {
+        let control = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            control.set_r7_grants(revoked_grants);
+        })
+    };
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    revoker.await.expect("revoker");
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "revoked send должен быть pre-dispatch 403: {response}"
+    );
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(
+        value["state"], "failed",
+        "исход до dispatch — failed: {value}"
+    );
+    assert_eq!(value["error_code"], "PERMISSION_REQUIRED", "{value}");
+    assert!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .is_empty(),
+        "отозванный grant не должен запускать send"
+    );
+
+    control.set_r7_grants(full_grants);
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_json: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(duplicate_json["task"]["task_id"], value["task"]["task_id"]);
+    assert_eq!(duplicate_json["state"], "failed", "{duplicate_json}");
+    assert!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .is_empty(),
+        "duplicate не должен повторять send"
+    );
+}
+
+#[tokio::test]
+async fn r7_dsh_core_lost_reply_is_unknown_and_duplicate_does_not_resend() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("dsh-prompts-lost.log");
+    let trace = dir.0.join("dsh-launch-lost.log");
+    let manifest = dsh_manifest_path();
+    let binding = dsh_binding(manifest);
+    let env = dsh_binding_env(
+        &binding,
+        &dir.0,
+        r#"{"web-1":[]}"#,
+        &counter,
+        "lost_reply",
+        &trace,
+        None,
+    );
+    let (state, _binding, token) = start_dsh_state(&dir.0, dsh_grants(), env).await;
+    state.discover_r7().await.expect("discovery");
+    let address = serve(state).await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-dsh-lost","text":"lost reply"}}"#,
+        serde_json::to_string(&dsh_session()).expect("json")
+    );
+    let response = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(
+        response.starts_with("HTTP/1.1 502") || response.starts_with("HTTP/1.1 202"),
+        "{response}"
+    );
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(
+        value["state"], "unknown",
+        "потерянный ack — unknown: {value}"
+    );
+    let task_id = value["task"]["task_id"].as_str().expect("id").to_string();
+    let prompts = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        prompts.lines().count(),
+        1,
+        "prompt ушёл один раз: {prompts:?}"
+    );
+    assert_eq!(launch_lines(&trace).len(), 2, "discovery + task adapter");
+
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_json: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(
+        duplicate_json["task"]["task_id"], task_id,
+        "{duplicate_json}"
+    );
+    assert_eq!(duplicate_json["state"], "unknown", "{duplicate_json}");
+    assert_eq!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "duplicate не должен повторять prompt"
+    );
+    assert_eq!(
+        launch_lines(&trace).len(),
+        2,
+        "duplicate не должен запускать adapter"
     );
 }

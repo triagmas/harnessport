@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Isolated R7 fixture adapter: JSON-RPC over stdio, no native agent/config.
 import { createInterface } from 'node:readline'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, closeSync, openSync } from 'node:fs'
 
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
@@ -12,6 +12,12 @@ const INSTALLATION = process.env.R7_FIXTURE_INSTALLATION || 'r7-install'
 const ENGINE = process.env.R7_FIXTURE_ENGINE || 'r7-fixture'
 const SESSION = process.env.R7_FIXTURE_SESSION || 'ses_r7'
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
+const INIT_DELAY = Number(process.env.R7_FIXTURE_INIT_DELAY_MS || 0)
+const DETECT_DELAY = Number(process.env.R7_FIXTURE_DETECT_DELAY_MS || 0)
+const DETECT_FAIL_AFTER_FIRST = process.env.R7_FIXTURE_DETECT_FAIL_AFTER_FIRST === '1'
+const DETECT_MARKER = process.env.R7_FIXTURE_DETECT_MARKER || ''
+const LAUNCH_TRACE = process.env.R7_FIXTURE_LAUNCH_TRACE || ''
+const TRANSPORTS = process.env.R7_FIXTURE_TRANSPORTS || ''
 const LIST_DELAY = Number(process.env.R7_FIXTURE_LIST_DELAY_MS || 0)
 const LIST_TRUNCATED = process.env.R7_FIXTURE_LIST_TRUNCATED === '1'
 const LIST_REASON = process.env.R7_FIXTURE_LIST_REASON || ''
@@ -26,6 +32,7 @@ const trace = label => {
   if (HISTORY_TRACE) appendFileSync(HISTORY_TRACE, `${label}:${HISTORY_MODE}\n`)
 }
 trace('start')
+if (LAUNCH_TRACE) appendFileSync(LAUNCH_TRACE, `${process.pid}\n`)
 let sendCount = 0
 let attachmentCount = 0
 const attachments = new Map()
@@ -42,9 +49,35 @@ rl.on('line', (line) => {
   if (!line.trim()) return
   const request = JSON.parse(line)
   const { id, method, params, scope } = request
-  if (method === 'initialize') return respond(id, { result: { sdkApi: '1', pluginId: 'harnessport-r7-fixture' } })
+  if (method === 'initialize') {
+    const result = { sdkApi: '1', pluginId: 'harnessport-r7-fixture' }
+    if (INIT_DELAY > 0) return setTimeout(() => respond(id, { result }), INIT_DELAY)
+    return respond(id, { result })
+  }
   if (method === 'detect') {
-    if (DETECT_MODE === 'malformed') {
+    // Test hook: first adapter process (discovery) detects normally; later
+    // processes (task-owned worker) see the configured detect failure.
+    let failDetect = DETECT_MODE === 'malformed'
+    if (failDetect && DETECT_FAIL_AFTER_FIRST && DETECT_MARKER) {
+      try {
+        closeSync(openSync(DETECT_MARKER, 'wx'))
+        failDetect = false
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+      }
+    }
+    const detectResult = () => respond(id, { result: [
+      { name: 'session.read', supported: true, reason: null, limits: null },
+      { name: 'history.read', supported: HISTORY_MODE !== 'unsupported', reason: HISTORY_MODE === 'unsupported' ? 'fixture history disabled' : null, limits: null },
+      { name: 'session.send', supported: SEND, reason: SEND ? null : 'fixture send disabled', limits: null },
+      { name: 'session.attach', supported: true, reason: null, limits: { modes: ['observe'] } },
+      { name: 'session.watch', supported: false, reason: 'fixture uses attach', limits: null },
+    ] })
+    if (DETECT_DELAY > 0) {
+      if (failDetect) return setTimeout(() => { process.stdout.write('{broken-json\n') }, DETECT_DELAY)
+      return setTimeout(detectResult, DETECT_DELAY)
+    }
+    if (failDetect) {
       process.stdout.write('{broken-json\n')
       return
     }
@@ -56,16 +89,15 @@ rl.on('line', (line) => {
       )
       return
     }
-    return respond(id, { result: [
-      { name: 'session.read', supported: true, reason: null, limits: null },
-      { name: 'history.read', supported: HISTORY_MODE !== 'unsupported', reason: HISTORY_MODE === 'unsupported' ? 'fixture history disabled' : null, limits: null },
-      { name: 'session.send', supported: SEND, reason: SEND ? null : 'fixture send disabled', limits: null },
-      { name: 'session.attach', supported: true, reason: null, limits: { modes: ['observe'] } },
-      { name: 'session.watch', supported: false, reason: 'fixture uses attach', limits: null },
-    ] })
+    return detectResult()
   }
   if (method === 'listSessions') {
-    const result = { sessions: [sessionRef()] }
+    const session = sessionRef()
+    if (TRANSPORTS) {
+      const parsed = JSON.parse(TRANSPORTS)
+      session.transports = parsed
+    }
+    const result = { sessions: [session] }
     if (LIST_TRUNCATED) {
       result.truncated = true
       if (LIST_REASON) result.reason = LIST_REASON

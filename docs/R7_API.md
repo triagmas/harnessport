@@ -37,14 +37,24 @@ read only at startup, must be a real file, and is never client-writable:
 - Deserialization is strict (`deny_unknown_fields` at every level; wrong types
   are rejected): unknown keys, scope typos, foreign environment/installation
   bindings and non-allowlisted permissions fail closed before any adapter
-  spawn. Grants must use a permission from the operator allowlist
+  spawn. Validation happens before `CoreState::new` creates the state directory,
+  token, registry or child processes; the daemon also binds its loopback
+  listener first, so an invalid config or busy port exits without side effects.
+  Grants must use a permission from the operator allowlist
   (`session.read`, `history.read`, `session.send`, `session.watch`,
   `session.attach`, `task.read`, `task.cancel`, `tool.observe`,
   `tool.provide`, `tool.approve`) and an exact scope covering a configured
   binding; expired grants are rejected at load.
 - Optional per-engine binding environment is restricted to a documented
   allowlist (`dsh`, `pi`, `opencode`, `codex` keys only); arbitrary process
-  environment and fixture/test values are never inherited or passed.
+  environment and fixture/test values are never inherited or passed. All
+  DSH/R7 fixture hooks (`HARNESSPORT_DSH_FIXTURE_*`, `HARNESSPORT_DSH_FOLLOW_FIXTURE`)
+  are test-only, absent from the production allowlist, and rejected by a
+  dedicated config test when supplied to production.
+- A missing `binding.manifest` (`NotFound`) is accepted and deferred: the
+  binding is kept and discovery reports the installation `unavailable` without
+  launching a process. A directory, symlink, unreadable path or malformed
+  manifest still fails closed at load.
 - Every grant is validated against an operator binding and must not be expired.
 - Discovery is per binding (`detect` + `listSessions`); capabilities and sessions
   are not copied across engines or environments. Task/history/attach require the
@@ -138,6 +148,27 @@ steps are not Tasks. `POST /v1/tasks`:
   this end-to-end.
 - Native cancel is not fabricated: the route returns typed `UNSUPPORTED` and
   changes nothing.
+- Task dispatch is owned by a bounded worker independent of the HTTP client:
+  10 s for `initialize`/start, 10 s for `detect`, 15 s for send and 2 s for
+  shutdown. A client disconnect cancels only the caller and never leaves the
+  Task `accepted`/`working`: the worker finishes it. Proven pre-dispatch
+  failures (initialize/detect/policy/transport/capability refusal) finish as
+  `failed` with zero sends; anything after dispatch may have started is
+  `unknown`/`disconnected`. A repeated `requestId` reuses the durable record and
+  never resends. Policy/grant/binding is rechecked after `detect` and before
+  dispatch.
+- Discovery transport metadata is untrusted adapter input: only a single
+  non-empty explicit `web` transport is accepted for R7 send. Unknown names
+  (including `sdk`), empty/non-array values, duplicates and contradictory
+  session metadata fail closed before dispatch. Transport metadata is never
+  exposed in `/v1/engines`; adapters that publish none keep the documented
+  standard contract. DSH Core E2E fixtures cover one dispatch, denied/revoked
+  send grant = zero sends, accepted-only = `unknown`, lost reply = `unknown`,
+  and duplicate = no resend after restart.
+- Discovery is scoped to each exact binding/grant: a denied binding does not
+  spawn and becomes `unavailable`, while other installations continue; if all
+  bindings are denied, discovery fails closed. The discovery snapshot
+  (generation + captured inventory) is checked before commit/publish.
 
 ## History contract
 
@@ -270,12 +301,16 @@ failures roll back.
 - `CoreState::new` takes an exclusive OS lock (`flock` on Unix,
   `LockFileEx` on Windows) on `<state>/core.lock` before reading/creating
   `api-token` or opening/mutating `registry.sqlite`; the guard lives in the
-  Core state for the process lifetime and is released by the kernel on exit.
-  A second Core for the same state dir is rejected with typed `CONFLICT`
-  before mutation or any SSH/adapter spawn; an unsupported platform fails
-  closed (`UNSUPPORTED`). This is not a PID marker.
-- The shipped daemon reserves its loopback listener before state, config,
-  token, registry or child-process setup; a busy port exits without side
+  Core state for the process lifetime. Unix `Drop` explicitly releases the
+  lock with `LOCK_UN` (Windows uses `UnlockFileEx`): closing the descriptor
+  alone is not enough if a concurrently forked child briefly holds an inherited
+  copy of the open file description, so the explicit unlock is what keeps the
+  lock release deterministic. A second Core for the same state dir is rejected
+  with typed `CONFLICT` before mutation or any SSH/adapter spawn; an
+  unsupported platform fails closed (`UNSUPPORTED`). This is not a PID marker.
+- The shipped daemon validates watch arguments and all operator configs, and
+  reserves its loopback listener, before state, config, token, registry or
+  child-process setup; a busy port or invalid config exits without side
   effects.
 - Event sequence is durable before the event becomes visible in memory:
   `append_durable` persists the sequence through the Registry cursor first

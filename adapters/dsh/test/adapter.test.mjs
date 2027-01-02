@@ -380,3 +380,95 @@ test('SDK history is normalized to versioned blocks with full session_ref', asyn
     error => error.code === 'INCOMPATIBLE_VERSION',
   )
 })
+
+test('unavailable SDK is excluded from configured transports and single web works without explicit', async () => {
+  const { sdk, web, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден или не executable: missing-dsh'
+  const adapter = createAdapter({ sdk, web })
+  const init = adapter.initialize({ model: 'm1' })
+  assert.deepEqual(init.transports, { sdk: false, web: true })
+  assert.equal(calls.model, undefined)
+  const listed = await adapter.listSessions({}, scope)
+  assert.deepEqual(listed.sessions[0].transports, ['web'])
+  const sent = await adapter.sendMessage({ text: 'hi', requestId: 'only-web', sessionRef: ref('web-1') }, scope)
+  assert.equal(sent.accepted, true)
+  assert.equal(sent.transport, 'web')
+  assert.equal(calls.prompts.length, 1)
+  assert.equal(calls.lists.length, 1)
+})
+
+test('explicit unavailable or unknown transport fails closed before any prompt', async () => {
+  const { sdk, web, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден'
+  const adapter = createAdapter({ sdk, web })
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'sdk-off', sessionRef: ref('web-1'), transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED' && /не сконфигурирован или недоступен/.test(error.message),
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'unknown', sessionRef: ref('web-1'), transport: 'bogus' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'empty', sessionRef: ref('web-1'), transport: '' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'num', sessionRef: ref('web-1'), transport: 7 }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 0)
+  await assert.rejects(
+    () => adapter.listSessions({ transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.listSessions({ transport: 'bogus' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+})
+
+test('unavailable SDK only fails listSessions and send closes as UNSUPPORTED', async () => {
+  const { sdk, calls } = fakes()
+  sdk.available = () => false
+  sdk.unavailableReason = () => 'dsh не найден'
+  const adapter = createAdapter({ sdk })
+  await assert.rejects(
+    () => adapter.listSessions({}, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'no-transport', sessionRef: ref() }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 0)
+})
+
+test('recorded discovery transport rules: single recorded, ambiguous recorded and explicit mismatch', async () => {
+  const { sdk, web, calls } = fakes()
+  const adapter = createAdapter({ sdk, web })
+  await adapter.listSessions({}, scope)
+  const recorded = await adapter.sendMessage({ text: 'hi', requestId: 'rec-1', sessionRef: ref('web-1') }, scope)
+  assert.equal(recorded.transport, 'web')
+  await assert.rejects(
+    () => adapter.sendMessage({ text: 'hi', requestId: 'rec-mismatch', sessionRef: ref('web-1'), transport: 'sdk' }, scope),
+    error => error.code === 'UNSUPPORTED',
+  )
+  assert.equal(calls.prompts.length, 1)
+  // Discovery по обоим транспортам для одной сессии: без явного transport fail-closed.
+  const { sdk: sdkBoth, web: webBoth, calls: bothCalls } = fakes({ sdkList: true })
+  sdkBoth.listSessions = async () => {
+    bothCalls.lists.push('sdk')
+    return [{ sessionId: 'web-1' }]
+  }
+  const both = createAdapter({ sdk: sdkBoth, web: webBoth })
+  await both.listSessions({ transport: 'web' }, scope)
+  await both.listSessions({ transport: 'sdk' }, scope)
+  await assert.rejects(
+    () => both.sendMessage({ text: 'hi', requestId: 'ambig', sessionRef: ref('web-1') }, scope),
+    error => error.code === 'UNSUPPORTED' && /нескольких транспортах/.test(error.message),
+  )
+  assert.equal(bothCalls.prompts.length, 0)
+})

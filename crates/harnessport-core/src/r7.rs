@@ -9,14 +9,16 @@
 use crate::api::{CoreState, WatchBinding};
 use crate::events::now_rfc3339;
 use crate::grants::{Grant, GrantScope, GrantStore};
-use crate::plugin_process::ProcessAdapter;
+use crate::plugin_process::{DISPATCH_GATE_DENIED_MESSAGE, ProcessAdapter};
 use crate::ports::plugin::PluginPort;
 use crate::r7_config::BindingEnv;
+use crate::registry::Registry;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::FutureExt;
 use harnessport_protocol::capability::CapabilitySet;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::events::{EventEnvelope, EventPayload};
@@ -28,7 +30,7 @@ use harnessport_protocol::task::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -78,6 +80,10 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) binding: WatchBinding,
     pub(crate) capabilities: Vec<harnessport_protocol::capability::Capability>,
     pub(crate) sessions: Vec<SessionRef>,
+    /// Trusted transport binding per discovered session (`identity_key` -> `web`).
+    /// Empty for adapters that do not publish transport metadata; unknown,
+    /// ambiguous and contradictory metadata fail closed at discovery parse.
+    pub(crate) session_transports: BTreeMap<String, String>,
     pub(crate) truncated: bool,
     pub(crate) reason: Option<String>,
 }
@@ -85,6 +91,7 @@ pub(crate) struct DiscoveredEngine {
 #[derive(Debug, Clone, Default)]
 struct DiscoveredSessions {
     sessions: Vec<SessionRef>,
+    session_transports: BTreeMap<String, String>,
     truncated: bool,
     reason: Option<String>,
 }
@@ -419,9 +426,7 @@ impl CoreState {
         let remote = discovered
             .into_iter()
             .filter_map(|engine| {
-                if CoreState::r8b_binding_for_manifest(&engine.binding.manifest).is_none() {
-                    return None;
-                }
+                CoreState::r8b_binding_for_manifest(&engine.binding.manifest)?;
                 let host_id = host_bindings
                     .iter()
                     .find(|(manifest, _)| manifest == &engine.binding.manifest)
@@ -458,7 +463,7 @@ impl CoreState {
             )
         };
         let mut staged = Vec::new();
-        let mut unavailable: Vec<(PolicySnapshot, UnavailableEngine)> = Vec::new();
+        let mut unavailable: Vec<(Option<PolicySnapshot>, UnavailableEngine)> = Vec::new();
         for binding in bindings {
             // Policy generation обязана совпадать со снимком инвентаря: замена
             // binding/grant до запуска адаптера не должна запускать старый manifest.
@@ -473,7 +478,24 @@ impl CoreState {
                 // failing local discovery; remote tasks recheck online state.
                 continue;
             }
-            let snapshot = binding_snapshot(self, &binding, "session.read")?;
+            let snapshot = match binding_snapshot(self, &binding, "session.read") {
+                Ok(snapshot) => snapshot,
+                Err(BindingSnapshotError::Denied(error)) => {
+                    // Отказ по правам для одной установки не запускает процесс
+                    // и не срывает discovery остальных установок: установка
+                    // публикуется как unavailable без сессий.
+                    unavailable.push((
+                        None,
+                        UnavailableEngine {
+                            binding,
+                            code: error.code,
+                            message: safe_error_message(error.code).to_string(),
+                        },
+                    ));
+                    continue;
+                }
+                Err(BindingSnapshotError::Changed(error)) => return Err(error),
+            };
             if snapshot.generation != generation || !snapshot_valid(self, &snapshot) {
                 return Err(PortError::permission_required(
                     "discovery binding/grant устарел до запуска адаптера",
@@ -484,7 +506,7 @@ impl CoreState {
                 Ok(adapter) => adapter,
                 Err(error) => {
                     unavailable.push((
-                        snapshot.clone(),
+                        Some(snapshot.clone()),
                         UnavailableEngine {
                             binding,
                             code: error.code,
@@ -507,7 +529,7 @@ impl CoreState {
                 Err(error) => {
                     adapter.shutdown().await;
                     unavailable.push((
-                        snapshot.clone(),
+                        Some(snapshot.clone()),
                         UnavailableEngine {
                             binding,
                             code: error.code,
@@ -533,7 +555,7 @@ impl CoreState {
                     Err(()) => {
                         adapter.shutdown().await;
                         unavailable.push((
-                            snapshot.clone(),
+                            Some(snapshot.clone()),
                             UnavailableEngine {
                                 binding,
                                 code: ErrorCode::EngineError,
@@ -547,7 +569,7 @@ impl CoreState {
                 Err(error) => {
                     adapter.shutdown().await;
                     unavailable.push((
-                        snapshot.clone(),
+                        Some(snapshot.clone()),
                         UnavailableEngine {
                             binding,
                             code: error.code,
@@ -579,13 +601,33 @@ impl CoreState {
         let mut r7 = self.r7.lock().expect("r7 state");
         let config = self.r7_config.lock().expect("r7 config");
         let now = SystemTime::now();
-        if !discovery_commit_valid(&config, generation, &staged, now)
-            || unavailable
-                .iter()
-                .any(|(snapshot, ..)| !snapshot_valid_locked(&config, snapshot, now))
-        {
+        let unavailable_still_valid = unavailable.iter().all(|(snapshot, engine)| match snapshot {
+            Some(snapshot) => snapshot_valid_locked(&config, snapshot, now),
+            // Denied entry: policy must not have changed since the inventory
+            // snapshot and the exact binding must still exist (still denied or
+            // no longer present are both fail-closed).
+            None => {
+                config.generation == generation
+                    && config
+                        .bindings
+                        .iter()
+                        .chain(config.remote_bindings.iter())
+                        .any(|binding| same_binding(binding, &engine.binding))
+            }
+        });
+        if !discovery_commit_valid(&config, generation, &staged, now) || !unavailable_still_valid {
             return Err(PortError::permission_required(
                 "grant/binding/policy discovery истёк до записи; сессии не сохранены",
+            ));
+        }
+        // Discovery, где ни одна установка не была допущена (все отказаны
+        // по правам), не должен считаться успешным: отчёт остаётся fail-closed.
+        if staged.is_empty()
+            && !unavailable.is_empty()
+            && unavailable.iter().all(|(snapshot, _)| snapshot.is_none())
+        {
+            return Err(PortError::permission_required(
+                "discovery: ни один binding не имеет действующего grant session.read",
             ));
         }
         for environment in &environments {
@@ -606,6 +648,7 @@ impl CoreState {
                 binding: snapshot.binding,
                 capabilities,
                 sessions: parsed.sessions,
+                session_transports: parsed.session_transports,
                 truncated: parsed.truncated,
                 reason: parsed.reason,
             })
@@ -732,17 +775,67 @@ pub(crate) fn pid_alive(pid: i64) -> bool {
     ok != 0 && exit_code == 259
 }
 
+/// Transport metadata in discovery is untrusted adapter input: only a single
+/// explicit `web` transport is accepted for R7 send; `sdk`, unknown names,
+/// duplicates, empty/non-array values and conflicting sessions fail closed.
+fn parse_transport_binding(item: &Value) -> Result<Option<String>, ()> {
+    let Some(transports) = item.get("transports") else {
+        return Ok(None);
+    };
+    let Some(list) = transports.as_array() else {
+        return Err(());
+    };
+    if list.is_empty() || list.len() > 4 {
+        return Err(());
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for entry in list {
+        let Some(name) = entry.as_str() else {
+            return Err(());
+        };
+        if name != "web" {
+            return Err(());
+        }
+        if name.is_empty() || !names.insert(name) {
+            return Err(());
+        }
+    }
+    // Only "web" is accepted above; a single web entry is the sole supported
+    // send transport binding.
+    Ok(Some("web".to_string()))
+}
+
 fn parse_discovered_sessions(
     value: &Value,
     binding: &WatchBinding,
 ) -> Result<DiscoveredSessions, ()> {
     let items = value.get("sessions").and_then(Value::as_array).ok_or(())?;
     let mut sessions = Vec::with_capacity(items.len());
+    let mut session_transports = BTreeMap::new();
     for item in items {
         let session: SessionRef = serde_json::from_value(item.clone()).map_err(|_| ())?;
         session.validate().map_err(|_| ())?;
         if !session_matches_binding(&session, binding) {
             return Err(());
+        }
+        let key = session.identity_key();
+        let transport = parse_transport_binding(item)?;
+        if sessions
+            .iter()
+            .any(|existing: &SessionRef| existing.identity_key() == key)
+        {
+            // Duplicate identity requires consistent transport metadata when
+            // the adapter publishes it; absent/conflicting metadata is
+            // ambiguous and fails closed.
+            let existing = session_transports.get(&key);
+            match (existing, transport.as_deref()) {
+                (Some(left), Some(right)) if left == right => continue,
+                (None, None) => continue,
+                _ => return Err(()),
+            }
+        }
+        if let Some(transport) = transport {
+            session_transports.insert(key, transport);
         }
         sessions.push(session);
     }
@@ -769,6 +862,7 @@ fn parse_discovered_sessions(
     };
     Ok(DiscoveredSessions {
         sessions,
+        session_transports,
         truncated,
         reason: if truncated {
             Some(reason.unwrap_or_else(|| "adapter_truncated".to_string()))
@@ -978,6 +1072,48 @@ fn task_id_for(session: &SessionRef, request_id: &str) -> String {
     format!("t7-{}", &hex(&hasher.finalize())[..32])
 }
 
+/// Извлекает подтверждённую discovery transport-привязку для точной сессии.
+/// None — адаптер не публикует transport metadata (стандартный контракт).
+/// Err — metadata отсутствует/неоднозначна или не является web: fail closed.
+fn discovered_transport(
+    discovered: &[DiscoveredEngine],
+    binding: &WatchBinding,
+    session: &SessionRef,
+) -> Result<Option<String>, PortError> {
+    let engine = discovered
+        .iter()
+        .find(|engine| same_binding(&engine.binding, binding));
+    let Some(engine) = engine else {
+        return Err(PortError::new(
+            ErrorCode::NotFound,
+            "discovery engine не найден; transport не подтверждён",
+        ));
+    };
+    if !engine
+        .sessions
+        .iter()
+        .any(|existing| existing.identity_key() == session.identity_key())
+    {
+        return Err(PortError::new(
+            ErrorCode::NotFound,
+            "сессия не найдена discovery; transport не подтверждён",
+        ));
+    }
+    let key = session.identity_key();
+    match engine.session_transports.get(&key) {
+        Some(transport) if transport == "web" => Ok(Some("web".to_string())),
+        Some(_) => Err(PortError::new(
+            ErrorCode::Unsupported,
+            "discovery transport не подтверждён как web; отправка отклонена",
+        )),
+        None if engine.session_transports.is_empty() => Ok(None),
+        None => Err(PortError::new(
+            ErrorCode::Unsupported,
+            "transport сессии не подтверждён discovery; отправка отклонена",
+        )),
+    }
+}
+
 fn session_matches_binding(session: &SessionRef, binding: &WatchBinding) -> bool {
     session.installation.environment_id == binding.environment_id
         && session.installation.installation_id == binding.installation_id
@@ -1100,22 +1236,35 @@ fn policy_snapshot(
     })
 }
 
+/// Классификация отказа snapshot: denied (нет grant/истёк) не запускает
+/// установку, но не отменяет discovery других; changed (binding заменён или
+/// отсутствует в конфиге) запрещает публикацию всего inventory.
+#[derive(Debug)]
+enum BindingSnapshotError {
+    Denied(PortError),
+    Changed(PortError),
+}
+
 /// Snapshot для конкретной установки: под одним config lock выбирается
-/// точный binding (environment+installation+engine+manifest), а grant остаётся
-/// environment-scoped разрешением. Первый binding окружения не подставляется.
+/// точный binding (environment+installation+engine+manifest), а grant сужается
+/// до точной identity установки (environment+installation+engine). Broad
+/// environment-scoped grant по-прежнему покрывает этот запрос через covers,
+/// но чужой installation/engine не подставляется.
 fn binding_snapshot(
     state: &CoreState,
     binding: &WatchBinding,
     permission: &str,
-) -> Result<PolicySnapshot, PortError> {
+) -> Result<PolicySnapshot, BindingSnapshotError> {
     let scope = GrantScope {
         environment_id: binding.environment_id.clone(),
-        installation_id: None,
-        engine_id: None,
+        installation_id: Some(binding.installation_id.clone()),
+        engine_id: Some(binding.engine_id.clone()),
         session_ref: None,
         task_id: None,
     };
-    scope.validate()?;
+    if let Err(error) = scope.validate() {
+        return Err(BindingSnapshotError::Changed(error));
+    }
     let now = SystemTime::now();
     let config = state.r7_config.lock().expect("r7 config");
     let Some(exact) = config
@@ -1125,8 +1274,10 @@ fn binding_snapshot(
         .find(|candidate| same_binding(candidate, binding))
         .cloned()
     else {
-        return Err(PortError::permission_required(
-            "discovery binding устарел/заменён; установка не запускалась",
+        return Err(BindingSnapshotError::Changed(
+            PortError::permission_required(
+                "discovery binding устарел/заменён; установка не запускалась",
+            ),
         ));
     };
     let Some(expires_at) = config
@@ -1134,9 +1285,12 @@ fn binding_snapshot(
         .expiry_for(permission, &scope, now)
         .or_else(|| config.remote_grants.expiry_for(permission, &scope, now))
     else {
-        return Err(PortError::permission_required(format!(
-            "нет действующего scoped grant {permission}"
-        )));
+        return Err(BindingSnapshotError::Denied(
+            PortError::permission_required(format!(
+                "нет действующего scoped grant {permission} для установки {}",
+                binding.installation_id
+            )),
+        ));
     };
     Ok(PolicySnapshot {
         generation: config.generation,
@@ -1259,7 +1413,6 @@ async fn create_task(
         Err(error) => return fail_adapter(error),
     };
     let binding = snapshot.binding.clone();
-    let grant = snapshot.grant.clone();
     if let Err(error) = state.r8b_ensure_binding_online(&binding) {
         return fail(error);
     }
@@ -1359,123 +1512,367 @@ async fn create_task(
     }
     append_task_event(&state, &record);
 
-    let mut adapter = match state.start_adapter_for_binding(&binding).await {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            let failure = fail_task_transition(&state, &record.task, &error);
-            return match failure {
-                Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
-                Err(error) => fail(error),
-            };
-        }
-    };
-    let capabilities = match adapter.detect(binding.environment_id.clone()).await {
-        Ok(capabilities) => capabilities,
-        Err(error) => {
-            adapter.shutdown().await;
-            let failure = fail_task_transition(&state, &record.task, &error);
-            return match failure {
-                Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
-                Err(error) => fail(error),
-            };
-        }
-    };
-    if !snapshot_valid(&state, &snapshot) {
-        adapter.shutdown().await;
-        let error = PortError::permission_required("grant/binding/policy истёк после detect");
-        let _ = fail_task_transition(&state, &record.task, &error);
-        return fail_adapter(error);
-    }
-    if !capabilities
-        .iter()
-        .any(|capability| capability.name == "session.send" && capability.supported)
-    {
-        adapter.shutdown().await;
-        let error = PortError::unsupported("адаптер не заявил session.send");
-        let failure = fail_task_transition(&state, &record.task, &error);
-        return match failure {
-            Ok(record) => (StatusCode::NOT_IMPLEMENTED, Json(record)).into_response(),
-            Err(error) => fail(error),
-        };
-    }
-    let claimed = {
-        let registry = registry.lock().expect("registry");
-        registry.transition_r7_task(
-            &record.task.task_id,
-            &[TASK_ACCEPTED],
-            TASK_WORKING,
-            None,
-            None,
-            None,
-            false,
-        )
-    };
-    match claimed {
-        Ok(true) => {}
-        Ok(false) => {
-            adapter.shutdown().await;
-            let registry = registry.lock().expect("registry");
-            let existing = registry.get_r7_task(&record.task.task_id).ok().flatten();
-            return match existing {
-                Some(existing) if state.r7_grant_allows("task.read", &task_scope(&existing)) => {
-                    (StatusCode::OK, Json(existing)).into_response()
-                }
-                Some(_) => fail(PortError::permission_required(
-                    "нет task.read для сохранённого результата",
-                )),
-                None => fail(PortError::new(ErrorCode::Conflict, "Task уже выполняется")),
-            };
-        }
-        Err(error) => {
-            adapter.shutdown().await;
-            return fail(PortError::new(ErrorCode::EngineError, error.to_string()));
-        }
-    }
-    append_task_event(
-        &state,
-        &TaskRecord {
-            state: TASK_WORKING.to_string(),
-            ..record.clone()
-        },
-    );
     let task_ref = record.task.clone();
-    let state_for_operation = state.clone();
     let session_for_send = body.session_ref.clone();
     let text_for_send = body.text.clone();
     let request_for_send = body.request_id.clone();
+    let state_for_operation = state.clone();
     let snapshot_for_operation = snapshot.clone();
-    let mut adapter = adapter;
-    // Сетевая/процессная операция владеет собой отдельно от HTTP-handler:
-    // обрыв клиента после durable claim не должен оставлять Task навсегда в
-    // working и отменять send/finish. Handler лишь ждёт результат для ответа.
+    let binding_for_operation = binding.clone();
+    let registry_for_operation = registry.clone();
+    let fallback_snapshot = snapshot.clone();
+    let fallback_state = state.clone();
+    let fallback_registry = registry.clone();
+    let fallback_task = record.task.clone();
+    let fallback_session = body.session_ref.clone();
+    let fallback_text = body.text.clone();
+    let fallback_request = body.request_id.clone();
+    let fallback_binding = binding.clone();
+    // Сразу после durable accepted спавним операцию, которой владеет задача, а
+    // не HTTP-handler: обрыв клиента на slow initialize/detect больше не
+    // отменяет старт, отправку, reconcile или durable finish. Ниже worker
+    // ограничивает initialize/detect, перепроверяет policy перед dispatch,
+    // ставит fence, честно различает pre-dispatch failed и post-dispatch
+    // unknown и всегда завершает Task терминальным состоянием.
+    let send_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send_started_for_task = Arc::clone(&send_started);
     let operation = tokio::spawn(async move {
-        adapter = adapter.with_policy(
-            CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
-                "session.send",
-            )]),
-            GrantStore::from([grant]),
+        let task_state = TaskWorker {
+            state: state_for_operation,
+            registry: registry_for_operation,
+            task_ref,
+            session: session_for_send,
+            text: text_for_send,
+            request_id: request_for_send,
+            binding: binding_for_operation,
+            snapshot: snapshot_for_operation,
+            send_started: send_started_for_task,
+        };
+        let task_state = Arc::new(task_state);
+        let worker_state = Arc::clone(&task_state);
+        let result = std::panic::AssertUnwindSafe(worker_state.run())
+            .catch_unwind()
+            .await;
+        match result {
+            Ok(response) => response,
+            Err(_) => task_state.abort_finish().await,
+        }
+    });
+    match operation.await {
+        Ok(response) => response,
+        Err(join_error) => {
+            // Join error допустим только при панике/отмене самой задачи;
+            // handler остаётся жив, поэтому завершаем Task по durable факту.
+            let helper = TaskWorker {
+                state: fallback_state,
+                registry: fallback_registry,
+                task_ref: fallback_task,
+                session: fallback_session,
+                text: fallback_text,
+                request_id: fallback_request,
+                binding: fallback_binding,
+                snapshot: fallback_snapshot,
+                send_started: Arc::clone(&send_started),
+            };
+            let _ = join_error;
+            helper.abort_finish().await
+        }
+    }
+}
+
+/// Fence/handoff для owned worker: `send_started` выставляется до вызова
+/// adapter.send_message (включая dispatch gate), поэтому panic после этой
+/// точки не может объявить unknown-исход failed.
+struct TaskWorker {
+    state: CoreState,
+    registry: Arc<Mutex<Registry>>,
+    task_ref: TaskRef,
+    session: SessionRef,
+    text: String,
+    request_id: String,
+    binding: WatchBinding,
+    snapshot: PolicySnapshot,
+    send_started: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TaskWorker {
+    async fn shutdown_bounded(mut adapter: ProcessAdapter) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), adapter.shutdown()).await;
+    }
+
+    /// Pre-dispatch отказ: Task уже принят, но send доказанно не начат.
+    async fn fail_pre_dispatch(
+        &self,
+        adapter: Option<ProcessAdapter>,
+        error: PortError,
+        http_status: StatusCode,
+    ) -> Response {
+        if let Some(adapter) = adapter {
+            Self::shutdown_bounded(adapter).await;
+        }
+        let expected = current_running_state(&self.state, &self.task_ref);
+        match finish_task(
+            &self.state,
+            &self.task_ref,
+            TASK_FAILED,
+            None,
+            Some(&error),
+            Some((expected, "pre-dispatch")),
+        ) {
+            Ok(record) => (http_status, Json(record)).into_response(),
+            Err(error) => fail(error),
+        }
+    }
+
+    async fn abort_finish(&self) -> Response {
+        // Паника/join error: если send_started=false, отправка доказанно не
+        // начиналась (включая остаток initialize/detect), иначе исход unknown.
+        let state_name = if self.send_started.load(std::sync::atomic::Ordering::SeqCst) {
+            TASK_UNKNOWN
+        } else {
+            TASK_FAILED
+        };
+        let error = PortError::new(
+            ErrorCode::EngineError,
+            if state_name == TASK_FAILED {
+                "task worker завершился аварийно до dispatch"
+            } else {
+                "task worker завершился аварийно после возможного dispatch; исход неизвестен"
+            },
         );
+        let expected = current_running_state(&self.state, &self.task_ref);
+        match finish_task(
+            &self.state,
+            &self.task_ref,
+            state_name,
+            None,
+            Some(&error),
+            Some((expected, "abort")),
+        ) {
+            Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
+            Err(error) => fail(error),
+        }
+    }
+
+    async fn run(self: Arc<Self>) -> Response {
+        // 1. Bounded initialize/start. Клиент может уйти, но эта задача
+        // продолжает владеть процессом и durable Task.
+        let adapter = match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.state.start_adapter_for_binding(&self.binding),
+        )
+        .await
+        {
+            Ok(Ok(adapter)) => adapter,
+            Ok(Err(error)) => {
+                return self
+                    .fail_pre_dispatch(None, error, StatusCode::BAD_GATEWAY)
+                    .await;
+            }
+            Err(_) => {
+                let error = PortError::new(
+                    ErrorCode::Timeout,
+                    "initialize адаптера превысил bounded deadline",
+                );
+                return self
+                    .fail_pre_dispatch(None, error, StatusCode::BAD_GATEWAY)
+                    .await;
+            }
+        };
+        // 2. Bounded detect. Ошибка/таймаут — доказанный pre-dispatch отказ.
+        let mut adapter = adapter;
+        let capabilities = match tokio::time::timeout(
+            Duration::from_secs(10),
+            adapter.detect(self.binding.environment_id.clone()),
+        )
+        .await
+        {
+            Ok(Ok(capabilities)) => capabilities,
+            Ok(Err(error)) => {
+                return self
+                    .fail_pre_dispatch(Some(adapter), error, StatusCode::BAD_GATEWAY)
+                    .await;
+            }
+            Err(_) => {
+                let error = PortError::new(
+                    ErrorCode::Timeout,
+                    "detect адаптера превысил bounded deadline",
+                );
+                return self
+                    .fail_pre_dispatch(Some(adapter), error, StatusCode::BAD_GATEWAY)
+                    .await;
+            }
+        };
+        // 3. Свежая policy-проверка ДО перевода в working и dispatch:
+        // отозванный/истёкший grant или заменённый binding не запускают send.
+        if !snapshot_valid(&self.state, &self.snapshot) {
+            let error = PortError::permission_required(
+                "grant/binding/policy истёк после detect; отправка не начиналась",
+            );
+            return self
+                .fail_pre_dispatch(Some(adapter), error, StatusCode::FORBIDDEN)
+                .await;
+        }
+        let fresh_snapshot =
+            match policy_snapshot(&self.state, "session.send", &session_scope(&self.session)) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return self
+                        .fail_pre_dispatch(Some(adapter), error, StatusCode::FORBIDDEN)
+                        .await;
+                }
+            };
+        if !same_binding(&fresh_snapshot.binding, &self.binding)
+            || fresh_snapshot.generation != self.snapshot.generation
+        {
+            let error = PortError::permission_required(
+                "binding/policy заменён после detect; отправка не начиналась",
+            );
+            return self
+                .fail_pre_dispatch(Some(adapter), error, StatusCode::FORBIDDEN)
+                .await;
+        }
+        if !capabilities
+            .iter()
+            .any(|capability| capability.name == "session.send" && capability.supported)
+        {
+            let error = PortError::unsupported("адаптер не заявил session.send");
+            return self
+                .fail_pre_dispatch(Some(adapter), error, StatusCode::NOT_IMPLEMENTED)
+                .await;
+        }
+        // 4. Trusted transport binding из текущего discovery: только явный
+        // web/None. Unknown/contradictory/ambiguous transport — fail closed до
+        // durable dispatch и без запуска нативного send.
+        let transport = {
+            let discovered = self.state.r7.lock().expect("r7 state").discovered.clone();
+            match discovered_transport(&discovered, &self.binding, &self.session) {
+                Ok(transport) => transport,
+                Err(error) => {
+                    return self
+                        .fail_pre_dispatch(Some(adapter), error, StatusCode::BAD_GATEWAY)
+                        .await;
+                }
+            }
+        };
+        // 5. accepted -> working (durable claim шага) с event.
+        let claimed = {
+            let registry = self.registry.lock().expect("registry");
+            registry.transition_r7_task(
+                &self.task_ref.task_id,
+                &[TASK_ACCEPTED],
+                TASK_WORKING,
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => {
+                Self::shutdown_bounded(adapter).await;
+                let existing = {
+                    let registry = self.registry.lock().expect("registry");
+                    registry.get_r7_task(&self.task_ref.task_id).ok().flatten()
+                };
+                return match existing {
+                    Some(existing)
+                        if self
+                            .state
+                            .r7_grant_allows("task.read", &task_scope(&existing)) =>
+                    {
+                        (StatusCode::OK, Json(existing)).into_response()
+                    }
+                    Some(_) => fail(PortError::permission_required(
+                        "нет task.read для сохранённого результата",
+                    )),
+                    None => fail(PortError::new(ErrorCode::Conflict, "Task уже выполняется")),
+                };
+            }
+            Err(error) => {
+                Self::shutdown_bounded(adapter).await;
+                return fail(PortError::new(ErrorCode::EngineError, error.to_string()));
+            }
+        }
+        let working_record = TaskRecord {
+            task: self.task_ref.clone(),
+            state: TASK_WORKING.to_string(),
+            result: None,
+            error_code: None,
+            error_message: None,
+            cancel_requested: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        append_task_event(&self.state, &working_record);
+
+        // 6. Финальная fence-перепроверка непосредственно перед dispatch: клон
+        // старого grant недостаточен после revocation. Adapter получает свежий
+        // grant и dispatch gate, который выполняется ещё раз внутри owned
+        // send-задачи до mark_dispatched/IPC.
+        let gate_snapshot = fresh_snapshot.clone();
+        if !grant_live(&self.state, &fresh_snapshot.grant)
+            || !snapshot_valid(&self.state, &gate_snapshot)
+        {
+            let error = PortError::permission_required(
+                "grant/policy отозван sebelum dispatch; отправка не начиналась",
+            );
+            return self
+                .fail_pre_dispatch(Some(adapter), error, StatusCode::FORBIDDEN)
+                .await;
+        }
+        let state_for_gate = self.state.clone();
+        let binding_for_gate = self.binding.clone();
+        let session_for_gate = self.session.clone();
+        let generation_for_gate = fresh_snapshot.generation;
+        let dispatch_gate = Arc::new(move || -> Result<(), PortError> {
+            let now = SystemTime::now();
+            let config = state_for_gate.r7_config.lock().expect("r7 config");
+            let exact_binding = config
+                .bindings
+                .iter()
+                .chain(config.remote_bindings.iter())
+                .any(|candidate| same_binding(candidate, &binding_for_gate));
+            let scope = session_scope(&session_for_gate);
+            let live = config.grants.allows("session.send", &scope, now)
+                || config.remote_grants.allows("session.send", &scope, now);
+            if config.generation == generation_for_gate && exact_binding && live {
+                Ok(())
+            } else {
+                Err(PortError::permission_required(DISPATCH_GATE_DENIED_MESSAGE))
+            }
+        });
+        adapter = adapter
+            .with_policy(
+                CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
+                    "session.send",
+                )]),
+                GrantStore::from([fresh_snapshot.grant.clone()]),
+            )
+            .with_dispatch_gate(move || dispatch_gate());
+        self.send_started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            adapter.send_message(
-                session_for_send.clone(),
-                text_for_send.clone(),
-                request_for_send.clone(),
+            Duration::from_secs(15),
+            adapter.send_message_with_transport(
+                self.session.clone(),
+                self.text.clone(),
+                self.request_id.clone(),
+                transport,
             ),
         )
         .await;
         let sent = match sent {
             Ok(result) => result,
             Err(_) => {
-                // Сначала durable finish, только потом cleanup: shutdown не
-                // должен удерживать Task в working, пока транспорт завис.
                 let error = PortError::new(
                     ErrorCode::Timeout,
                     "sendMessage превысил bounded deadline; исход неизвестен",
                 );
                 let response = match finish_task(
-                    &state_for_operation,
-                    &task_ref,
+                    &self.state,
+                    &self.task_ref,
                     TASK_UNKNOWN,
                     None,
                     Some(&error),
@@ -1484,39 +1881,38 @@ async fn create_task(
                     Ok(record) => (StatusCode::GATEWAY_TIMEOUT, Json(record)).into_response(),
                     Err(error) => fail(error),
                 };
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown())
-                    .await;
+                Self::shutdown_bounded(adapter).await;
                 return response;
             }
         };
-        if !snapshot_valid(&state_for_operation, &snapshot_for_operation) {
+        if !snapshot_valid(&self.state, &self.snapshot)
+            || !grant_live(&self.state, &fresh_snapshot.grant)
+        {
             let error = PortError::permission_required(
                 "grant/binding/policy истёк во время send; исход не выдан как успех",
             );
             let _ = finish_task(
-                &state_for_operation,
-                &task_ref,
+                &self.state,
+                &self.task_ref,
                 TASK_UNKNOWN,
                 None,
                 Some(&error),
                 None,
             );
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown()).await;
+            Self::shutdown_bounded(adapter).await;
             return fail_adapter(error);
         }
-        let response = match sent {
+        match sent {
             Ok(value) => {
-                let safe = sanitize_send_result(&value, &request_for_send);
-                if validate_send_correlation(&session_for_send, &request_for_send, &value).is_err()
-                {
+                let safe = sanitize_send_result(&value, &self.request_id);
+                if validate_send_correlation(&self.session, &self.request_id, &value).is_err() {
                     let error = PortError::new(
                         ErrorCode::NotVerified,
                         "адаптер не подтвердил полную correlation request/SessionRef",
                     );
-                    return match finish_task(
-                        &state_for_operation,
-                        &task_ref,
+                    let response = match finish_task(
+                        &self.state,
+                        &self.task_ref,
                         TASK_UNKNOWN,
                         None,
                         Some(&error),
@@ -1525,14 +1921,16 @@ async fn create_task(
                         Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
                         Err(error) => fail(error),
                     };
+                    Self::shutdown_bounded(adapter).await;
+                    return response;
                 }
                 let terminal = terminal_state(&value);
                 match terminal {
                     Some(TASK_COMPLETED) | Some(TASK_CANCELED) => {
                         let state_name = terminal.unwrap_or(TASK_COMPLETED);
-                        match finish_task(
-                            &state_for_operation,
-                            &task_ref,
+                        let response = match finish_task(
+                            &self.state,
+                            &self.task_ref,
                             state_name,
                             Some(&safe),
                             None,
@@ -1540,14 +1938,16 @@ async fn create_task(
                         ) {
                             Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
                             Err(error) => fail(error),
-                        }
+                        };
+                        Self::shutdown_bounded(adapter).await;
+                        response
                     }
                     Some(TASK_FAILED) => {
                         let error =
                             PortError::new(ErrorCode::EngineError, "адаптер сообщил failed");
-                        match finish_task(
-                            &state_for_operation,
-                            &task_ref,
+                        let response = match finish_task(
+                            &self.state,
+                            &self.task_ref,
                             TASK_FAILED,
                             None,
                             Some(&error),
@@ -1555,16 +1955,18 @@ async fn create_task(
                         ) {
                             Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
                             Err(error) => fail(error),
-                        }
+                        };
+                        Self::shutdown_bounded(adapter).await;
+                        response
                     }
                     _ => {
                         let error = PortError::new(
                             ErrorCode::NotVerified,
                             "adapter accepted-only: нет подтверждённого completion path",
                         );
-                        match finish_task(
-                            &state_for_operation,
-                            &task_ref,
+                        let response = match finish_task(
+                            &self.state,
+                            &self.task_ref,
                             TASK_UNKNOWN,
                             None,
                             Some(&error),
@@ -1572,49 +1974,62 @@ async fn create_task(
                         ) {
                             Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
                             Err(error) => fail(error),
-                        }
+                        };
+                        Self::shutdown_bounded(adapter).await;
+                        response
                     }
                 }
             }
             Err(error) => {
-                // Отправка уже пересекла границу IPC (claim/mark_dispatched в
-                // ProcessAdapter): без доказанного pre-dispatch отказа нельзя
-                // объявлять failed. Disconnected сохраняется как документированный
-                // явный разрыв, все остальные ошибки после возможной отправки —
-                // консервативно unknown; повтор с тем же request_id вернёт durable
-                // запись и не повторит send.
-                let state_name = match error.code {
-                    ErrorCode::Disconnected => TASK_DISCONNECTED,
-                    _ => TASK_UNKNOWN,
-                };
-                match finish_task(
-                    &state_for_operation,
-                    &task_ref,
-                    state_name,
-                    None,
-                    Some(&error),
-                    None,
-                ) {
-                    Ok(record) => (status_for(error.code), Json(record)).into_response(),
-                    Err(error) => fail(error),
+                let pre_dispatch_denied = error.code == ErrorCode::PermissionRequired
+                    && error.message == DISPATCH_GATE_DENIED_MESSAGE;
+                if pre_dispatch_denied {
+                    // Gate отказал до mark_dispatched/IPC: отправка доказанно
+                    // не начиналась. Task переводится из working в failed;
+                    // ProcessAdapter уже освободил pending бронь.
+                    let response = match finish_task(
+                        &self.state,
+                        &self.task_ref,
+                        TASK_FAILED,
+                        None,
+                        Some(&error),
+                        Some((TASK_WORKING, "dispatch gate")),
+                    ) {
+                        Ok(record) => (StatusCode::FORBIDDEN, Json(record)).into_response(),
+                        Err(error) => fail(error),
+                    };
+                    Self::shutdown_bounded(adapter).await;
+                    response
+                } else {
+                    let state_name = match error.code {
+                        ErrorCode::Disconnected => TASK_DISCONNECTED,
+                        _ => TASK_UNKNOWN,
+                    };
+                    let response = match finish_task(
+                        &self.state,
+                        &self.task_ref,
+                        state_name,
+                        None,
+                        Some(&error),
+                        None,
+                    ) {
+                        Ok(record) => (status_for(error.code), Json(record)).into_response(),
+                        Err(error) => fail(error),
+                    };
+                    Self::shutdown_bounded(adapter).await;
+                    response
                 }
             }
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown()).await;
-        response
-    });
-    match operation.await {
-        Ok(response) => response,
-        Err(join_error) => {
-            let error = PortError::new(
-                ErrorCode::EngineError,
-                format!("task operation завершилась аварийно: {join_error}"),
-            );
-            match finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None) {
-                Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
-                Err(error) => fail(error),
-            }
         }
+    }
+}
+
+fn current_running_state(state: &CoreState, task: &TaskRef) -> &'static str {
+    let registry = state.registry_handle();
+    let registry = registry.lock().expect("registry");
+    match registry.get_r7_task(&task.task_id).ok().flatten() {
+        Some(record) if record.state == TASK_ACCEPTED => TASK_ACCEPTED,
+        _ => TASK_WORKING,
     }
 }
 
@@ -1695,21 +2110,6 @@ fn safe_error_message(code: ErrorCode) -> &'static str {
         ErrorCode::SessionNotFound => "нативная сессия не найдена",
         _ => "ошибка движка",
     }
-}
-
-fn fail_task_transition(
-    state: &CoreState,
-    task: &TaskRef,
-    error: &PortError,
-) -> Result<TaskRecord, PortError> {
-    finish_task(
-        state,
-        task,
-        TASK_FAILED,
-        None,
-        Some(error),
-        Some((TASK_ACCEPTED, "operation rejected")),
-    )
 }
 
 fn finish_task(

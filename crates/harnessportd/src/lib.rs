@@ -769,10 +769,13 @@ mod tests {
 
     #[test]
     fn valid_config_loads_gated_by_default() {
+        // Собственный временный root вместо машинно-зависимого пути
+        // разработчика: тест обязан работать на Windows/macOS/Linux.
+        let root = temp_dir();
         let path = write_json(
             "r8a.json",
             &serde_json::json!({
-                "mount_roots": ["/mnt/f/_Project"],
+                "mount_roots": [root.to_string_lossy().to_string()],
                 "profiles": profile_json(),
                 "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
             }),

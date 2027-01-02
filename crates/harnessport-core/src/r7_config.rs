@@ -1,8 +1,14 @@
 //! Strict operator-owned R7 configuration (`--r7-config`).
 //!
 //! Конфиг оператора — доверенная граница: неизвестные поля, неверные типы,
-//! неизвестные permissions и env-ключи отклоняются до запуска адаптеров.
-//! Fixture/test env не входят в allowlist и не передаются production-адаптерам.
+//! неизвестные permissions и env-ключи отклоняются до запуска адаптеров и
+//! до мутации состояния Core. Fixture/test env не входят в allowlist и не
+//! передаются production-адаптерам.
+//!
+//! Отсутствующий `binding.manifest` (обычный путь, `NotFound`) не превращает
+//! весь конфиг в ошибку: binding сохраняется, а на discovery установка
+//! становится `unavailable` без запуска процесса. Необычный тип (каталог,
+//! symlink) и битый/неизвестный JSON манифеста отклоняются сразу.
 
 use crate::api::WatchBinding;
 use crate::grants::{Grant, GrantScope, GrantStore};
@@ -90,13 +96,37 @@ struct R7ConfigFile {
     #[serde(default)]
     bindings: Vec<BindingFile>,
     #[serde(default)]
-    environments: Vec<EnvironmentDescriptor>,
+    environments: Vec<EnvironmentFile>,
     #[serde(default)]
     grants: Vec<GrantFile>,
     #[serde(default)]
     mcp_server: Option<PathBuf>,
     #[serde(default)]
     fixture_approvals: bool,
+}
+
+/// Строгая запись окружения: `deny_unknown_fields` не наследуется от
+/// `EnvironmentDescriptor`, поэтому разбираем через отдельную структуру.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentFile {
+    id: EnvironmentId,
+    host_os: harnessport_protocol::identity::HostOs,
+    kind: harnessport_protocol::identity::EnvironmentKind,
+    locator: String,
+    state: harnessport_protocol::identity::EnvironmentState,
+}
+
+impl EnvironmentFile {
+    fn into_descriptor(self) -> EnvironmentDescriptor {
+        EnvironmentDescriptor {
+            id: self.id,
+            host_os: self.host_os,
+            kind: self.kind,
+            locator: self.locator,
+            state: self.state,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,7 +150,8 @@ struct GrantFile {
 }
 
 /// Загружает и валидирует operator-конфиг R7. Любая ошибка формата/безопасности
-/// остаётся fail-closed до запуска процессов и до мутации state.
+/// остаётся fail-closed до запуска процессов и до мутации state: вызывающий
+/// (daemon) обязан вызвать эту функцию до `CoreState::new`.
 pub fn load_r7_config_file(path: &std::path::Path) -> Result<LoadedR7Config, PortError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|error| PortError::new(ErrorCode::EngineError, format!("--r7-config: {error}")))?;
@@ -141,8 +172,13 @@ pub fn load_r7_config_file(path: &std::path::Path) -> Result<LoadedR7Config, Por
 }
 
 fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
+    let environments: Vec<EnvironmentDescriptor> = file
+        .environments
+        .into_iter()
+        .map(EnvironmentFile::into_descriptor)
+        .collect();
     let mut environment_ids = HashSet::new();
-    for environment in &file.environments {
+    for environment in &environments {
         environment
             .validate()
             .map_err(|error| PortError::invalid_input(format!("environment: {error}")))?;
@@ -159,17 +195,26 @@ fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
     let mut identities = HashSet::new();
     for raw in file.bindings {
         let manifest = raw.manifest.clone();
-        let manifest_meta = std::fs::symlink_metadata(&manifest).map_err(|error| {
-            PortError::permission_required(format!(
-                "binding.manifest недоступен: {} ({error})",
-                manifest.display()
-            ))
-        })?;
-        if !manifest_meta.file_type().is_file() {
-            return Err(PortError::permission_required(format!(
-                "binding.manifest не обычный файл: {}",
-                manifest.display()
-            )));
+        // Отсутствующий manifest — не ошибка конфигурации: оператор мог не
+        // установить движок. Binding сохраняется, discovery честно покажет
+        // установку unavailable и не запустит процесс. Каталог/symlink/прочие
+        // ошибки метаданных остаются fail-closed.
+        match std::fs::symlink_metadata(&manifest) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(PortError::permission_required(format!(
+                        "binding.manifest не обычный файл: {}",
+                        manifest.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(PortError::permission_required(format!(
+                    "binding.manifest недоступен: {} ({error})",
+                    manifest.display()
+                )));
+            }
         }
         let environment_id = EnvironmentId::new(&raw.environment_id).map_err(|error| {
             PortError::permission_required(format!("binding.environment_id: {error}"))
@@ -280,7 +325,7 @@ fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
     Ok(LoadedR7Config {
         bindings,
         binding_envs,
-        environments: file.environments,
+        environments,
         grants: GrantStore::from(grants),
         mcp_server: file.mcp_server,
         fixture_approvals: file.fixture_approvals,
@@ -439,6 +484,14 @@ mod tests {
         let mut config = valid_config();
         config["grants"][0]["scope"]["typo"] = json!("env-pi");
         assert_rejected(config, "unknown field");
+
+        let mut config = valid_config();
+        config["environments"][0]["typo"] = json!(true);
+        assert_rejected(config, "unknown field");
+
+        let mut config = valid_config();
+        config["environments"][0] = json!({"id": "env-pi"});
+        assert_rejected(config, "missing field");
     }
 
     #[test]
@@ -494,15 +547,89 @@ mod tests {
         assert_rejected(config, "duplicate binding identity");
 
         let mut config = valid_config();
-        config["bindings"][0]["manifest"] = json!("relative-missing-manifest.json");
-        assert_rejected(config, "binding.manifest недоступен");
-
-        let mut config = valid_config();
         config["bindings"][0]["engine_id"] = json!("bad engine");
         assert_rejected(config, "недопустимые символы");
 
         let mut config = valid_config();
         config["grants"][0]["id"] = json!("bad/id");
         assert_rejected(config, "недопустимые символы");
+    }
+
+    #[test]
+    fn missing_manifest_is_deferred_to_runtime_unavailable() {
+        let dir = temp_dir();
+        let mut config = valid_config();
+        config["bindings"][0]["manifest"] = json!(
+            dir.join("not-installed-manifest.json")
+                .display()
+                .to_string()
+        );
+        let loaded = load_value(&dir, &config).expect("missing manifest accepted");
+        assert_eq!(loaded.bindings.len(), 1);
+        assert_eq!(
+            loaded.bindings[0].manifest,
+            dir.join("not-installed-manifest.json"),
+            "binding path must be preserved for runtime unavailable"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_type_manifest_and_symlink_fail_closed() {
+        let dir = temp_dir();
+        let manifest_dir = dir.join("manifest-dir");
+        std::fs::create_dir(&manifest_dir).expect("dir");
+        let mut config = valid_config();
+        config["bindings"][0]["manifest"] = json!(manifest_dir.display().to_string());
+        let error = load_value(&dir, &config).expect_err("directory manifest rejected");
+        assert!(
+            error.message.contains("binding.manifest не обычный файл"),
+            "{}",
+            error.message
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real = dir.join("real-manifest.json");
+            std::fs::write(&real, "{}").expect("real");
+            let link = dir.join("link-manifest.json");
+            symlink(&real, &link).expect("symlink");
+            let mut config = valid_config();
+            config["bindings"][0]["manifest"] = json!(link.display().to_string());
+            let error = load_value(&dir, &config).expect_err("symlink manifest rejected");
+            assert!(
+                error.message.contains("binding.manifest не обычный файл"),
+                "{}",
+                error.message
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_fixture_env_is_rejected_by_production_allowlist() {
+        let dir = temp_dir();
+        let dsh_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../adapters/dsh/manifest.json");
+        let canonical = std::fs::canonicalize(dsh_manifest).expect("dsh manifest");
+        for key in [
+            "HARNESSPORT_DSH_FOLLOW_FIXTURE",
+            "HARNESSPORT_DSH_FIXTURE_PROMPT_COUNTER",
+            "HARNESSPORT_DSH_FIXTURE_PROMPT_MODE",
+            "HARNESSPORT_DSH_FIXTURE_LAUNCH_TRACE",
+            "HARNESSPORT_DSH_FIXTURE_TRANSPORTS",
+        ] {
+            let mut config = valid_config();
+            config["bindings"][0]["engine_id"] = json!("dsh");
+            config["bindings"][0]["manifest"] = json!(canonical.display().to_string());
+            config["bindings"][0]["env"] = json!({key: "1"});
+            let error = load_value(&dir, &config).expect_err("fixture env rejected");
+            assert!(
+                error.message.contains("не разрешена для движка"),
+                "{key}: {}",
+                error.message
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

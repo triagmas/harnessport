@@ -149,6 +149,7 @@ async fn pi_typed_core_contract_detect_list_history_watch() {
             grant_env("session.read"),
             grant("session.read"),
             grant("session.watch"),
+            grant("history.read"),
         ],
     )
     .await;
@@ -268,4 +269,30 @@ async fn pi_manifest_loads_through_production_manifest_path() {
         .expect("manifest Pi грузится");
     assert_eq!(adapter.manifest().engine.as_deref(), Some("pi"));
     adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn pi_history_read_grant_is_not_implied_by_session_read() {
+    let root = fixture_root();
+    let dir = unique_dir("pi-history-grant");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let manifest = manifest_with_wrapper(&dir, &root);
+    let mut process = adapter(
+        &manifest,
+        &["session.read", "history.read", "session.watch"],
+        vec![grant_env("session.read"), grant("session.read")],
+    )
+    .await;
+    let history = process.get_history(session()).await;
+    assert!(
+        matches!(&history, Err(error) if error.code == ErrorCode::PermissionRequired),
+        "session.read не должен подразумевать history.read: {history:?}"
+    );
+    process
+        .list_sessions(EnvironmentId::new("env-pi").expect("env"))
+        .await
+        .expect("list остаётся доступным");
+    process.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -135,7 +135,7 @@ fn launch_daemon(dir: PathBuf, config_path: &Path) -> Option<Daemon> {
         .arg("--state")
         .arg(&state)
         .arg("--r7-config")
-        .arg(&config_path)
+        .arg(config_path)
         .env("HARNESSPORT_ALLOW_BOOT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -446,4 +446,114 @@ fn shipped_pi_manifest_discovery_isolates_unavailable_binding() {
         body(&denied).contains("operator binding"),
         "должен быть типизированный отказ без запуска чужой установки: {denied}"
     );
+}
+
+fn run_daemon_expect_failure(dir: &Path, config: &str) -> std::process::Output {
+    let config_path = dir.join("bad-r7.json");
+    std::fs::write(&config_path, config).expect("bad config");
+    let state = dir.join("state");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--state")
+        .arg(&state)
+        .arg("--r7-config")
+        .arg(&config_path)
+        .env("HARNESSPORT_ALLOW_BOOT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon spawn");
+    let deadline = SystemTime::now() + Duration::from_secs(15);
+    loop {
+        if let Some(_status) = child.try_wait().expect("try_wait") {
+            let output = child.wait_with_output().expect("output");
+            assert!(
+                !state.exists(),
+                "strict config refusal не должен создавать state-каталог: {}",
+                state.display()
+            );
+            assert!(
+                !dir.join("state").join("api-token").exists(),
+                "strict config refusal не должен создавать api-token"
+            );
+            return output;
+        }
+        if SystemTime::now() > deadline {
+            let _ = child.kill();
+            panic!("daemon не завершился с ошибкой за 15s");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn invalid_r7_config_is_rejected_before_state_token_or_registry() {
+    for (label, config) in [
+        ("unknown-field", r#"{"bindings":[],"unexpected":true}"#),
+        ("malformed-json", r#"{"bindings":["#),
+    ] {
+        let dir = temp_dir();
+        let output = run_daemon_expect_failure(&dir, config);
+        assert!(
+            !output.status.success(),
+            "{label}: daemon обязан завершиться с ошибкой, status={:?}",
+            output.status
+        );
+        assert!(
+            !dir.join("state").exists(),
+            "{label}: state-каталог создан до валидации конфига"
+        );
+        assert!(
+            !dir.join("state").join("api-token").exists(),
+            "{label}: api-token создан до валидации конфига"
+        );
+        assert!(
+            !dir.join("state").join("registry.sqlite").exists(),
+            "{label}: registry.sqlite создан до валидации конфига"
+        );
+    }
+}
+
+#[test]
+fn invalid_r7_config_is_rejected_before_occupied_listener_state() {
+    let dir = temp_dir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied");
+    let addr = listener.local_addr().expect("addr");
+    let config_path = dir.join("bad-r7.json");
+    std::fs::write(&config_path, r#"{"bindings":[],"unexpected":true}"#).expect("bad config");
+    let state = dir.join("state");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harnessportd"))
+        .arg("--bind")
+        .arg(addr.to_string())
+        .arg("--state")
+        .arg(&state)
+        .arg("--r7-config")
+        .arg(&config_path)
+        .env("HARNESSPORT_ALLOW_BOOT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon spawn");
+    let deadline = SystemTime::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            assert!(
+                !status.success(),
+                "occupied listener обязан завершиться ошибкой: {status:?}"
+            );
+            assert!(
+                !state.exists(),
+                "занятый listener не должен создавать state-каталог: {}",
+                state.display()
+            );
+            drop(listener);
+            return;
+        }
+        if SystemTime::now() > deadline {
+            let _ = child.kill();
+            panic!("daemon не завершился за 15s при занятом listener");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

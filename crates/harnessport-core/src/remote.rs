@@ -1266,13 +1266,7 @@ impl RemoteLauncher for SshLauncher {
                 }),
                 None,
             )
-            .await
-            .map_err(|error| {
-                // A transport EOF before handshake is a transient connectivity
-                // failure; keep it retryable. Only an explicit connector
-                // NOT_AUTHENTICATED response is an authentication failure.
-                error
-            })?;
+            .await?;
         let handshake: RemoteHandshake = serde_json::from_value(response).map_err(|_| {
             PortError::new(
                 ErrorCode::IdentityMismatch,
@@ -7192,15 +7186,17 @@ for line in sys.stdin:
         });
         let mut transport =
             RemoteAdapterTransport::new(manager.clone(), host.clone(), binding.clone());
-        let call = transport.call_scoped("sendMessage", params.clone(), Some(scope.clone()));
         // Доводим durable claim и RPC до in-flight, затем роняем future handler
-        // (аналог обрыва клиента) до ответа канала.
-        tokio::pin!(call);
-        tokio::select! {
-            _ = &mut call => panic!("RPC должен ждать release"),
-            _ = channel.started.notified() => {}
+        // (аналог обрыва клиента) до ответа канала. Область видимости
+        // завершает future без вызова drop() на Pin<&mut _>.
+        {
+            let call = transport.call_scoped("sendMessage", params.clone(), Some(scope.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("RPC должен ждать release"),
+                _ = channel.started.notified() => {}
+            }
         }
-        drop(call);
         // Будущий вызов не видит вечного dispatching после завершения операции.
         channel.release.notify_one();
         let mut finished = false;

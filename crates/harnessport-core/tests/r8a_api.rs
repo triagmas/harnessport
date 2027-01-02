@@ -167,19 +167,27 @@ fn grants() -> Vec<RuntimeGrant> {
     .collect()
 }
 
+/// Каждый тест получает собственный временный root: mount policy не должна
+/// зависеть от пути разработчика и обязана быть переносимой между
+/// Windows/macOS/Linux.
+fn mount_root(dir: &std::path::Path) -> PathBuf {
+    dir.to_path_buf()
+}
+
 async fn start(
     dir: &std::path::Path,
     profile_list: Vec<ExecutionProfile>,
     executor: Arc<dyn ContainerExecutor>,
     grants: Vec<RuntimeGrant>,
 ) -> (CoreState, SocketAddr, String) {
+    let root = mount_root(dir);
     start_full(
         dir,
         profile_list,
         executor,
         grants,
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![root],
         },
     )
     .await
@@ -326,7 +334,7 @@ async fn r8a_external_attach_is_granted_and_observe_only() {
     // Detach also requires the scoped container.attach grant.
     let mut no_attach = grants();
     no_attach.retain(|grant| grant.permission != "container.attach");
-    let mut restricted = test_config(Arc::new(FixtureExecutor::default()), None);
+    let mut restricted = test_config(&dir.0, Arc::new(FixtureExecutor::default()), None);
     restricted.grants = no_attach;
     state.set_r8a_config(restricted);
     let denied_detach = detach(address, &token).await;
@@ -336,7 +344,11 @@ async fn r8a_external_attach_is_granted_and_observe_only() {
         1,
         "attachment must remain without container.attach grant"
     );
-    state.set_r8a_config(test_config(Arc::new(FixtureExecutor::default()), None));
+    state.set_r8a_config(test_config(
+        &dir.0,
+        Arc::new(FixtureExecutor::default()),
+        None,
+    ));
 
     let detached = request(
         address,
@@ -472,7 +484,7 @@ async fn r8a_restart_marks_owned_sandbox_interrupted() {
         executor,
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -1660,13 +1672,14 @@ impl CommandRunner for ScriptedRunner {
 }
 
 fn test_config(
+    root: &std::path::Path,
     executor: Arc<dyn ContainerExecutor>,
     runtime_test_mode: Option<RuntimeTestMode>,
 ) -> R8aConfig {
     R8aConfig {
         executor,
         mount_policy: MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![root.to_path_buf()],
         },
         profiles: vec![profile("sandbox-basic")],
         grants: grants(),
@@ -1703,6 +1716,7 @@ async fn r8a_test_mode_runs_create_start_and_refuses_switched_daemon_for_stop_re
     )
     .await;
     state.set_r8a_config(test_config(
+        &dir.0,
         executor.clone(),
         Some(test_mode(&endpoint, "daemon-A")),
     ));
@@ -1845,6 +1859,7 @@ async fn r8a_test_mode_daemon_switch_between_create_and_start_refuses_start() {
     )
     .await;
     state.set_r8a_config(test_config(
+        &dir.0,
         executor.clone(),
         Some(test_mode(&endpoint, "daemon-A")),
     ));
@@ -1886,6 +1901,7 @@ async fn r8a_test_mode_daemon_switch_between_create_and_start_refuses_start() {
     *runner.switch_to_b_after_create.lock().expect("switch") = false;
     runner.set_info(0, "daemon-A");
     state.set_r8a_config(test_config(
+        &dir.0,
         executor.clone(),
         Some(test_mode(&endpoint, "daemon-B")),
     ));
@@ -1964,6 +1980,7 @@ async fn r8a_test_mode_rejects_legacy_plan_only_record_until_new_plan_approved()
     // Включаем disposable test mode: старый record без identity не переходит к
     // реальному исполнению, даже с точным digest; нужен новый план/approval.
     state.set_r8a_config(test_config(
+        &dir.0,
         executor.clone(),
         Some(test_mode(&endpoint, "daemon-A")),
     ));
@@ -2090,10 +2107,21 @@ async fn setup_two_daemon_fixture(dir: &std::path::Path) -> TwoDaemonFixture {
         grants(),
     )
     .await;
-    let config_a = test_config(executor_a.clone(), Some(test_mode(&endpoint, "daemon-A")));
-    let config_b = test_config(executor_b.clone(), Some(test_mode(&endpoint, "daemon-B")));
-    let config_executor_b_only =
-        test_config(executor_b.clone(), Some(test_mode(&endpoint, "daemon-A")));
+    let config_a = test_config(
+        dir,
+        executor_a.clone(),
+        Some(test_mode(&endpoint, "daemon-A")),
+    );
+    let config_b = test_config(
+        dir,
+        executor_b.clone(),
+        Some(test_mode(&endpoint, "daemon-B")),
+    );
+    let config_executor_b_only = test_config(
+        dir,
+        executor_b.clone(),
+        Some(test_mode(&endpoint, "daemon-A")),
+    );
     state.set_r8a_config(config_a.clone());
     TwoDaemonFixture {
         state,
@@ -2226,12 +2254,13 @@ async fn r8a_executor_switch_a_to_b_between_create_and_start_has_no_b_mutation()
 }
 
 fn identityless_operator_config(
+    root: &std::path::Path,
     endpoint: &str,
     daemon_id: &str,
     runner: ScriptedRunner,
 ) -> R8aConfig {
     let executor: Arc<dyn ContainerExecutor> = Arc::new(OperatorExecutor::new(runner));
-    test_config(executor, Some(test_mode(endpoint, daemon_id)))
+    test_config(root, executor, Some(test_mode(endpoint, daemon_id)))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2246,6 +2275,7 @@ async fn r8a_identityless_real_executor_before_approve_rejected_zero_calls_owner
     // runtime_execution_identity = None при точном совпадении test mode.
     let identityless_runner = ScriptedRunner::new("daemon-A");
     fixture.state.set_r8a_config(identityless_operator_config(
+        &dir.0,
         &endpoint,
         "daemon-A",
         identityless_runner.clone(),
@@ -2277,7 +2307,7 @@ async fn r8a_identityless_real_executor_between_create_and_start_rejected_zero_c
 
     let identityless_runner = ScriptedRunner::new("daemon-A");
     let config_identityless =
-        identityless_operator_config(&endpoint, "daemon-A", identityless_runner.clone());
+        identityless_operator_config(&dir.0, &endpoint, "daemon-A", identityless_runner.clone());
     let state_hook = fixture.state.clone();
     fixture.runner_a.set_after_create_hook(move || {
         state_hook.set_r8a_config(config_identityless.clone());
@@ -2554,7 +2584,7 @@ async fn r8a_interrupted_sandbox_reconciles_only_with_matching_owned_inspect() {
     // Missing scoped grant is denied without any inspect state transition.
     let mut no_reconcile = grants();
     no_reconcile.retain(|grant| grant.permission != "sandbox.reconcile");
-    let mut cfg = test_config(executor.clone(), None);
+    let mut cfg = test_config(&dir.0, executor.clone(), None);
     cfg.grants = no_reconcile;
     state.set_r8a_config(cfg);
     let denied = request(
@@ -2572,7 +2602,7 @@ async fn r8a_interrupted_sandbox_reconciles_only_with_matching_owned_inspect() {
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Interrupted
     );
-    state.set_r8a_config(test_config(executor.clone(), None));
+    state.set_r8a_config(test_config(&dir.0, executor.clone(), None));
 
     // Foreign inspect ID fails closed and leaves the record interrupted.
     *executor.inspect_id.lock().expect("inspect id") = FOREIGN_FULL_ID.to_string();
@@ -2879,7 +2909,7 @@ async fn r8a_profile_removal_does_not_block_cleanup() {
     assert_eq!(env_ref.kind, EnvironmentKind::Container);
     assert_eq!(env_ref.state, EnvironmentState::Online);
 
-    let mut cfg = test_config(executor.clone(), None);
+    let mut cfg = test_config(&dir.0, executor.clone(), None);
     cfg.profiles.clear();
     state.set_r8a_config(cfg);
     let stop = request(
@@ -3007,7 +3037,7 @@ async fn r8a_bounded_timeouts_do_not_dispatch_cleanup_after_hung_inspect() {
         SandboxState::Running
     );
 
-    let mut cfg = test_config(executor.clone(), None);
+    let mut cfg = test_config(&dir.0, executor.clone(), None);
     cfg.inspect_timeout = Duration::from_millis(40);
     cfg.execution_timeout = Duration::from_secs(5);
     state.set_r8a_config(cfg);
@@ -3058,7 +3088,7 @@ async fn r8a_bounded_timeouts_do_not_dispatch_cleanup_after_hung_inspect() {
 
     // After the runtime recovers, the same saved plan may be approved again.
     *executor.delay_action.lock().expect("delay") = None;
-    state.set_r8a_config(test_config(executor.clone(), None));
+    state.set_r8a_config(test_config(&dir.0, executor.clone(), None));
     let recovered = request(
         address,
         &send(
@@ -3090,7 +3120,7 @@ async fn r8a_bounded_timeout_on_executor_marks_interrupted_without_retry() {
         grants(),
     )
     .await;
-    let mut cfg = test_config(executor.clone(), None);
+    let mut cfg = test_config(&dir.0, executor.clone(), None);
     cfg.execution_timeout = Duration::from_millis(40);
     state.set_r8a_config(cfg);
     let (id, digest) = create_planned(address, &token, "req-start-timeout").await;
@@ -3207,7 +3237,7 @@ async fn r8a_candidate_detail_is_sanitized_and_owned_inspect_is_scoped() {
 
     let mut no_inspect = grants();
     no_inspect.retain(|grant| grant.permission != "container.inspect");
-    let mut restricted = test_config(executor.clone(), None);
+    let mut restricted = test_config(&dir.0, executor.clone(), None);
     restricted.grants = no_inspect;
     state.set_r8a_config(restricted);
     let denied = request(
@@ -3220,7 +3250,7 @@ async fn r8a_candidate_detail_is_sanitized_and_owned_inspect_is_scoped() {
     .await;
     assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
 
-    state.set_r8a_config(test_config(executor.clone(), None));
+    state.set_r8a_config(test_config(&dir.0, executor.clone(), None));
     // The default fixture executor does not require a runtime identity, so
     // the read-only owned inspect proceeds through the saved durable identity.
     let allowed = request(
@@ -3417,7 +3447,7 @@ async fn r8a_orphaned_stopped_sandbox_reconciles_and_removes_after_restart() {
         fixture,
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -3445,7 +3475,7 @@ async fn r8a_orphaned_stopped_sandbox_reconciles_and_removes_after_restart() {
         executor.clone(),
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -3550,7 +3580,7 @@ async fn r8a_orphaned_stopped_sandbox_remove_reclaims_only_after_owned_inspect()
         fixture,
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -3568,7 +3598,7 @@ async fn r8a_orphaned_stopped_sandbox_remove_reclaims_only_after_owned_inspect()
         executor.clone(),
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -3652,7 +3682,7 @@ async fn r8a_live_foreign_owner_blocks_reconcile_remove_and_approve_after_restar
         fixture,
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;
@@ -3669,7 +3699,7 @@ async fn r8a_live_foreign_owner_blocks_reconcile_remove_and_approve_after_restar
         executor.clone(),
         grants(),
         MountPolicy {
-            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+            allowed_roots: vec![mount_root(&dir.0)],
         },
     )
     .await;

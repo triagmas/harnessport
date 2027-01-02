@@ -103,10 +103,15 @@ execution or close Issue #18.
   `remove`. A planned/stopped record without a container id remains a
   cleanup-only delete (no runtime call).
 - Core holds an exclusive OS lock (`core.lock`) on its state directory for its
-  lifetime; a second Core for the same state is rejected with typed `CONFLICT`
-  before token/registry/R8a state mutation, and unsupported platforms fail
-  closed. The shipped daemon reserves its loopback listener before state,
-  config or child-process setup; a busy port exits without side effects.
+  lifetime; Unix `Drop` explicitly releases `flock` with `LOCK_UN` (Windows
+  uses `UnlockFileEx`) so a fork-inherited descriptor copy cannot keep the lock
+  held after the Core's own descriptor closes. A second Core for the same state
+  is rejected with typed `CONFLICT` before token/registry/R8a state mutation,
+  and unsupported platforms fail closed. The shipped daemon validates all
+  operator configs and reserves its loopback listener before state, config or
+  child-process setup; a busy port or invalid config exits without side
+  effects. R8a config is strict (`deny_unknown_fields`); validation happens
+  before `CoreState::new` mutates any state.
 - Task lifecycle: `create` requires the referenced R7 Task to exist, belong to
   the same environment, and not be in a terminal state (`completed`, `failed`,
   `canceled`, `disconnected`, `unknown`). Completing a Task after create does

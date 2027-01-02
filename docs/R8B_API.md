@@ -101,7 +101,8 @@ and adds no R8b capability. The current unmerged `impl/core-hardening` branch
 
 `harnessportd --r8b-config <absolute.json>` loads an operator-only strict file
 (`deny_unknown_fields`; Unix mode check for not group/world writable is
-unconditional and fails closed on F: drvfs). Local SSH program/identity/
+unconditional and fails closed on F: drvfs). Config validation happens before
+`CoreState::new` creates state, token or registry. Local SSH program/identity/
 known_hosts/config/ssh_config files and the remote connector config get the
 same fail-closed POSIX mode treatment; no mode probe file is created. Missing
 config keeps R8b disabled. Full field semantics are in
@@ -195,12 +196,15 @@ sanitized and never include stderr, key material or prompt/history.
   entry identity and the current record, config generation, connection/channel,
   host/binding and stored plus live grant scope all still match, and it never
   resends.
-- Core holds an exclusive OS lock (`core.lock`) on its state directory until
-  process exit; a second Core for the same state is rejected with typed
-  `CONFLICT` before token/registry/R8b state mutation or any SSH spawn, and
-  unsupported platforms fail closed. The shipped daemon binds its loopback
-  listener before state/config/token/registry/SSH setup; a busy port exits
-  without side effects.
+- Core holds an exclusive OS lock (`core.lock`) on its state directory for its
+  lifetime; Unix `Drop` explicitly releases `flock` with `LOCK_UN` (Windows
+  uses `UnlockFileEx`), so a fork-inherited descriptor copy cannot keep the
+  lock held after the Core's own descriptor closes. A second Core for the same
+  state is rejected with typed `CONFLICT` before token/registry/R8b state
+  mutation or any SSH spawn, and unsupported platforms fail closed. The shipped
+  daemon validates watch arguments and all operator configs and binds its
+  loopback listener before state/config/token/registry/SSH setup; a busy port
+  or invalid config exits without side effects.
 
 ## Known limits (not implemented / not verified)
 

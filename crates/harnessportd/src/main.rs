@@ -205,16 +205,63 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
             error.to_string(),
         )
     })?;
+    // Watch-аргументы и все operator-конфиги валидируются ДО создания CoreState:
+    // строгий отказ не должен оставлять state-каталог, token, DB или дочерние
+    // процессы. Binding применяется к state только после успешной проверки.
+    let watch_binding = match (watch_manifest, watch_environment, watch_installation) {
+        (Some(manifest), Some(environment), Some(installation)) => {
+            let environment_id = EnvironmentId::new(environment).map_err(|error| {
+                PortError::new(
+                    harnessport_protocol::errors::ErrorCode::EngineError,
+                    format!("--watch-environment: {error}"),
+                )
+            })?;
+            Some(WatchBinding {
+                manifest,
+                environment_id,
+                installation_id: installation,
+                engine_id: watch_engine.unwrap_or_else(|| "dsh".to_string()),
+            })
+        }
+        (None, None, None) => {
+            if watch_engine.is_some() {
+                return Err(PortError::new(
+                    harnessport_protocol::errors::ErrorCode::EngineError,
+                    "--watch-engine задан без --watch-manifest/--watch-environment/--watch-installation",
+                ));
+            }
+            None
+        }
+        _ => {
+            return Err(PortError::new(
+                harnessport_protocol::errors::ErrorCode::EngineError,
+                "watch-конфигурация неполная: нужны --watch-manifest, --watch-environment, --watch-installation",
+            ));
+        }
+    };
+    let loaded_r7 = match r7_config {
+        Some(path) => Some(harnessport_core::r7_config::load_r7_config_file(&path)?),
+        None => None,
+    };
+    let loaded_r8b = match r8b_config {
+        Some(path) => {
+            // Strict validation happens before any SSH spawn. Empty config means
+            // all R8b operations are denied.
+            Some(harnessport_core::remote::load_r8b_config(&path)?)
+        }
+        None => None,
+    };
+    let loaded_r8a = match r8a_config {
+        Some(path) => Some(harnessportd::load_r8a_config(&path)?),
+        None => None,
+    };
+    let has_r7 = loaded_r7.is_some();
+    let has_r8b = loaded_r8b.is_some();
     let state = CoreState::new(&state_dir)?;
-    let has_r7 = r7_config.is_some();
-    let has_r8b = r8b_config.is_some();
-    if let Some(path) = r7_config {
-        load_r7_config(&state, &path)?;
+    if let Some(loaded) = loaded_r7 {
+        apply_r7_config(&state, loaded);
     }
-    if let Some(path) = r8b_config {
-        // Strict validation happens before any SSH spawn. Empty config means
-        // all R8b operations are denied.
-        let config = harnessport_core::remote::load_r8b_config(&path)?;
+    if let Some(config) = loaded_r8b {
         state.set_r8b_config(config)?;
     }
     if has_r7 || has_r8b {
@@ -226,38 +273,10 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
         state.start_r8b_auto_connect().await;
         state.discover_r7().await?;
     }
-    match (watch_manifest, watch_environment, watch_installation) {
-        (Some(manifest), Some(environment), Some(installation)) => {
-            let environment_id = EnvironmentId::new(environment).map_err(|error| {
-                PortError::new(
-                    harnessport_protocol::errors::ErrorCode::EngineError,
-                    format!("--watch-environment: {error}"),
-                )
-            })?;
-            state.set_watch_binding(Some(WatchBinding {
-                manifest,
-                environment_id,
-                installation_id: installation,
-                engine_id: watch_engine.unwrap_or_else(|| "dsh".to_string()),
-            }));
-        }
-        (None, None, None) => {
-            if watch_engine.is_some() {
-                return Err(PortError::new(
-                    harnessport_protocol::errors::ErrorCode::EngineError,
-                    "--watch-engine задан без --watch-manifest/--watch-environment/--watch-installation",
-                ));
-            }
-        }
-        _ => {
-            return Err(PortError::new(
-                harnessport_protocol::errors::ErrorCode::EngineError,
-                "watch-конфигурация неполная: нужны --watch-manifest, --watch-environment, --watch-installation",
-            ));
-        }
+    if watch_binding.is_some() {
+        state.set_watch_binding(watch_binding);
     }
-    if let Some(path) = r8a_config {
-        let config = harnessportd::load_r8a_config(&path)?;
+    if let Some(config) = loaded_r8a {
         let test_mode = config.runtime_test_mode.is_some();
         state.set_r8a_config(config);
         if test_mode {
@@ -291,8 +310,7 @@ async fn run_daemon(first: String, rest: Vec<String>) -> Result<(), PortError> {
 }
 
 /// Operator-owned default-deny R7 config. Никаких grant/executable от клиента.
-fn load_r7_config(state: &CoreState, path: &std::path::Path) -> Result<(), PortError> {
-    let loaded = harnessport_core::r7_config::load_r7_config_file(path)?;
+fn apply_r7_config(state: &CoreState, loaded: harnessport_core::r7_config::LoadedR7Config) {
     if let Some(server) = loaded.mcp_server {
         state.set_r7_mcp_server(server);
     }
@@ -305,5 +323,4 @@ fn load_r7_config(state: &CoreState, path: &std::path::Path) -> Result<(), PortE
     state.set_r7_bindings(loaded.bindings);
     state.set_r7_environments(loaded.environments);
     state.set_r7_grants(loaded.grants);
-    Ok(())
 }

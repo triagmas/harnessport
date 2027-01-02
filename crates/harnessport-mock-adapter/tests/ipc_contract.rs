@@ -95,6 +95,18 @@ async fn mock_adapter_lists_sessions_and_history() {
             },
             expires_at: SystemTime::now() + Duration::from_secs(300),
         },
+        Grant {
+            id: "grant-history-session".to_string(),
+            permission: "history.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: Some("mock-install".to_string()),
+                engine_id: Some("mock".to_string()),
+                session_ref: Some(session_for_read.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
     ]);
     let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
         .await
@@ -128,6 +140,66 @@ async fn mock_adapter_lists_sessions_and_history() {
         history.get("source").and_then(|v| v.as_str()),
         Some("mock"),
         "история помечена как mock"
+    );
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn mock_history_read_requires_exact_grant_not_session_read() {
+    use harnessport_core::grants::{Grant, GrantScope, GrantStore};
+    use std::time::{Duration, SystemTime};
+    let session_for_read = session_for("mock");
+    let grants = GrantStore::from([
+        Grant {
+            id: "grant-read-env".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: None,
+                engine_id: None,
+                session_ref: None,
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+        Grant {
+            id: "grant-read-session".to_string(),
+            permission: "session.read".to_string(),
+            scope: GrantScope {
+                environment_id: environment("env-mock"),
+                installation_id: Some("mock-install".to_string()),
+                engine_id: Some("mock".to_string()),
+                session_ref: Some(session_for_read.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        },
+    ]);
+    let mut adapter = ProcessAdapter::start_memory_only(mock_manifest(), fresh_ledger())
+        .await
+        .expect("старт")
+        .with_policy(
+            harnessport_protocol::capability::CapabilitySet::from([
+                Capability::supported("session.read"),
+                Capability::supported("history.read"),
+            ]),
+            grants,
+        );
+    let history = adapter.get_history(session_for_read).await;
+    assert!(
+        matches!(&history, Err(error) if error.code == ErrorCode::PermissionRequired),
+        "session.read не должен подразумевать history.read: {history:?}"
+    );
+    let sessions = adapter
+        .list_sessions(environment("env-mock"))
+        .await
+        .expect("list остаётся доступным");
+    assert_eq!(
+        sessions
+            .get("sessions")
+            .and_then(|value| value.as_array())
+            .map(Vec::len),
+        Some(1)
     );
     adapter.shutdown().await;
 }

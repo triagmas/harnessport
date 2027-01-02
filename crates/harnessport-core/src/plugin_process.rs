@@ -21,6 +21,10 @@ use tokio::time::{Duration, Instant};
 pub use harnessport_adapter_host::PluginProcess;
 use harnessport_adapter_host::{AdapterTransport, resolve_manifest_base};
 
+/// Sentinel-сообщение dispatch gate: R7 различает доказанный pre-dispatch
+/// отказ gate (задача ещё не начинала отправку) от ошибок после IPC.
+pub(crate) const DISPATCH_GATE_DENIED_MESSAGE: &str = "policy revoked before dispatch";
+
 /// Откат pending-брони, если вызывающего отменили до передачи отправки задаче.
 ///
 /// Удаляет только свою строку (owner_token), поэтому не может снять чужую
@@ -78,6 +82,9 @@ pub struct ProcessAdapter {
     attachments: HashMap<String, AttachmentBinding>,
     /// Installation identity operator-binding, передаётся в scoped detect/list.
     installation_id: Option<String>,
+    /// Core-owned fence, вызываемый внутри owned send-задачи до
+    /// mark_dispatched/IPC. Отказ освобождает pending и запрещает отправку.
+    dispatch_gate: Option<Arc<dyn Fn() -> Result<(), PortError> + Send + Sync>>,
 }
 
 /// Core-owned R6 observe attachment: точная сессия, режим и дедлайн grant-а.
@@ -234,6 +241,7 @@ impl ProcessAdapter {
             durable,
             attachments: HashMap::new(),
             installation_id: None,
+            dispatch_gate: None,
         })
     }
 
@@ -283,12 +291,24 @@ impl ProcessAdapter {
             durable,
             attachments: HashMap::new(),
             installation_id: None,
+            dispatch_gate: None,
         })
     }
 
     /// Задаёт installation identity, которая уходит в scoped detect/list.
     pub fn with_installation_id(mut self, installation_id: impl Into<String>) -> Self {
         self.installation_id = Some(installation_id.into());
+        self
+    }
+
+    /// Устанавливает Core-owned dispatch gate. Gate вызывается внутри
+    /// собственной send-задачи до mark_dispatched/IPC; отказ = pre-dispatch,
+    /// pending durable бронь освобождается владельцем.
+    pub fn with_dispatch_gate<F>(mut self, gate: F) -> Self
+    where
+        F: Fn() -> Result<(), PortError> + Send + Sync + 'static,
+    {
+        self.dispatch_gate = Some(Arc::new(gate));
         self
     }
 
@@ -723,10 +743,25 @@ impl PluginPort for ProcessAdapter {
 
     async fn list_sessions(&mut self, environment_id: EnvironmentId) -> Result<Value, PortError> {
         self.capabilities.require("session.read")?;
+        // Точная identity установки, если ProcessAdapter запущен Core для
+        // operator-binding: у двух установок одного окружения одна не может
+        // использовать grant другой. Standalone/legacy без installation_id
+        // сохраняет env-scoped проверку.
+        let (installation_id, engine_id) = match &self.installation_id {
+            Some(installation) => {
+                let Some(engine) = self.manifest.engine.clone() else {
+                    return Err(PortError::permission_required(
+                        "binding installation без engine не может запросить session.read",
+                    ));
+                };
+                (Some(installation.clone()), Some(engine))
+            }
+            None => (None, None),
+        };
         let scope = GrantScope {
             environment_id: environment_id.clone(),
-            installation_id: None,
-            engine_id: None,
+            installation_id,
+            engine_id,
             session_ref: None,
             task_id: None,
         };
@@ -735,7 +770,7 @@ impl PluginPort for ProcessAdapter {
             .allows("session.read", &scope, std::time::SystemTime::now())
         {
             return Err(PortError::permission_required(
-                "нет grant session.read для этого окружения",
+                "нет grant session.read для этой установки/окружения",
             ));
         }
         self.call_raw(
@@ -802,6 +837,36 @@ impl PluginPort for ProcessAdapter {
         session: SessionRef,
         text: String,
         request_id: String,
+    ) -> Result<Value, PortError> {
+        self.send_message_with_transport(session, text, request_id, None)
+            .await
+    }
+
+    async fn shutdown(&mut self) {
+        self.shutdown().await;
+    }
+}
+
+impl ProcessAdapter {
+    /// Send с доверенной transport-привязкой discovery (`Some("web")`) или
+    /// без неё (`None` совместим с адаптерами, не публикующими metadata).
+    pub async fn send_message_with_transport(
+        &mut self,
+        session: SessionRef,
+        text: String,
+        request_id: String,
+        transport: Option<String>,
+    ) -> Result<Value, PortError> {
+        self.send_message_impl(session, text, request_id, transport)
+            .await
+    }
+
+    async fn send_message_impl(
+        &mut self,
+        session: SessionRef,
+        text: String,
+        request_id: String,
+        transport: Option<String>,
     ) -> Result<Value, PortError> {
         // 1. Ссылка на сессию согласована и принадлежит этой установке движка.
         session
@@ -926,22 +991,60 @@ impl PluginPort for ProcessAdapter {
         };
         let ledger = Arc::clone(&self.ledger);
         let durable = self.durable.clone();
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "sessionRef": session,
             "text": text,
-            "requestId": request_id,
+            "requestId": request_id.clone(),
         });
+        if let (Some(transport), Some(object)) = (transport.as_ref(), params.as_object_mut()) {
+            // Явная доверенная привязка из discovery; без metadata параметр не
+            // добавляется и адаптер сохраняет свою существующую семантику.
+            object.insert("transport".to_string(), Value::String(transport.clone()));
+        }
         let request_scope = RequestScope::for_session(&session).with_request_id(request_id.clone());
         let key = request_key;
         let ids = (
             session.installation.environment_id.as_str().to_string(),
             session.installation.installation_id.clone(),
             session.installation.engine_id.clone(),
-            request_id,
+            request_id.clone(),
         );
         let token = attempt_token;
+        let dispatch_gate = self.dispatch_gate.clone();
+        let gate_params = (
+            session.installation.environment_id.as_str().to_string(),
+            session.installation.installation_id.clone(),
+            session.installation.engine_id.clone(),
+            request_id.clone(),
+        );
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            if let Some(gate) = &dispatch_gate {
+                if let Err(error) = gate() {
+                    // Отказ fence ДО mark_dispatched/IPC: pending бронь снимается
+                    // владельцем, вызывающий получает pre-dispatch ошибку, а
+                    // adapter не отправляет сообщение. Вызывающий уже разоружил
+                    // rollback (handoff), поэтому освобождение здесь единственное.
+                    let (environment, installation, engine, request) = gate_params;
+                    if let Some(durable) = &durable {
+                        let registry = Arc::clone(durable);
+                        let release_token = token.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let registry = registry.lock().expect("registry");
+                            let _ = registry.release_pending_claim(
+                                &environment,
+                                &installation,
+                                &engine,
+                                &request,
+                                &release_token,
+                            );
+                        })
+                        .await;
+                    }
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            }
             let (environment, installation, engine, request) = ids;
             if let Some(durable) = &durable {
                 let registry = Arc::clone(durable);

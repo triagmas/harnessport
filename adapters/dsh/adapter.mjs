@@ -123,6 +123,9 @@ export class DshAdapter {
   #transport(name) {
     if (name === 'sdk') {
       if (!this.#sdk) fail('UNSUPPORTED', 'SDK stdio транспорт не сконфигурирован')
+      if (!this.#sdkReady()) {
+        fail('UNSUPPORTED', this.#sdk.unavailableReason?.() ?? 'SDK транспорт недоступен')
+      }
       return this.#sdk
     }
     if (name === 'web') {
@@ -134,7 +137,10 @@ export class DshAdapter {
 
   #configuredTransports() {
     const configured = []
-    if (this.#sdkReady() || this.#sdk) configured.push('sdk')
+    // Только реально доступный SDK: недоступный бинарь не является
+    // сконфигурированным транспортом и не должен создавать ложную
+    // неоднозначность/fallback.
+    if (this.#sdkReady()) configured.push('sdk')
     if (this.#web) configured.push('web')
     return configured
   }
@@ -151,18 +157,32 @@ export class DshAdapter {
   #resolveTransport(params, sessionKey, { fallbackSingle = true } = {}) {
     const requested = params?.transport
     const recorded = this.#recordedTransports(sessionKey)
+    const configured = this.#configuredTransports()
     if (requested !== undefined) {
+      if (typeof requested !== 'string' || requested.length === 0) {
+        fail('UNSUPPORTED', 'transport должен быть непустой строкой')
+      }
+      if (!configured.includes(requested)) {
+        // Явный запрос недоступного/неизвестного транспорта не получает
+        // fallback на другой транспорт: fail-closed.
+        fail('UNSUPPORTED', `транспорт ${requested} не сконфигурирован или недоступен`)
+      }
       if (recorded && recorded.size > 0 && !recorded.has(requested)) {
         fail('UNSUPPORTED', `транспорт ${requested} не подтверждён discovery для сессии ${sessionKey}`)
       }
       return requested
     }
-    if (recorded && recorded.size === 1) return [...recorded][0]
+    if (recorded && recorded.size === 1) {
+      const transportName = [...recorded][0]
+      if (!configured.includes(transportName)) {
+        fail('UNSUPPORTED', `записанный транспорт ${transportName} недоступен`)
+      }
+      return transportName
+    }
     if (recorded && recorded.size > 1) {
       fail('UNSUPPORTED', `сессия ${sessionKey} найдена в нескольких транспортах; укажите transport из discovery`)
     }
     if (!fallbackSingle) return null
-    const configured = this.#configuredTransports()
     if (configured.length === 1) return configured[0]
     if (configured.length === 0) fail('UNSUPPORTED', 'нет сконфигурированного транспорта')
     fail('UNSUPPORTED', 'транспорт сессии не подтверждён discovery; укажите transport из discovery metadata')
@@ -171,7 +191,7 @@ export class DshAdapter {
   initialize(params = {}) {
     if (params.model !== undefined && params.model !== null) {
       // Модель задаётся на initialize текущего транспорта; web-модель отдельно.
-      if (this.#sdk) this.#sdk.setModel?.(params.model)
+      if (this.#sdk && this.#sdkReady()) this.#sdk.setModel?.(params.model)
     }
     return {
       sdkApi: SDK_API,
@@ -249,8 +269,9 @@ export class DshAdapter {
   async listSessions(params = {}, scope = {}) {
     const environmentId = requireScope(scope)
     const installationId = this.#installation(scope)
-    const transportName = params?.transport
-      ?? (this.#web ? 'web' : 'sdk')
+    const transportName = params?.transport !== undefined
+      ? this.#resolveTransport(params, [environmentId, installationId, 'list'].join('/'))
+      : (this.#web ? 'web' : 'sdk')
     const transport = this.#transport(transportName)
     if (typeof transport.listSessions !== 'function') {
       fail('UNSUPPORTED', `${transportName} не умеет session/list`)

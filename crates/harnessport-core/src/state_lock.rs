@@ -59,6 +59,22 @@ pub fn lock_unix(directory: &crate::state_dir::StateDir) -> Result<StateLock, Po
     Ok(StateLock { file })
 }
 
+#[cfg(unix)]
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // Снимаем блокировку явно, как и на Windows. Одного close(fd) не
+        // достаточно: если другой поток в этот момент делает fork для запуска
+        // дочернего процесса, fork копирует fd до того, как O_CLOEXEC закроет
+        // его при exec. flock привязан к открытому описанию файла, поэтому
+        // закрытие fd в Core не освободит блокировку, пока копия в child жива.
+        // LOCK_UN снимает её для всего открытого описания сразу.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn lock_windows(path: &std::path::Path) -> Result<StateLock, PortError> {
     use std::os::windows::io::AsRawHandle;
