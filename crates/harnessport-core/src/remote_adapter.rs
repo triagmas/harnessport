@@ -264,12 +264,17 @@ impl RemoteAdapterTransport {
         let generation = self.generation;
         let dispatch_id_owned = dispatch_id.clone();
         let fingerprint_owned = fingerprint.clone();
+        let grant_scope_owned = grant_scope.clone();
         // После durable claim отправка/терминализация принадлежат отдельной
         // задаче, а не HTTP-handler: обрыв клиента не должен оставлять запись
         // навсегда в dispatching и не должен отменять фиксацию unknown.
         let operation = tokio::spawn(async move {
+            #[cfg(test)]
+            manager
+                .test_barrier_pass(crate::remote::TestBarrierStage::BeforeDispatchRpc)
+                .await;
             let call = manager
-                .guarded_call(
+                .guarded_dispatch_call(
                     &host_id,
                     generation,
                     "adapter.dispatch",
@@ -280,6 +285,7 @@ impl RemoteAdapterTransport {
                         "params": params,
                     }),
                     Some(scope),
+                    &grant_scope_owned,
                 )
                 .await;
             match call {

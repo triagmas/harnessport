@@ -14,6 +14,13 @@
   typed `UNSUPPORTED` без fallback. Недоступный SDK не считается
   сконфигурированным транспортом. Core принимает в discovery metadata только
   одиночный `web` и не публикует transport в `/v1/engines`.
+- Контрактный тест `watch` использует только синтетический fixture
+  (`HARNESSPORT_DSH_FOLLOW_FIXTURE`) с заведомо отсутствующим
+  `HARNESSPORT_DSH_BIN` и пустым `HARNESSPORT_DSH_WEB_BASE`: события
+  ограничены `max_events` и изолированы по `session_ref`. Без единого
+  сконфигурированного транспорта `initialize` возвращает
+  `{sdk:false, web:false}`, а `watchSession` — typed `UNSUPPORTED` без
+  fallback на SDK.
 - `HARNESSPORT_DSH_FIXTURE_*` и `HARNESSPORT_DSH_FOLLOW_FIXTURE` — только
   тестовые хуки (trace/launch, transport override, счётчик prompt). В
   production allowlist Core они не входят и отклоняются.

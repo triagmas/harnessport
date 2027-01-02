@@ -3294,3 +3294,116 @@ async fn r7_dsh_core_lost_reply_is_unknown_and_duplicate_does_not_resend() {
         "duplicate не должен запускать adapter"
     );
 }
+
+#[tokio::test]
+async fn r7_final_dispatch_gate_denies_revoked_grant_after_ledger_wait_without_send() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("r7-final-fence-counter");
+    let manifest = manifest_with_env(&dir.0, true, false, Some(&counter), None, &[]);
+    let full_grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+    ]);
+    let revoked_grants =
+        GrantStore::from(vec![environment_scope("session.read"), scope("task.read")]);
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest,
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![env_descriptor("env-r7")]);
+    state.set_r7_grants(full_grants.clone());
+    state.discover_r7().await.expect("discovery");
+    let control = state.clone();
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state).await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-final-fence","text":"revoked during ledger wait"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+
+    // Держим RAM-ledger: worker дойдёт до durable dispatched-строки и
+    // остановится до финального gate/IPC. Затем отзываем grant, не меняя
+    // ветку кода, и отпускаем ledger — gate обязан отклонить отправку.
+    let ledger = control.idempotency_ledger();
+    let ledger_guard = ledger.lock().await;
+    let request_token = token.clone();
+    let request_body = task_body.clone();
+    let post_task =
+        tokio::spawn(
+            async move { post(address, "/v1/tasks", &request_token, &request_body).await },
+        );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let connection = rusqlite::Connection::open(dir.0.join("registry.sqlite")).expect("sqlite");
+        let status: Option<String> = connection
+            .query_row(
+                "SELECT status FROM request_ledger
+                 WHERE environment_id = 'env-r7' AND installation_id = 'r7-install'
+                   AND engine_id = 'r7-fixture' AND request_id = 'req-final-fence'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if status.as_deref() == Some("dispatched") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dispatched-строка не появилась: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    control.set_r7_grants(revoked_grants);
+    drop(ledger_guard);
+    let response = post_task.await.expect("post task");
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "финальный gate до IPC — pre-dispatch 403: {response}"
+    );
+    let value: serde_json::Value = serde_json::from_str(body(&response)).expect("json");
+    assert_eq!(value["state"], "failed", "{value}");
+    assert_eq!(value["error_code"], "PERMISSION_REQUIRED", "{value}");
+    assert!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .is_empty(),
+        "отозванный grant не должен запускать send"
+    );
+    let ledger_dispatched: String = rusqlite::Connection::open(dir.0.join("registry.sqlite"))
+        .expect("sqlite")
+        .query_row(
+            "SELECT status FROM request_ledger
+             WHERE environment_id = 'env-r7' AND installation_id = 'r7-install'
+               AND engine_id = 'r7-fixture' AND request_id = 'req-final-fence'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("dispatched row");
+    assert_eq!(
+        ledger_dispatched, "dispatched",
+        "durable dispatched остаётся и блокирует повтор"
+    );
+
+    control.set_r7_grants(full_grants);
+    let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+    assert!(duplicate.starts_with("HTTP/1.1 200"), "{duplicate}");
+    let duplicate_json: serde_json::Value = serde_json::from_str(body(&duplicate)).expect("json");
+    assert_eq!(duplicate_json["task"]["task_id"], value["task"]["task_id"]);
+    assert_eq!(duplicate_json["state"], "failed", "{duplicate_json}");
+    assert!(
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .is_empty(),
+        "duplicate не должен повторять send"
+    );
+}

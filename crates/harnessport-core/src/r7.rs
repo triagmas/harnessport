@@ -1885,6 +1885,29 @@ impl TaskWorker {
                 return response;
             }
         };
+        if let Err(error) = &sent {
+            if error.code == ErrorCode::PermissionRequired
+                && error.message == DISPATCH_GATE_DENIED_MESSAGE
+            {
+                // Gate отказал до mark_dispatched/IPC: отправка доказанно
+                // не начиналась, даже если grant/binding успели измениться
+                // во время ожидания. Task переводится из working в failed;
+                // ProcessAdapter уже освободил RAM-бронь.
+                let response = match finish_task(
+                    &self.state,
+                    &self.task_ref,
+                    TASK_FAILED,
+                    None,
+                    Some(error),
+                    Some((TASK_WORKING, "dispatch gate")),
+                ) {
+                    Ok(record) => (StatusCode::FORBIDDEN, Json(record)).into_response(),
+                    Err(error) => fail(error),
+                };
+                Self::shutdown_bounded(adapter).await;
+                return response;
+            }
+        }
         if !snapshot_valid(&self.state, &self.snapshot)
             || !grant_live(&self.state, &fresh_snapshot.grant)
         {
@@ -1981,44 +2004,23 @@ impl TaskWorker {
                 }
             }
             Err(error) => {
-                let pre_dispatch_denied = error.code == ErrorCode::PermissionRequired
-                    && error.message == DISPATCH_GATE_DENIED_MESSAGE;
-                if pre_dispatch_denied {
-                    // Gate отказал до mark_dispatched/IPC: отправка доказанно
-                    // не начиналась. Task переводится из working в failed;
-                    // ProcessAdapter уже освободил pending бронь.
-                    let response = match finish_task(
-                        &self.state,
-                        &self.task_ref,
-                        TASK_FAILED,
-                        None,
-                        Some(&error),
-                        Some((TASK_WORKING, "dispatch gate")),
-                    ) {
-                        Ok(record) => (StatusCode::FORBIDDEN, Json(record)).into_response(),
-                        Err(error) => fail(error),
-                    };
-                    Self::shutdown_bounded(adapter).await;
-                    response
-                } else {
-                    let state_name = match error.code {
-                        ErrorCode::Disconnected => TASK_DISCONNECTED,
-                        _ => TASK_UNKNOWN,
-                    };
-                    let response = match finish_task(
-                        &self.state,
-                        &self.task_ref,
-                        state_name,
-                        None,
-                        Some(&error),
-                        None,
-                    ) {
-                        Ok(record) => (status_for(error.code), Json(record)).into_response(),
-                        Err(error) => fail(error),
-                    };
-                    Self::shutdown_bounded(adapter).await;
-                    response
-                }
+                let state_name = match error.code {
+                    ErrorCode::Disconnected => TASK_DISCONNECTED,
+                    _ => TASK_UNKNOWN,
+                };
+                let response = match finish_task(
+                    &self.state,
+                    &self.task_ref,
+                    state_name,
+                    None,
+                    Some(&error),
+                    None,
+                ) {
+                    Ok(record) => (status_for(error.code), Json(record)).into_response(),
+                    Err(error) => fail(error),
+                };
+                Self::shutdown_bounded(adapter).await;
+                response
             }
         }
     }

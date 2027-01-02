@@ -573,6 +573,39 @@ impl CoreState {
         .await
     }
 
+    /// Запуск адаптера по манифесту с обязательной сверкой engine binding до
+    /// spawn (strict manifest + revalidation того же разобранного файла).
+    pub async fn start_adapter_from_manifest_path_for_engine(
+        &self,
+        path: &std::path::Path,
+        expected_engine: &str,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        crate::plugin_process::ProcessAdapter::from_manifest_path_for_engine(
+            path,
+            self.idempotency_ledger(),
+            Arc::clone(&self.registry),
+            expected_engine,
+        )
+        .await
+    }
+
+    /// То же, но с allowlisted env и обязательной сверкой engine binding.
+    pub async fn start_adapter_from_manifest_path_with_env_for_engine(
+        &self,
+        path: &std::path::Path,
+        env: std::collections::BTreeMap<String, String>,
+        expected_engine: &str,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        crate::plugin_process::ProcessAdapter::from_manifest_path_with_env_for_engine(
+            path,
+            self.idempotency_ledger(),
+            Arc::clone(&self.registry),
+            env,
+            expected_engine,
+        )
+        .await
+    }
+
     /// Production ingestion watchSession: adapter events → типизированные
     /// EventEnvelope → EventLog. Текст истории в payload не попадает.
     pub async fn ingest_watch_events(
@@ -1113,7 +1146,7 @@ async fn watch(
             .into_response();
     }
     let mut adapter = match state
-        .start_adapter_from_manifest_path(&binding.manifest)
+        .start_adapter_from_manifest_path_for_engine(&binding.manifest, &binding.engine_id)
         .await
     {
         Ok(adapter) => adapter,

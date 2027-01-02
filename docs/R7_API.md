@@ -51,10 +51,15 @@ read only at startup, must be a real file, and is never client-writable:
   DSH/R7 fixture hooks (`HARNESSPORT_DSH_FIXTURE_*`, `HARNESSPORT_DSH_FOLLOW_FIXTURE`)
   are test-only, absent from the production allowlist, and rejected by a
   dedicated config test when supplied to production.
-- A missing `binding.manifest` (`NotFound`) is accepted and deferred: the
-  binding is kept and discovery reports the installation `unavailable` without
-  launching a process. A directory, symlink, unreadable path or malformed
-  manifest still fails closed at load.
+- An existing `binding.manifest` is parsed strictly at load: unknown fields,
+  wrong JSON, non-`engine-adapter` kind, unknown permissions/`sdkApi`, or an
+  `engine` that does not exactly match `binding.engine_id` fail closed before
+  `CoreState` creation or spawn. The same strict manifest is re-read and
+  validated again immediately before the adapter process is spawned. A missing
+  `binding.manifest` (`NotFound`) remains deferred: the binding is kept and
+  discovery reports the installation `unavailable` without launching a process.
+  A directory, symlink, unreadable path or malformed manifest still fails
+  closed at load.
 - Every grant is validated against an operator binding and must not be expired.
 - Discovery is per binding (`detect` + `listSessions`); capabilities and sessions
   are not copied across engines or environments. Task/history/attach require the
@@ -156,7 +161,12 @@ steps are not Tasks. `POST /v1/tasks`:
   `failed` with zero sends; anything after dispatch may have started is
   `unknown`/`disconnected`. A repeated `requestId` reuses the durable record and
   never resends. Policy/grant/binding is rechecked after `detect` and before
-  dispatch.
+  dispatch. A final dispatch fence runs inside the owned send task after the
+  durable `dispatched` mark, RAM ledger claim and process lock, immediately
+  before IPC: a revoked/expired grant or changed binding/generation releases
+  the RAM key, persists zero IPC, and finishes the Task `failed` (`403`).
+  Anything already marked dispatched stays at-most-once: a duplicate returns
+  the same failed/unknown Task and never resends.
 - Discovery transport metadata is untrusted adapter input: only a single
   non-empty explicit `web` transport is accepted for R7 send. Unknown names
   (including `sdk`), empty/non-array values, duplicates and contradictory
@@ -255,9 +265,9 @@ nothing.
 ## Permissions and identity
 
 - Operator grant is narrowed to its actual expiry; no fresh/longer grant is
-  manufactured. It is checked before spawn/detect, again before dispatch, and
-  after IPC; an in-flight outcome is not reported as success if authorization
-  expired.
+  manufactured. It is checked before spawn/detect, again before dispatch, once
+  more inside the owned send task immediately before IPC, and after IPC; an
+  in-flight outcome is not reported as success if authorization expired.
 - Reads (`task.read`, `task.cancel`, `tool.observe`, `session.read`,
   `session.watch`, `tool.provide`) are scope-checked and expiry-checked, including
   list/get/resolve/provision/unprovide and replay.

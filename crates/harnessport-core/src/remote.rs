@@ -1752,13 +1752,14 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TestBarrierStage {
+pub(crate) enum TestBarrierStage {
     BeforeLifecycleCommit,
     MonitorAfterSnapshot,
+    BeforeDispatchRpc,
 }
 
 #[cfg(test)]
-struct TestBarrier {
+pub(crate) struct TestBarrier {
     stage: TestBarrierStage,
     reached: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -1899,7 +1900,7 @@ impl R8bManager {
     }
 
     #[cfg(test)]
-    fn arm_test_barrier(&self, stage: TestBarrierStage) -> Arc<TestBarrier> {
+    pub(crate) fn arm_test_barrier(&self, stage: TestBarrierStage) -> Arc<TestBarrier> {
         let barrier = Arc::new(TestBarrier {
             stage,
             reached: Arc::new(tokio::sync::Notify::new()),
@@ -1910,7 +1911,7 @@ impl R8bManager {
     }
 
     #[cfg(test)]
-    async fn test_barrier_pass(&self, stage: TestBarrierStage) {
+    pub(crate) async fn test_barrier_pass(&self, stage: TestBarrierStage) {
         let barrier = {
             let mut guard = self.test_barrier.lock().expect("test barrier");
             match guard.as_ref() {
@@ -2562,8 +2563,41 @@ impl R8bManager {
         params: Value,
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
-        if let Some(binding_error) = self.binding_error(host_id, binding) {
-            return Err(binding_error);
+        self.call_on_binding_checked(host_id, binding, method, params, scope, None)
+            .await
+    }
+
+    /// RPC на exact binding с опциональной финальной проверкой R8b grant под
+    /// теми же `hosts`/`config` блокировками, что и generation/binding fence.
+    /// Блокировки отпускаются до `channel.call(...).await`; между проверкой и
+    /// фактическим RPC нет await-точки.
+    async fn call_on_binding_checked(
+        &self,
+        host_id: &str,
+        binding: &ChannelBinding,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+        grant_scope: Option<&GrantScope>,
+    ) -> Result<Value, PortError> {
+        {
+            let hosts = self.hosts.lock().expect("r8b hosts");
+            let config = self.config.lock().expect("r8b config");
+            if let Some(error) = binding_error_locked(&config, &hosts, host_id, binding) {
+                return Err(error);
+            }
+            if let Some(grant_scope) = grant_scope {
+                if config.generation != binding.generation
+                    || config
+                        .grants
+                        .expiry_for("session.send", grant_scope, SystemTime::now())
+                        .is_none()
+                {
+                    return Err(PortError::permission_required(
+                        "R8b grant session.send истёк/отозван до отправки dispatch",
+                    ));
+                }
+            }
         }
         let result = binding.channel.call(method, params, scope).await;
         if let Some(binding_error) = self.binding_error(host_id, binding) {
@@ -3166,6 +3200,27 @@ impl R8bManager {
         scope: Option<RequestScope>,
     ) -> Result<Value, PortError> {
         self.channel_call_expected(host_id, expected_generation, method, params, scope)
+            .await
+    }
+
+    /// Dispatch RPC: та же generation/binding проверка, плюс финальная
+    /// проверка `session.send` grant/expiry немедленно перед channel RPC.
+    pub async fn guarded_dispatch_call(
+        self: &Arc<Self>,
+        host_id: &str,
+        expected_generation: u64,
+        method: &str,
+        params: Value,
+        scope: Option<RequestScope>,
+        grant_scope: &GrantScope,
+    ) -> Result<Value, PortError> {
+        let binding = self.current_channel_binding(host_id)?;
+        if binding.generation != expected_generation {
+            return Err(PortError::permission_required(
+                "R8b конфигурация изменилась во время вызова",
+            ));
+        }
+        self.call_on_binding_checked(host_id, &binding, method, params, scope, Some(grant_scope))
             .await
     }
 
@@ -5347,7 +5402,11 @@ impl CoreState {
                 .unwrap_or_default()
         };
         let adapter = self
-            .start_adapter_from_manifest_path_with_env(&binding.manifest, env)
+            .start_adapter_from_manifest_path_with_env_for_engine(
+                &binding.manifest,
+                env,
+                &binding.engine_id,
+            )
             .await?;
         Ok(adapter.with_installation_id(binding.installation_id.clone()))
     }
@@ -8172,6 +8231,122 @@ for line in sys.stdin:
             "replacement must not receive captured channel"
         );
         assert_eq!(runtime.status.state, RemoteHostState::Configured);
+    }
+
+    #[tokio::test]
+    async fn dispatch_grant_expiry_after_claim_before_rpc_is_refused_without_channel_call() {
+        let fixture = Fixture::new("dispatch-grant-expiry");
+        let env = EnvironmentId::new("env-a").expect("env");
+        let host = remote_host_config(&fixture.root, "env-a");
+        let session = session_ref(&env);
+        let binding = test_binding(&host, &env);
+        let config = test_config(
+            host.clone(),
+            vec![send_grant(&env, &session, 60_000)],
+            Vec::new(),
+            vec![binding.clone()],
+        );
+        let manager = manager_with(&fixture, config);
+        let channel = Arc::new(ScriptedChannel::new().with(
+            "adapter.dispatch",
+            json!({
+                "accepted": true,
+                "requestId": "req-1",
+                "status": "completed",
+                "sendCount": 1
+            }),
+        ));
+        install_online(&manager, "prod", 7, channel.clone(), 1);
+        let scope = RequestScope {
+            environment_id: env.clone(),
+            installation_id: Some("install-1".to_string()),
+            session_ref: Some(session.clone()),
+            task_id: None,
+            request_id: Some("req-1".to_string()),
+        };
+        let params = json!({
+            "sessionRef": serde_json::to_value(&session).expect("session"),
+            "text": "hello",
+            "requestId": "req-1"
+        });
+        // Барьер BeforeDispatchRpc стоит ПОСЛЕ durable claim и ДО финальной
+        // проверки grant/channel RPC: истекаем grant, не меняя generation,
+        // затем отпускаем RPC-путь.
+        let barrier = manager.arm_test_barrier(TestBarrierStage::BeforeDispatchRpc);
+        let mut transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host.clone(), binding.clone());
+        let task = tokio::spawn(async move {
+            transport
+                .call_scoped("sendMessage", params, Some(scope))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), barrier.reached.notified())
+            .await
+            .expect("dispatch reaches pre-RPC barrier");
+        manager
+            .config
+            .lock()
+            .expect("config")
+            .grants
+            .expire_all_for_test();
+        barrier.release.notify_one();
+        let error = task
+            .await
+            .expect("dispatch task")
+            .expect_err("истёкший grant обязан отклонить RPC");
+        assert_eq!(error.code, ErrorCode::PermissionRequired, "{error:?}");
+        assert!(
+            channel.calls().is_empty(),
+            "истёкший grant не должен делать adapter.dispatch RPC"
+        );
+        {
+            let state = manager.state.lock().expect("state");
+            let record = state.dispatches.values().next().expect("dispatch record");
+            assert_eq!(record.status, "unknown", "{record:?}");
+            assert!(record.result.is_none(), "{record:?}");
+        }
+
+        // Повтор с тем же payload — outcome_unknown без повторного RPC.
+        // Восстанавливаем живой grant без смены generation: duplicate обязан
+        // найти уже существующую unknown-запись и не повторять RPC.
+        manager.config.lock().expect("config").grants =
+            GrantStore::from(vec![send_grant(&env, &session, 60_000)]);
+        let env_dup = env.clone();
+        let session_dup = session.clone();
+        let mut duplicate_transport =
+            RemoteAdapterTransport::new(Arc::clone(&manager), host, binding);
+        let duplicate = duplicate_transport
+            .call_scoped(
+                "sendMessage",
+                json!({
+                    "sessionRef": serde_json::to_value(&session).expect("session"),
+                    "text": "hello",
+                    "requestId": "req-1"
+                }),
+                Some(RequestScope {
+                    environment_id: env_dup,
+                    installation_id: Some("install-1".to_string()),
+                    session_ref: Some(session_dup),
+                    task_id: None,
+                    request_id: Some("req-1".to_string()),
+                }),
+            )
+            .await
+            .expect("duplicate lookup is not an error");
+        assert_eq!(
+            duplicate.get("deduplicated").and_then(Value::as_bool),
+            Some(true),
+            "{duplicate:?}"
+        );
+        assert_eq!(
+            duplicate.get("status").and_then(Value::as_str),
+            Some("outcome_unknown"),
+            "{duplicate:?}"
+        );
+        assert!(
+            channel.calls().is_empty(),
+            "duplicate после unknown не должен повторять RPC"
+        );
     }
 
     fn stdout_from_child(child: &mut Child) -> Option<ChildStdout> {

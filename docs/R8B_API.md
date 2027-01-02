@@ -32,12 +32,16 @@ and adds no R8b capability. The current unmerged `impl/core-hardening` branch
 - **Check before and after awaits:** grants and config generation are checked
   before any remote RPC and again after each awaited call, before parsing or
   exposing peer data, returning a response or persisting cursor/seen/attachment
-  state. Channel calls capture config generation, `connect_seq` and the exact
-  channel; a replaced/closed channel or changed generation fails closed and
-  never returns stale data. A connect attempt captures host/config
-  generation/runtime sequence under one lock and revalidates before launch and
-  after handshake/install. Container detail/attach require the exact daemon
-  and full container id to still be present in the latest inventory. A config
+  state. The final dispatch fence re-checks the binding, config generation and
+  live `session.send` grant under `hosts`/`config` locks immediately before the
+  `adapter.dispatch` channel RPC, then drops the locks before awaiting; refusal
+  persists zero adapter RPC and records `unknown`/no result. Channel calls
+  capture config generation, `connect_seq` and the exact channel; a
+  replaced/closed channel or changed generation fails closed and never returns
+  stale data. A connect attempt captures host/config generation/runtime
+  sequence under one lock and revalidates before launch and after
+  handshake/install. Container detail/attach require the exact daemon and full
+  container id to still be present in the latest inventory. A config
   replacement also invalidates already-open remote adapter transports.
 - **Detach identity:** observe detach is local-only with zero remote RPCs.
   DELETE without `daemon_id` fails with `409 CONFLICT` when multiple active
@@ -57,10 +61,14 @@ and adds no R8b capability. The current unmerged `impl/core-hardening` branch
   locks after verifying config generation, live grant and captured grant
   scope; same-fingerprint duplicates never overwrite, and the 4096 hard cap
   fails closed without evicting pending, unknown or terminal tombstones. A
-  failed claim persists nothing and makes zero adapter calls. Duplicate Task
-  POST / same request id / reconnect / Core restart never resend; ambiguous
-  outcomes, terminal save failures and grant/config invalidation at save time
-  are returned as `outcome_unknown`/`unknown` or an error, never as success.
+  failed claim persists nothing and makes zero adapter calls. The final
+  dispatch fence runs just before the `adapter.dispatch` RPC and refuses a
+  revoked/expired grant or changed generation with a typed error, zero adapter
+  RPC and a durable `unknown` record; a duplicate then returns `outcome_unknown`
+  without resending. Duplicate Task POST / same request id / reconnect / Core
+  restart never resend; ambiguous outcomes, terminal save failures and
+  grant/config invalidation at save time are returned as
+  `outcome_unknown`/`unknown` or an error, never as success.
   Connector terminal writes use a `journal.commit` marker recovered on reopen
   before duplicate lookup; the connector returns `JOURNAL_UNAVAILABLE` and
   shuts the adapter if its terminal journal save fails, and corrupt/partial

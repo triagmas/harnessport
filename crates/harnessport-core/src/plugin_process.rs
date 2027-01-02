@@ -11,6 +11,7 @@ use harnessport_protocol::capability::{Capability, CapabilitySet};
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use harnessport_protocol::ipc::{PluginKind, PluginManifest, RequestScope, SDK_API_VERSION};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -20,6 +21,102 @@ use tokio::time::{Duration, Instant};
 
 pub use harnessport_adapter_host::PluginProcess;
 use harnessport_adapter_host::{AdapterTransport, resolve_manifest_base};
+
+/// Строгий формат файла манифеста: неизвестные поля отклоняются на границе
+/// чтения, до `CoreState`/spawn. Сам протокольный `PluginManifest` остаётся
+/// совместимым по wire-схеме, а строгость файла обеспечивается здесь.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictManifestFile {
+    id: String,
+    kind: PluginKind,
+    version: String,
+    sdk_api: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    entry: Vec<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
+}
+
+/// Читает манифест с диска строго: обычный файл, известные поля, валидный JSON.
+/// `NotFound` и прочие ошибки чтения остаются `ENGINE_ERROR` — R7 discovery
+/// использует этот код для честного `unavailable` без запуска процесса.
+pub(crate) fn read_strict_manifest_file(path: &Path) -> Result<PluginManifest, PortError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(PortError::permission_required(format!(
+                "binding.manifest не обычный файл: {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PortError::new(
+                ErrorCode::EngineError,
+                format!("манифест {}: {error}", path.display()),
+            ));
+        }
+        Err(error) => {
+            return Err(PortError::permission_required(format!(
+                "binding.manifest недоступен: {} ({error})",
+                path.display()
+            )));
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+    let strict: StrictManifestFile = serde_json::from_str(&text).map_err(|error| {
+        PortError::invalid_input(format!("манифест JSON ({}): {error}", path.display()))
+    })?;
+    Ok(PluginManifest {
+        id: strict.id,
+        kind: strict.kind,
+        version: strict.version,
+        sdk_api: strict.sdk_api,
+        engine: strict.engine,
+        entry: strict.entry,
+        permissions: strict.permissions,
+    })
+}
+
+/// Проверяет манифест как EngineAdapter: SDK/поля/permissions и kind.
+pub(crate) fn validate_manifest_common(manifest: &PluginManifest) -> Result<(), PortError> {
+    manifest.validate()?;
+    // ProcessAdapter обслуживает только EngineAdapter: RuntimeProvider с
+    // engine=None иначе обходил бы fence по движку.
+    if !matches!(manifest.kind, PluginKind::EngineAdapter) {
+        return Err(PortError::new(
+            ErrorCode::Unsupported,
+            "ProcessAdapter принимает только EngineAdapter",
+        ));
+    }
+    Ok(())
+}
+
+/// Проверяет точное совпадение `manifest.engine` с engine_id binding.
+pub(crate) fn validate_manifest_engine(
+    manifest: &PluginManifest,
+    expected_engine: &str,
+) -> Result<(), PortError> {
+    if manifest.engine.as_deref() != Some(expected_engine) {
+        return Err(PortError::permission_required(format!(
+            "manifest.engine {} не совпадает с engine_id binding {expected_engine}",
+            manifest.engine.as_deref().unwrap_or("<none>")
+        )));
+    }
+    Ok(())
+}
+
+/// Проверяет манифест как EngineAdapter для конкретного ожидаемого движка.
+pub(crate) fn validate_manifest_for_engine(
+    manifest: &PluginManifest,
+    expected_engine: &str,
+) -> Result<(), PortError> {
+    validate_manifest_common(manifest)?;
+    validate_manifest_engine(manifest, expected_engine)
+}
 
 /// Sentinel-сообщение dispatch gate: R7 различает доказанный pre-dispatch
 /// отказ gate (задача ещё не начинала отправку) от ошибок после IPC.
@@ -118,7 +215,7 @@ impl ProcessAdapter {
         ledger: Arc<AsyncMutex<RequestLedger>>,
         durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger, Some(durable), BTreeMap::new()).await
+        Self::start_resolved(manifest, None, ledger, Some(durable), BTreeMap::new(), None).await
     }
 
     /// Память-только: без durable-брони. Только для тестов/read-only адаптеров.
@@ -130,7 +227,7 @@ impl ProcessAdapter {
         manifest: PluginManifest,
         ledger: Arc<AsyncMutex<RequestLedger>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger, None, BTreeMap::new()).await
+        Self::start_resolved(manifest, None, ledger, None, BTreeMap::new(), None).await
     }
 
     /// Запускает адаптер из файла манифеста.
@@ -145,6 +242,23 @@ impl ProcessAdapter {
         Self::from_manifest_path_with_env(path, ledger, durable, BTreeMap::new()).await
     }
 
+    /// Запуск из манифеста с обязательной сверкой с binding engine.
+    pub async fn from_manifest_path_for_engine(
+        path: &Path,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
+        expected_engine: &str,
+    ) -> Result<Self, PortError> {
+        Self::from_manifest_path_with_env_for_engine(
+            path,
+            ledger,
+            durable,
+            BTreeMap::new(),
+            expected_engine,
+        )
+        .await
+    }
+
     /// Запуск из манифеста с операторским allowlisted env.
     pub async fn from_manifest_path_with_env(
         path: &Path,
@@ -152,14 +266,35 @@ impl ProcessAdapter {
         durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
         env: BTreeMap<String, String>,
     ) -> Result<Self, PortError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        let manifest: PluginManifest = serde_json::from_str(&text)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let manifest = read_strict_manifest_file(path)?;
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
         let base = Some(resolve_manifest_base(path));
-        Self::start_resolved(manifest, base, ledger, Some(durable), env).await
+        Self::start_resolved(manifest, base, ledger, Some(durable), env, None).await
+    }
+
+    /// Запуск из манифеста с обязательной сверкой `manifest.engine` с
+    /// engine_id binding до spawn. Один и тот же разобранный манифест
+    /// перепроверяется непосредственно перед `PluginProcess::spawn_in_with_env`.
+    pub async fn from_manifest_path_with_env_for_engine(
+        path: &Path,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
+        env: BTreeMap<String, String>,
+        expected_engine: &str,
+    ) -> Result<Self, PortError> {
+        let manifest = read_strict_manifest_file(path)?;
+        validate_manifest_for_engine(&manifest, expected_engine)?;
+        let base = Some(resolve_manifest_base(path));
+        Self::start_resolved(
+            manifest,
+            base,
+            ledger,
+            Some(durable),
+            env,
+            Some(expected_engine.to_string()),
+        )
+        .await
     }
 
     /// Память-только вариант `from_manifest_path` (тесты/read-only).
@@ -168,16 +303,14 @@ impl ProcessAdapter {
         path: &Path,
         ledger: Arc<AsyncMutex<RequestLedger>>,
     ) -> Result<Self, PortError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        let manifest: PluginManifest = serde_json::from_str(&text)
-            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let manifest = read_strict_manifest_file(path)?;
         Self::start_resolved(
             manifest,
             Some(resolve_manifest_base(path)),
             ledger,
             None,
             BTreeMap::new(),
+            None,
         )
         .await
     }
@@ -188,15 +321,11 @@ impl ProcessAdapter {
         ledger: Arc<AsyncMutex<RequestLedger>>,
         durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
         env: BTreeMap<String, String>,
+        expected_engine: Option<String>,
     ) -> Result<Self, PortError> {
-        manifest.validate()?;
-        // ProcessAdapter обслуживает только EngineAdapter: RuntimeProvider с
-        // engine=None иначе обходил бы fence по движку.
-        if !matches!(manifest.kind, PluginKind::EngineAdapter) {
-            return Err(PortError::new(
-                ErrorCode::Unsupported,
-                "ProcessAdapter принимает только EngineAdapter",
-            ));
+        validate_manifest_common(&manifest)?;
+        if let Some(expected) = expected_engine.as_deref() {
+            validate_manifest_engine(&manifest, expected)?;
         }
         // Никаких переписываний argv: литералы и флаги остаются как в манифесте.
         // Разрешается только относительный путь самого исполняемого файла:
@@ -209,6 +338,13 @@ impl ProcessAdapter {
             if looks_like_path && std::path::Path::new(&program).is_relative() {
                 entry[0] = base.join(&program).display().to_string();
             }
+        }
+        // Финальная перепроверка того же разобранного манифеста прямо перед
+        // spawn: между чтением файла для config и запуском процесса больше
+        // нет отдельного чтения, а kind/engine/SDK проверяются здесь.
+        validate_manifest_common(&manifest)?;
+        if let Some(expected) = expected_engine.as_deref() {
+            validate_manifest_engine(&manifest, expected)?;
         }
         let mut process = PluginProcess::spawn_in_with_env(&entry, base.as_deref(), &env).await?;
         let init = process
@@ -1105,6 +1241,41 @@ impl ProcessAdapter {
                 return;
             }
             let mut process = process.lock().await;
+            // Финальный admission fence: все блокирующие ожидания (durable
+            // mark, RAM-ledger и process lock) уже пройдены, а IPC ещё не
+            // начат. Отзыв grant во время этих ожиданий обязан отклонить
+            // отправку до фактической передачи байтов адаптеру.
+            if let Some(gate) = &dispatch_gate {
+                if let Err(error) = gate() {
+                    {
+                        let mut ledger = ledger.lock().await;
+                        ledger.release(&key);
+                    }
+                    if let Some(durable) = &durable {
+                        let registry = Arc::clone(durable);
+                        let release_token = token.clone();
+                        let (release_env, release_install, release_engine, release_request) = (
+                            environment.clone(),
+                            installation.clone(),
+                            engine.clone(),
+                            request.clone(),
+                        );
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let registry = registry.lock().expect("registry");
+                            let _ = registry.release_pending_claim(
+                                &release_env,
+                                &release_install,
+                                &release_engine,
+                                &release_request,
+                                &release_token,
+                            );
+                        })
+                        .await;
+                    }
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            }
             let result = process
                 .call_scoped("sendMessage", params, Some(request_scope))
                 .await;

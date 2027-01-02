@@ -7,8 +7,11 @@
 //!
 //! Отсутствующий `binding.manifest` (обычный путь, `NotFound`) не превращает
 //! весь конфиг в ошибку: binding сохраняется, а на discovery установка
-//! становится `unavailable` без запуска процесса. Необычный тип (каталог,
-//! symlink) и битый/неизвестный JSON манифеста отклоняются сразу.
+//! становится `unavailable` без запуска процесса. Существующий манифест
+//! читается строго (неизвестные поля, битый JSON, не-EngineAdapter, чужой
+//! `engine` или неизвестные permissions отклоняются сразу); тот же строгий
+//! манифест повторно проверяется непосредственно перед spawn адаптера.
+//! Необычный тип (каталог, symlink) отклоняется сразу.
 
 use crate::api::WatchBinding;
 use crate::grants::{Grant, GrantScope, GrantStore};
@@ -199,7 +202,7 @@ fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
         // установить движок. Binding сохраняется, discovery честно покажет
         // установку unavailable и не запустит процесс. Каталог/symlink/прочие
         // ошибки метаданных остаются fail-closed.
-        match std::fs::symlink_metadata(&manifest) {
+        let manifest_exists = match std::fs::symlink_metadata(&manifest) {
             Ok(meta) => {
                 if !meta.file_type().is_file() {
                     return Err(PortError::permission_required(format!(
@@ -207,15 +210,16 @@ fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
                         manifest.display()
                     )));
                 }
+                true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
                 return Err(PortError::permission_required(format!(
                     "binding.manifest недоступен: {} ({error})",
                     manifest.display()
                 )));
             }
-        }
+        };
         let environment_id = EnvironmentId::new(&raw.environment_id).map_err(|error| {
             PortError::permission_required(format!("binding.environment_id: {error}"))
         })?;
@@ -238,6 +242,14 @@ fn build_config(file: R7ConfigFile) -> Result<LoadedR7Config, PortError> {
             ));
         }
         validate_binding_env(&raw.engine_id, &raw.env)?;
+        // Существующий манифест строго разбирается и сверяется с binding
+        // engine_id ДО возврата конфига (а значит, до CoreState и spawn):
+        // битый/неизвестный JSON, чужой kind или чужой engine — fail-closed.
+        // Отсутствующий манифест (NotFound) остаётся deferred-unavailable.
+        if manifest_exists {
+            let parsed = crate::plugin_process::read_strict_manifest_file(&manifest)?;
+            crate::plugin_process::validate_manifest_for_engine(&parsed, &raw.engine_id)?;
+        }
         let binding = WatchBinding {
             manifest,
             environment_id,
@@ -630,6 +642,126 @@ mod tests {
                 error.message
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_manifest(dir: &std::path::Path, value: &Value) -> PathBuf {
+        let path = dir.join("manifest.json");
+        std::fs::write(&path, serde_json::to_vec(value).expect("manifest json"))
+            .expect("manifest write");
+        path
+    }
+
+    fn strict_manifest(engine: &str) -> Value {
+        json!({
+            "id": "harnessport-test",
+            "kind": "engine-adapter",
+            "version": "0.1.0",
+            "sdk_api": "1",
+            "engine": engine,
+            "entry": ["node", "counter.mjs"],
+            "permissions": ["session.read"]
+        })
+    }
+
+    /// Создаёт валидный config для binding pi с манифестом из `dir` и
+    /// counter-скриптом, который пишет файл при любом spawn.
+    fn config_with_manifest(dir: &std::path::Path, manifest: &std::path::Path) -> Value {
+        let mut config = valid_config();
+        config["bindings"][0]["manifest"] = json!(manifest.display().to_string());
+        let counter = dir.join("spawn-counter.log");
+        let script = dir.join("counter.mjs");
+        let counter_literal = serde_json::to_string(&counter.display().to_string()).expect("lit");
+        std::fs::write(
+            &script,
+            format!(
+                "import {{ appendFileSync }} from 'node:fs';\nappendFileSync({counter_literal}, 'spawn\\n');\n"
+            ),
+        )
+        .expect("counter script");
+        config
+    }
+
+    #[test]
+    fn strict_manifest_is_parsed_and_matched_to_binding_engine_before_spawn() {
+        let dir = temp_dir();
+        // Валидный манифест с точным engine — конфиг принимается.
+        let manifest = write_manifest(&dir, &strict_manifest("pi"));
+        let config = config_with_manifest(&dir, &manifest);
+        load_value(&dir, &config).expect("valid manifest accepted");
+
+        // Чужой engine — fail-closed; процесс не запускается.
+        let dir = temp_dir();
+        let manifest = write_manifest(&dir, &strict_manifest("dsh"));
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("manifest.engine обязан совпасть с binding");
+        assert!(
+            error.message.contains("manifest.engine"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !dir.join("spawn-counter.log").exists(),
+            "манифест не должен запускаться"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Неизвестное поле файла — strict parse до spawn.
+        let dir = temp_dir();
+        let mut invalid = strict_manifest("pi");
+        invalid["extra"] = json!(true);
+        let manifest = write_manifest(&dir, &invalid);
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("unknown manifest field");
+        assert!(error.message.contains("unknown field"), "{}", error.message);
+        assert!(!dir.join("spawn-counter.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Битый JSON — fail-closed.
+        let dir = temp_dir();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, r#"{"id":"broken"#).expect("broken json");
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("malformed manifest json");
+        assert!(error.message.contains("манифест JSON"), "{}", error.message);
+        assert!(!dir.join("spawn-counter.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // RuntimeProvider не обслуживается ProcessAdapter.
+        let dir = temp_dir();
+        let mut wrong_kind = strict_manifest("pi");
+        wrong_kind["kind"] = json!("runtime-provider");
+        let manifest = write_manifest(&dir, &wrong_kind);
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("runtime-provider rejected");
+        assert_eq!(error.code, ErrorCode::Unsupported, "{}", error.message);
+        assert!(error.message.contains("EngineAdapter"), "{}", error.message);
+        assert!(!dir.join("spawn-counter.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Несовместимый sdk_api и неизвестное permission отклоняются.
+        let dir = temp_dir();
+        let mut bad_sdk = strict_manifest("pi");
+        bad_sdk["sdk_api"] = json!("999");
+        let manifest = write_manifest(&dir, &bad_sdk);
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("incompatible sdk_api");
+        assert!(error.message.contains("sdkApi"), "{}", error.message);
+        assert!(!dir.join("spawn-counter.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir();
+        let mut bad_permission = strict_manifest("pi");
+        bad_permission["permissions"] = json!(["root.everything"]);
+        let manifest = write_manifest(&dir, &bad_permission);
+        let error = load_value(&dir, &config_with_manifest(&dir, &manifest))
+            .expect_err("unknown permission");
+        assert!(
+            error.message.contains("неизвестное разрешение"),
+            "{}",
+            error.message
+        );
+        assert!(!dir.join("spawn-counter.log").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
