@@ -74,6 +74,9 @@ pub struct CoreState {
     pub(crate) r7_attachment_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) r7_attachment_counter: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) r7_mcp_slots: Arc<tokio::sync::Semaphore>,
+    /// Single-flight для R7 discovery/refresh: параллельный refresh не должен
+    /// одновременно запускать адаптеры и публиковать устаревшие снимки.
+    pub(crate) r7_discovery_lock: Arc<tokio::sync::Mutex<()>>,
     /// Каталог состояния (ownership-записи R8a).
     pub(crate) state_dir: Arc<std::path::PathBuf>,
     /// R8a owned sandbox / external attachments.
@@ -85,6 +88,8 @@ pub struct CoreState {
     /// Test-only барьер на границе create (детерминированная гонка).
     #[cfg(test)]
     pub(crate) r8a_create_barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    /// Эксклюзивная OS-блокировка state dir (последний field: снимается после registry).
+    _state_lock: Arc<crate::state_lock::StateLock>,
 }
 
 /// Реестр Connector-слотов: среда резервируется до spawn.
@@ -228,23 +233,6 @@ type StateAnchor = Arc<crate::state_dir::StateDir>;
 #[cfg(not(unix))]
 type StateAnchor = ();
 
-/// Каталог состояния → (путь к SQLite, закреплённый дескриптор).
-#[cfg(unix)]
-fn open_state_anchor(
-    state_dir: &std::path::Path,
-) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
-    let directory = crate::state_dir::StateDir::open(state_dir)?;
-    let path = directory.anchored_path("registry.sqlite");
-    Ok((path, Arc::new(directory)))
-}
-
-#[cfg(not(unix))]
-fn open_state_anchor(
-    state_dir: &std::path::Path,
-) -> Result<(std::path::PathBuf, StateAnchor), PortError> {
-    Ok((state_dir.join("registry.sqlite"), ()))
-}
-
 /// Бронь в RAM + SQLite с откатом RAM при ошибке БД.
 ///
 /// Вся работа — в одном блокирующем вызове: если async-future отменят, задача
@@ -323,13 +311,41 @@ impl CoreState {
                 })?;
             }
         }
-        let auth = CoreAuth::load_or_create(state_dir)?;
+        // Эксклюзивная OS-блокировка каталога состояния до любых записей
+        // (token/registry/r8a/r8b): второй Core с тем же --state отклоняется
+        // до мутации. Guard живёт в CoreState; выход процесса снимает flock.
+        #[cfg(unix)]
+        let state_guard = Arc::new(crate::state_dir::StateDir::open(state_dir)?);
+        #[cfg(not(unix))]
+        let state_guard: StateAnchor = ();
+        #[cfg(unix)]
+        let state_lock = Arc::new(crate::state_lock::lock_unix(&state_guard)?);
+        #[cfg(windows)]
+        let state_lock = {
+            let lock_path = state_dir.join("core.lock");
+            crate::win_acl::create_secure_empty_file(&lock_path).map_err(|error| {
+                PortError::new(
+                    ErrorCode::EngineError,
+                    format!("core.lock создание: {error}"),
+                )
+            })?;
+            crate::win_acl::verify_path_handle(&lock_path).map_err(|error| {
+                PortError::new(ErrorCode::EngineError, format!("core.lock ACL: {error}"))
+            })?;
+            Arc::new(crate::state_lock::lock_windows(&lock_path)?)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let state_lock = Arc::new(crate::state_lock::lock_unsupported()?);
         // Закреплённый дескриптор каталога: SQLite открывается через
         // `/proc/self/fd/<fd>/registry.sqlite`, а не по строковому пути, поэтому
         // подмена entry в родителе между проверкой и open не срабатывает.
         // Остаётся: symlink самого файла проверяется lstat-ом ниже, а предки
         // должны быть доверенными (см. threat model в state_dir.rs).
-        let (registry_path, state_guard) = open_state_anchor(state_dir)?;
+        #[cfg(unix)]
+        let registry_path = state_guard.anchored_path("registry.sqlite");
+        #[cfg(not(unix))]
+        let registry_path = state_dir.join("registry.sqlite");
+        let auth = CoreAuth::load_or_create(state_dir)?;
         // Листовая подмена файла симлинком: отказ до открытия SQLite.
         if let Ok(metadata) = std::fs::symlink_metadata(&registry_path) {
             if metadata.file_type().is_symlink() {
@@ -383,6 +399,14 @@ impl CoreState {
             };
             PortError::new(code, error.to_string())
         })?;
+        let persisted_event_cursor = registry
+            .load_cursor(crate::events::DEFAULT_STREAM_ID)
+            .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
+        let event_log = EventLog::resume(
+            crate::events::DEFAULT_STREAM_ID,
+            1_000,
+            persisted_event_cursor,
+        )?;
         #[cfg(all(unix, not(target_os = "linux")))]
         state_guard.verify_file_same_inode(&anchored_file, "registry.sqlite")?;
         #[cfg(windows)]
@@ -401,7 +425,7 @@ impl CoreState {
         }
         Ok(Self {
             registry: Arc::new(Mutex::new(registry)),
-            events: Arc::new(Mutex::new(EventLog::new(1_000))),
+            events: Arc::new(Mutex::new(event_log)),
             capabilities: Vec::new(),
             requests: Arc::new(Mutex::new(RequestLedger::new())),
             adapter_ledger: Arc::new(tokio::sync::Mutex::new(RequestLedger::new())),
@@ -418,12 +442,14 @@ impl CoreState {
             r7_attachment_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             r7_attachment_counter: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             r7_mcp_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            r7_discovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_dir: Arc::new(state_dir.to_path_buf()),
             r8a: Arc::new(Mutex::new(r8a::R8aState::load(state_dir)?)),
             r8a_config: Arc::new(Mutex::new(r8a::R8aConfig::default())),
             r8b: Arc::new(remote::R8bManager::new(state_dir)?),
             #[cfg(test)]
             r8a_create_barrier: Arc::new(Mutex::new(None)),
+            _state_lock: state_lock,
         })
     }
 
@@ -528,10 +554,21 @@ impl CoreState {
         &self,
         path: &std::path::Path,
     ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
-        crate::plugin_process::ProcessAdapter::from_manifest_path(
+        self.start_adapter_from_manifest_path_with_env(path, std::collections::BTreeMap::new())
+            .await
+    }
+
+    /// То же, но с проверенным операторским env allowlist для binding.
+    pub async fn start_adapter_from_manifest_path_with_env(
+        &self,
+        path: &std::path::Path,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::plugin_process::ProcessAdapter, PortError> {
+        crate::plugin_process::ProcessAdapter::from_manifest_path_with_env(
             path,
             self.idempotency_ledger(),
             Arc::clone(&self.registry),
+            env,
         )
         .await
     }
@@ -594,9 +631,8 @@ impl CoreState {
                     .with_session(session.clone()),
             );
         }
-        let mut log = self.events.lock().expect("events");
         for envelope in &envelopes {
-            log.append(envelope.clone())?;
+            self.append_event(envelope.clone())?;
         }
         Ok(envelopes)
     }
@@ -617,6 +653,13 @@ impl CoreState {
     pub fn set_r7_bindings(&self, bindings: Vec<WatchBinding>) {
         let mut config = self.r7_config.lock().expect("r7 config");
         config.bindings = bindings;
+        config.generation = config.generation.wrapping_add(1);
+    }
+
+    /// Allowlisted env для operator bindings (ключ — точная identity binding).
+    pub fn set_r7_binding_envs(&self, envs: Vec<crate::r7_config::BindingEnv>) {
+        let mut config = self.r7_config.lock().expect("r7 config");
+        config.binding_envs = envs;
         config.generation = config.generation.wrapping_add(1);
     }
 
@@ -670,18 +713,28 @@ impl CoreState {
         Arc::clone(&self.registry)
     }
 
-    pub(crate) fn events_handle(&self) -> Arc<Mutex<EventLog>> {
-        Arc::clone(&self.events)
-    }
-
     pub(crate) fn auth_accepts(&self, headers: &HeaderMap) -> bool {
         authorized(self, headers)
     }
 
     /// Задаёт ёмкость журнала событий (для проверки вытеснения).
-    pub fn with_event_capacity(mut self, capacity: usize) -> Self {
-        self.events = Arc::new(Mutex::new(EventLog::new(capacity)));
+    pub fn with_event_capacity(self, capacity: usize) -> Self {
+        self.events.lock().expect("events").set_capacity(capacity);
         self
+    }
+
+    /// Единая durable точка записи события в общий журнал: sequence
+    /// фиксируется в Registry до появления события в памяти, поэтому рестарт
+    /// продолжает монотонную нумерацию и не переиспользует старые cursor.
+    pub fn append_event(&self, envelope: EventEnvelope) -> Result<bool, PortError> {
+        let mut log = self.events.lock().expect("events");
+        let stream_id = log.stream_id().to_string();
+        let registry = self.registry.lock().expect("registry");
+        log.append_durable(envelope, |sequence| {
+            registry
+                .save_cursor(&stream_id, sequence)
+                .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))
+        })
     }
 
     /// Добавляет возможность адаптера.
@@ -1144,11 +1197,10 @@ async fn events(
     let (replay, gap) = replay;
     // High-water курсор считаем по окну ДО фильтра: иначе при уцелевших чужих
     // событиях клиент навсегда застревал на старом курсоре и вечном gap.
-    let window_cursor = replay
-        .last()
-        .map(|event| event.sequence)
-        .unwrap_or(query.cursor)
-        .max(query.cursor);
+    // High-water — durable watermark журнала (он же последний выданный
+    // sequence), а не только последний уцелевший event: после restart/вытеснения
+    // клиент получает явный gap и двигается на актуальный watermark.
+    let window_cursor = log.latest_sequence();
     // Область: запрошенное окружение не должно получать события других сред.
     let mut replay: Vec<_> = match query.environment_id.as_deref() {
         Some(requested) => replay

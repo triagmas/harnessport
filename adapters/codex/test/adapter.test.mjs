@@ -81,11 +81,23 @@ test('Codex discovery не удерживает rollouts и общий byte budg
   const files = await source.list()
   assert.ok(files.length >= 4)
   assert.ok(files.every(file => !('records' in file)), 'discovery хранит только metadata')
-  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: 200 } })
-  await assert.rejects(
-    () => adapter.listSessions({}, { environment_id: ENV }),
-    e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message),
-  )
+  assert.deepEqual(source.scanInfo(), { truncated: false, reason: null })
+  const sizes = [
+    statSync(join(root, '2026', '01', '01', 'rollout-2026-01-01T00-00-00-codex-budget-1.jsonl')).size,
+    ...[2, 3, 4].map(i => statSync(join(dir, `rollout-2026-01-02T00-00-0${i}-codex-budget-${i}.jsonl`)).size),
+  ]
+  // Synthetic injected budget: discovery отдаёт bounded partial + явный reason
+  // вместо неограниченного чтения или общего отказа.
+  const budget = Math.max(...sizes)
+  const adapter = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: budget } })
+  const listed = await adapter.listSessions({}, { environment_id: ENV })
+  assert.ok(listed.sessions.length >= 1 && listed.sessions.length < files.length, `partial sessions: ${listed.sessions.length}/${files.length}`)
+  assert.equal(listed.truncated, true)
+  assert.equal(listed.reason, 'max_scan_bytes')
+  assert.ok(listed.skipped && typeof listed.skipped === 'object')
+  const detect = await adapter.detect({ environment_id: ENV })
+  assert.equal(detect.find(c => c.name === 'session.read').supported, true)
+  assert.equal(detect.find(c => c.name === 'session.read').limits.truncated, true)
   rmSync(root, { recursive: true, force: true })
 })
 
@@ -108,9 +120,20 @@ test('zstd discovery читает только header; compressed multi-file bud
   const listed = await ok.listSessions({}, { environment_id: ENV })
   assert.equal(listed.sessions.length, 4)
   await assert.rejects(() => ok.getHistory({ sessionRef: listed.sessions[0] }, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR')
-  // Общий compressed budget останавливает обход до разворачивания всех файлов.
-  const budget = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: sizes[0] + sizes[1] } })
-  await assert.rejects(() => budget.listSessions({}, { environment_id: ENV }), e => e.code === 'ENGINE_ERROR' && /общий бюджет/.test(e.message))
+  // Общий compressed budget останавливает обход до разворачивания всех файлов,
+  // но возвращает bounded partial с явным reason, а не молча пустой/полный список.
+  const budget = createAdapter({ sessionsRoot: root, environmentId: ENV, installationId: INSTALL, limits: { max_scan_bytes: Math.max(...sizes) } })
+  const partial = await budget.listSessions({}, { environment_id: ENV })
+  assert.ok(partial.sessions.length >= 1 && partial.sessions.length < 4, `partial zstd sessions: ${partial.sessions.length}`)
+  assert.equal(partial.truncated, true)
+  assert.equal(partial.reason, 'max_scan_bytes')
+  const listedIds = new Set(partial.sessions.map(session => session.native_session_id))
+  const unlisted = ['codex-zst-1', 'codex-zst-2', 'codex-zst-3', 'codex-zst-4'].find(id => !listedIds.has(id))
+  assert.ok(unlisted, 'часть сессий должна остаться за бюджетом')
+  await assert.rejects(
+    () => budget.getHistory({ sessionRef: ref(unlisted) }, { environment_id: ENV }),
+    e => e.code === 'ENGINE_ERROR' && /ограничена/.test(e.message),
+  )
   rmSync(root, { recursive: true, force: true })
 })
 

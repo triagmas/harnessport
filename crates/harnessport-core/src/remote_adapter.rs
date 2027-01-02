@@ -258,54 +258,79 @@ impl RemoteAdapterTransport {
                 }
             }
         }
-        let call = self
-            .manager
-            .guarded_call(
-                &self.host.id,
-                self.generation,
-                "adapter.dispatch",
-                json!({
-                    "adapter_id": self.binding.adapter_id,
-                    "dispatch_id": dispatch_id,
-                    "fingerprint": fingerprint,
-                    "params": params,
-                }),
-                Some(scope),
-            )
-            .await;
-        match call {
-            Ok(value) => {
-                let status = if value.get("duplicate").and_then(Value::as_bool) == Some(true)
-                    || value.get("status").and_then(Value::as_str) == Some("outcome_unknown")
-                {
-                    "unknown"
-                } else {
-                    "completed"
-                };
-                // The terminal save re-checks generation and grant expiry
-                // atomically. Any failure leaves the record unknown without a
-                // result and is surfaced as an error, never as success.
-                self.manager.update_dispatch_authorized(
-                    &dispatch_id,
-                    status,
-                    Some(value.clone()),
-                    None,
-                    self.generation,
-                    &grant_scope,
-                )?;
-                Ok(value)
+        let manager = Arc::clone(&self.manager);
+        let host_id = self.host.id.clone();
+        let adapter_id = self.binding.adapter_id.clone();
+        let generation = self.generation;
+        let dispatch_id_owned = dispatch_id.clone();
+        let fingerprint_owned = fingerprint.clone();
+        // После durable claim отправка/терминализация принадлежат отдельной
+        // задаче, а не HTTP-handler: обрыв клиента не должен оставлять запись
+        // навсегда в dispatching и не должен отменять фиксацию unknown.
+        let operation = tokio::spawn(async move {
+            let call = manager
+                .guarded_call(
+                    &host_id,
+                    generation,
+                    "adapter.dispatch",
+                    json!({
+                        "adapter_id": adapter_id,
+                        "dispatch_id": dispatch_id_owned,
+                        "fingerprint": fingerprint_owned,
+                        "params": params,
+                    }),
+                    Some(scope),
+                )
+                .await;
+            match call {
+                Ok(value) => {
+                    let status = if value.get("duplicate").and_then(Value::as_bool) == Some(true)
+                        || value.get("status").and_then(Value::as_str) == Some("outcome_unknown")
+                    {
+                        "unknown"
+                    } else {
+                        "completed"
+                    };
+                    // The terminal save re-checks generation and grant expiry
+                    // atomically. Any failure leaves the record unknown without a
+                    // result and is surfaced as an error, never as success.
+                    manager.update_dispatch_authorized(
+                        &dispatch_id_owned,
+                        status,
+                        Some(value.clone()),
+                        None,
+                        generation,
+                        &grant_scope,
+                    )?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    // Once the durable claim exists, any failure is ambiguous:
+                    // record unknown and never resend or report a terminal result.
+                    let record = RemoteError {
+                        code: error.code,
+                        message: sanitize_error(error.code),
+                    };
+                    let _ =
+                        manager.update_dispatch(&dispatch_id_owned, "unknown", None, Some(record));
+                    Err(error)
+                }
             }
-            Err(error) => {
-                // Once the durable claim exists, any failure is ambiguous:
-                // record unknown and never resend or report a terminal result.
+        });
+        match operation.await {
+            Ok(result) => result,
+            Err(_) => {
                 let record = RemoteError {
-                    code: error.code,
-                    message: sanitize_error(error.code),
+                    code: ErrorCode::EngineError,
+                    message: sanitize_error(ErrorCode::EngineError),
                 };
                 let _ = self
                     .manager
                     .update_dispatch(&dispatch_id, "unknown", None, Some(record));
-                Err(error)
+                Err(PortError::new(
+                    ErrorCode::EngineError,
+                    "remote dispatch operation завершилась без результата",
+                ))
             }
         }
     }

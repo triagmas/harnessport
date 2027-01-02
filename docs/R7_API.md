@@ -19,7 +19,7 @@ read only at startup, must be a real file, and is never client-writable:
     "engine_id": "opencode"
   }],
   "environments": [{
-    "id": "env-local", "host_os": "linux", "kind": "native",
+    "id": "env-local", "host_os": "linux", "kind": "host",
     "locator": "/", "state": "online"
   }],
   "grants": [{
@@ -34,13 +34,40 @@ read only at startup, must be a real file, and is never client-writable:
 
 - Empty/missing config means deny all R7 operations; no implicit grant and no
   client-supplied grant, manifest or executable.
+- Deserialization is strict (`deny_unknown_fields` at every level; wrong types
+  are rejected): unknown keys, scope typos, foreign environment/installation
+  bindings and non-allowlisted permissions fail closed before any adapter
+  spawn. Grants must use a permission from the operator allowlist
+  (`session.read`, `history.read`, `session.send`, `session.watch`,
+  `session.attach`, `task.read`, `task.cancel`, `tool.observe`,
+  `tool.provide`, `tool.approve`) and an exact scope covering a configured
+  binding; expired grants are rejected at load.
+- Optional per-engine binding environment is restricted to a documented
+  allowlist (`dsh`, `pi`, `opencode`, `codex` keys only); arbitrary process
+  environment and fixture/test values are never inherited or passed.
 - Every grant is validated against an operator binding and must not be expired.
 - Discovery is per binding (`detect` + `listSessions`); capabilities and sessions
   are not copied across engines or environments. Task/history/attach require the
   exact discovered `SessionRef`; no Online host/session is fabricated from a
-  caller ref.
+  caller ref. Local engine candidate discovery accepts a leaf symlink only when
+  its target is a regular executable file; broken/non-executable/target-dir
+  links are rejected and symlinked permitted roots or ancestor components are
+  never scanned. This is fixture discovery only, not engine installation.
 - `mcp_server` is trusted local configuration for the isolated fixture; clients
   cannot choose a path. `fixture_approvals` enables fixture-only seed records.
+- `POST /v1/engines/refresh` is an explicit bounded (120 s timeout, single-flight
+  with startup discovery) re-run of per-binding discovery. It never connects an
+  offline remote host and never starts an adapter for an offline host: only
+  already-online configured bindings are re-discovered, with the same grant,
+  generation and expiry rechecks as startup. Discovery of a late online host
+  therefore requires an explicit `POST /v1/remote-hosts/{host_id}/connect`
+  first. `GET /v1/engines` stays read-only and keeps filtering remote engines
+  out of the local list; refreshed remote engines are returned in the response
+  as `remote_engines` and per host via `/v1/remote-hosts/{host_id}/engines`.
+  Structure: `{refreshed:true, items:[local], remote_engines:[…],
+  auto_connect:false, source:"adapter-detect-listSessions"}`. A missing/expired
+  `session.read` (or changed binding/generation) fails before adapter spawn or
+  MCP side effects with typed `PERMISSION_REQUIRED` (403).
 
 ## Routes
 
@@ -48,12 +75,13 @@ read only at startup, must be a real file, and is never client-writable:
 |---|---|
 | `GET /v1/r7` | version/capability matrix |
 | `GET /v1/environments`, `/v1/runtimes` | accepted R2 inventory |
-| `GET /v1/engines` | per-binding adapter capabilities + discovered sessions |
+| `GET /v1/engines` | per-binding adapter capabilities + discovered sessions; remote engines filtered out |
+| `POST /v1/engines/refresh` | explicit bounded single-flight discovery; no auto-connect, rechecks grant/generation/expiry |
 | `GET /v1/projects` | project ids grouped by environment/installation |
 | `GET /v1/sessions` | registry session metadata (accepted R1/R5) |
 | `GET /v1/models` | explicit `UNSUPPORTED`; no fabricated list |
 | `GET /v1/events` | legacy owner-level replay + R7 task events gated by `task.read` |
-| `POST /v1/sessions/history` | bounded normalized history (`session.read` grant; separate adapter capability `history.read`) |
+| `POST /v1/sessions/history` | bounded normalized history (explicit `history.read` grant; separate adapter capability `history.read`; broad `session.read` does not imply history) |
 | `POST /v1/sessions/attach` | R6 observer attach; returns `attachment_id` |
 | `POST /v1/sessions/{id}/poll` | bounded attach events by HTTP handle (`session.watch`) |
 | `POST /v1/sessions/{id}/detach` | releases only that HTTP handle and its process |
@@ -113,9 +141,10 @@ steps are not Tasks. `POST /v1/tasks`:
 
 ## History contract
 
-`POST /v1/sessions/history` requires a covering operator grant `session.read` and
+`POST /v1/sessions/history` requires a covering operator grant `history.read` and
 a separately discovered adapter capability `history.read`; listing sessions
-with `session.read` does not imply history. Unsupported or unconfirmed
+with `session.read` does not imply history, and the typed denial names the
+missing `history.read` permission. Unsupported or unconfirmed
 `history.read` returns typed `UNSUPPORTED` (HTTP 501), and a history result that
 fails validation maps to `NOT_VERIFIED` (HTTP 501) without returning any
 messages.
@@ -236,6 +265,30 @@ checked through the actual nonpartial unique index whose columns are exactly
 `request_key`, not a SQL substring. Older schemas migrate compatibly and COMMIT
 failures roll back.
 
+## State exclusivity and durable replay
+
+- `CoreState::new` takes an exclusive OS lock (`flock` on Unix,
+  `LockFileEx` on Windows) on `<state>/core.lock` before reading/creating
+  `api-token` or opening/mutating `registry.sqlite`; the guard lives in the
+  Core state for the process lifetime and is released by the kernel on exit.
+  A second Core for the same state dir is rejected with typed `CONFLICT`
+  before mutation or any SSH/adapter spawn; an unsupported platform fails
+  closed (`UNSUPPORTED`). This is not a PID marker.
+- The shipped daemon reserves its loopback listener before state, config,
+  token, registry or child-process setup; a busy port exits without side
+  effects.
+- Event sequence is durable before the event becomes visible in memory:
+  `append_durable` persists the sequence through the Registry cursor first
+  and consumes the sequence only after persistence succeeds. On restart the
+  event log resumes from the persisted watermark/watermark+1, so old cursors
+  are never silently satisfied by a newly numbered empty window. For the
+  unfiltered `/v1/events` stream, a cursor below the watermark/evicted window
+  or above the current latest sequence returns typed `CURSOR_GAP` (HTTP 409);
+  a scoped stream returns the retained window with an explicit `gap:true`
+  marker and advances `cursor` to the durable watermark. Dedupe by `event_id`
+  and the bounded window remain. This is fixture-tested; real host power-loss
+  durability is **NOT VERIFIED**.
+
 ## Errors and scope
 
 Existing codes remain: `NOT_AUTHENTICATED`, `PERMISSION_REQUIRED`, `UNSUPPORTED`,
@@ -251,7 +304,7 @@ and native live send/attach against real agents remain out of scope here. The
 real adapter path is fixture-certified; no native agent/config/profile was
 changed, no paid request was made, and remote access was not enabled.
 
-R9 (new frontend) is a separate opt-in UI on top of this API. Its approved design
-and implementation are on the Issue #27 branch/PR (not merged); R9 adds no `/v1`
+R9 (new frontend) is a separate opt-in UI on top of this API, merged in limited
+scope as PR #30 (browser/visual acceptance NOT VERIFIED); R9 adds no `/v1`
 route, grant or domain state and does not change the contracts above. This
 document certifies neither R8 runtime/remote execution nor R9 UI acceptance.

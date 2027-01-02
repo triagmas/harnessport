@@ -1,11 +1,17 @@
 # R8b — remote hosts and pinned SSH transport
 
-Status: **implementation branch for Issue #23; one grouped PR, not merged
-yet**. Base `f89234ae4f71acab9af00f1daa000ec77da833a6`. This is a hermetic
-fixture/source implementation: no real SSH/network connection, remote host,
-remote Docker/Podman call or remote engine adapter was executed. Those
-capabilities remain **BLOCKED / NOT VERIFIED** pending separate owner
-approval. R8a native runtime gate (Issue #18) stays OPEN; R9 was not started.
+Status: **PR #24 merged in master 2026-12-31 (squash
+`35a3529a647f51a14255094de6139376f9818c33`, tree
+`63d38a1fdc9efd158328b67e2859511a06daf0af`; accepted head
+`aeb0f7f3a88d6705b83ba7662bf98dda402342bf`) as limited fixture/source
+acceptance**; base was `f89234ae4f71acab9af00f1daa000ec77da833a6`. This is a
+hermetic fixture/source implementation: no real SSH/network connection, remote
+host, remote Docker/Podman call or remote engine adapter was executed. Those
+capabilities remain **BLOCKED / NOT VERIFIED** pending separate owner approval.
+R8a native runtime gate (Issue #18) stays OPEN. R9 merged separately as PR #30
+in limited scope (browser/visual acceptance NOT VERIFIED). The current unmerged
+`impl/core-hardening` branch (Issue #31) adds fixture-tested hardening only; no
+new real SSH/runtime evidence.
 
 Two rework passes (2026-12-30) harden local-path/file modes, durable writes,
 dispatch terminal outcomes, post-await authorization and channel-binding

@@ -7,6 +7,7 @@
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::ipc::{MAX_FRAME_BYTES, Request, RequestScope, Response};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -75,6 +76,18 @@ impl PluginProcess {
     /// `entry` передаётся как есть: никакие аргументы не переписываются.
     /// Относительные пути разрешает вызывающая сторона до вызова.
     pub async fn spawn_in(entry: &[String], cwd: Option<&Path>) -> Result<Self, PortError> {
+        Self::spawn_in_with_env(entry, cwd, &BTreeMap::new()).await
+    }
+
+    /// Запускает плагин с проверенным операторским env allowlist.
+    ///
+    /// `env` уже провалидирован конфигурацией; здесь только передача конкретным
+    /// именам. Базовый системный набор минимален и не содержит токенов.
+    pub async fn spawn_in_with_env(
+        entry: &[String],
+        cwd: Option<&Path>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self, PortError> {
         if entry.is_empty() {
             return Err(PortError::new(
                 ErrorCode::EngineError,
@@ -93,10 +106,21 @@ impl PluginProcess {
             "TMPDIR",
             "SYSTEMROOT",
             "WINDIR",
+            "APPDATA",
+            "LOCALAPPDATA",
         ] {
             if let Ok(value) = std::env::var(name) {
                 command.env(name, value);
             }
+        }
+        for (name, value) in env {
+            if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0')
+            {
+                return Err(PortError::invalid_input(
+                    "некорректная переменная окружения адаптера",
+                ));
+            }
+            command.env(name, value);
         }
         if let Some(directory) = cwd {
             command.current_dir(directory);

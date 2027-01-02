@@ -269,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bounded_nested_json_as_typed_error_without_panic() {
+        // Синтетический ограниченный payload: глубина выше recursion limit
+        // serde_json, но длина кадра близка к минимуму. Парсер обязан вернуть
+        // typed error, а не панику/переполнение стека.
+        let nested = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}0{}}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert!(nested.len() < MAX_FRAME_BYTES);
+        let error = parse_response(&nested).expect_err("глубокая вложенность");
+        assert_eq!(error.code, ErrorCode::EngineError);
+        assert!(
+            error.message.contains("JSON") || error.message.contains("recursion"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn incompatible_sdk_version_is_typed() {
         let manifest = PluginManifest {
             id: "harnessport-mock".to_string(),

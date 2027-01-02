@@ -419,6 +419,26 @@ function spySdk() {
   }
 }
 
+test('длинная линейная сессия >64 записей проходит list/history без снятия лимитов', async () => {
+  const entries = []
+  let parent = null
+  for (let i = 0; i < 70; i += 1) {
+    const id = `long-${i}`
+    entries.push(entry(id, parent, { role: i % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: `m${i}` }] }))
+    parent = id
+  }
+  const root = graphRoot('g-long', entries)
+  const adapter = createAdapter({ sdk, sessionsRoot: root, environmentId: ENV, installationId: INSTALL })
+  const listed = await adapter.listSessions({}, { environment_id: ENV })
+  assert.deepEqual(listed.sessions.map(s => s.native_session_id), ['g-long'])
+  const history = await adapter.getHistory({ sessionRef: ref('g-long') }, { environment_id: ENV })
+  assert.equal(history.entries.length, 70)
+  assert.equal(history.tree.length, 70)
+  assert.equal(history.messages.length, 70)
+  assert.equal(history.tree[69].depth, 69)
+  rmSync(root, { recursive: true, force: true })
+})
+
 test('self-parent, cycle и over-depth отклоняются до SDK open', async () => {
   const cases = [
     { id: 'g-self', root: graphRoot('g-self', [entry('a', 'a', { role: 'user', content: [{ type: 'text', text: 'x' }] })]) },

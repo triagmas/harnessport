@@ -790,6 +790,26 @@ mod tests {
     }
 
     #[test]
+    fn broad_mount_root_is_rejected_at_config_load() {
+        for root in ["/", "/home", "/root", "/var", "/run"] {
+            let path = write_json(
+                "broad-root.json",
+                &serde_json::json!({
+                    "mount_roots": [root],
+                    "profiles": profile_json(),
+                    "grants": [{"permission": "sandbox.create", "environment_id": "env-host"}]
+                }),
+            );
+            let error = load_r8a_config(&path).expect_err("broad mount root");
+            assert_eq!(
+                error.code,
+                ErrorCode::PermissionRequired,
+                "{root}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn production_real_execution_is_always_rejected_even_with_test_fields() {
         let alone = write_json(
             "alone.json",

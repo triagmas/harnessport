@@ -25,11 +25,22 @@ pub struct FsProbe;
 #[async_trait]
 impl ExecutableProbe for FsProbe {
     async fn is_executable(&self, path: &Path) -> bool {
-        // symlink_metadata: симлинк — не исполняемый кандидат, даже если цель файл.
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        // Проверяем лист: обычный файл или leaf-симлинк (так ставят движки
+        // Homebrew/npm). Цель обязана существовать и быть обычным исполняемым
+        // файлом; битый симлинк, каталог и неисполняемая цель отклоняются.
+        // Симлинки корней/предков отклоняет discover_candidates до обхода.
+        let Ok(leaf) = std::fs::symlink_metadata(path) else {
             return false;
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+        let metadata = if leaf.file_type().is_symlink() {
+            let Ok(target) = std::fs::metadata(path) else {
+                return false;
+            };
+            target
+        } else {
+            leaf
+        };
+        if !metadata.is_file() {
             return false;
         }
         #[cfg(unix)]

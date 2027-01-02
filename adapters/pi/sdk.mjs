@@ -17,7 +17,9 @@ export const LIMITS = {
   max_entries_scanned: 20000,
   max_line_bytes: 1024 * 1024,
   max_tree_nodes: 10000,
-  max_tree_depth: 64,
+  // Глубина parent/tree ограничена числом записей, а не 64: длинная
+  // линейная сессия (>64 записей) валидна. Явный override сохраняется.
+  max_tree_depth: 5000,
   max_messages: 2000,
 }
 
@@ -273,20 +275,32 @@ export class PiSessionSource {
         parentById.set(record.id, record.parentId)
       }
       // Bounded ancestry: цикл или превышение глубины запрещены до SDK open.
+      // Итеративно с memoization по глубине: без JS recursion и без O(n^2)
+      // на длинной линейной сессии.
+      const depths = new Map()
       for (const id of parentById.keys()) {
+        if (depths.has(id)) continue
+        const chain = []
         const seen = new Set()
         let current = id
-        let depth = 0
-        while (current !== null && current !== undefined) {
+        let base = 0
+        for (;;) {
+          if (current === null || current === undefined) { base = 0; break }
+          if (depths.has(current)) { base = depths.get(current); break }
           if (seen.has(current)) {
             throw new PiSdkError('ENGINE_ERROR', `сессия ${info.id}: циклический parent graph`)
           }
           seen.add(current)
+          chain.push(current)
+          current = parentById.get(current) ?? null
+        }
+        let depth = base
+        for (let index = chain.length - 1; index >= 0; index -= 1) {
           depth += 1
           if (depth > this.#limits.max_tree_depth) {
             throw new PiSdkError('UNSUPPORTED', `сессия ${info.id}: превышена глубина parent graph`)
           }
-          current = parentById.get(current) ?? null
+          depths.set(chain[index], depth)
         }
       }
       return { records: records.length, session_entries: records.length - 1 }
@@ -316,14 +330,21 @@ export class PiSessionSource {
     if (entries.length > this.#limits.max_entries) throw new PiSdkError('UNSUPPORTED', 'превышен лимит записей Pi')
     const tree = manager.getTree?.() ?? []
     let nodes = 0
-    const walk = (node, depth) => {
-      if (!node?.entry) return
+    // Итеративный обход: глубина ограничена max_tree_depth, но не должна
+    // исчерпывать стек JS на длинной линейной ветке.
+    const stack = []
+    for (let index = tree.length - 1; index >= 0; index -= 1) stack.push([tree[index], 0])
+    while (stack.length > 0) {
+      const [node, depth] = stack.pop()
+      if (!node?.entry) continue
       nodes += 1
       if (nodes > this.#limits.max_tree_nodes) throw new PiSdkError('UNSUPPORTED', 'превышен лимит дерева Pi')
       if (depth > this.#limits.max_tree_depth) throw new PiSdkError('UNSUPPORTED', 'превышена глубина дерева Pi')
-      for (const child of node.children ?? []) walk(child, depth + 1)
+      const children = node.children ?? []
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        stack.push([children[index], depth + 1])
+      }
     }
-    for (const root of tree) walk(root, 0)
     return { entries, tree }
   }
 

@@ -984,10 +984,13 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let read = tokio::time::timeout(Duration::from_secs(300), read_frame_line(reader)).await;
-        let frame = match read {
-            Ok(Ok(frame)) => frame,
-            Ok(Err(_)) | Err(_) => break,
+        // A stdio connector is a long-lived transport: waiting for the next
+        // request must not time out and close the SSH session after idle.
+        // Only EOF, a framing error or an oversized/partial frame terminates
+        // the channel.
+        let frame = match read_frame_line(reader).await {
+            Ok(frame) => frame,
+            Err(_) => break,
         };
         let line = match frame {
             FrameLine::Eof => break,
@@ -1214,6 +1217,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serve_io_malformed_and_nested_frames_return_typed_errors_and_stay_alive() {
+        let (mut client_write, mut client_reader, server_task, root) =
+            initialize_over_duplex("malformed-nested").await;
+        use tokio::io::AsyncWriteExt as _;
+        for payload in [
+            "{not-json}\n".to_string(),
+            format!("{}0{}\n", "[".repeat(200), "]".repeat(200)),
+        ] {
+            assert!(payload.len() < MAX_FRAME_BYTES);
+            client_write
+                .write_all(payload.as_bytes())
+                .await
+                .expect("write malformed frame");
+            client_write.flush().await.expect("flush malformed frame");
+            let response = read_response_line(&mut client_reader).await;
+            let error = response.get("error").expect("typed error response");
+            assert!(
+                error.get("code").and_then(Value::as_str).is_some(),
+                "ожидался typed код ошибки: {response}"
+            );
+        }
+        // Сервер не упал: следующий валидный запрос получает ответ.
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "adapter.dispatch_status",
+            "params": {"adapter_id": "missing", "dispatch_id": "d"}
+        });
+        client_write
+            .write_all(format!("{follow_up}\n").as_bytes())
+            .await
+            .expect("write follow-up");
+        client_write.flush().await.expect("flush follow-up");
+        let response = read_response_line(&mut client_reader).await;
+        assert_eq!(
+            response["id"], 9,
+            "connector продолжил обслуживать кадры: {response}"
+        );
+        drop(client_write);
+        drop(client_reader);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on EOF")
+            .expect("join server");
+        assert!(result.is_ok(), "server loop result: {result:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn serve_io_bounds_oversized_payload_without_newline_and_terminates() {
         let (mut client_write, mut client_reader, server_task, root) =
             initialize_over_duplex("no-newline").await;
@@ -1238,6 +1290,41 @@ mod tests {
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
             .await
             .expect("server must terminate channel without waiting for newline/EOF")
+            .expect("join server");
+        assert!(result.is_ok(), "server loop result: {result:?}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn serve_io_stays_responsive_after_idle_and_exits_on_eof() {
+        let (mut client_write, mut client_reader, server_task, root) =
+            initialize_over_duplex("idle").await;
+        use tokio::io::AsyncWriteExt as _;
+        // Regression for the removed 300s read deadline: an idle connector
+        // must keep waiting for the next frame instead of closing the session.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let follow_up = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "adapter.dispatch_status",
+            "params": {"adapter_id": "missing", "dispatch_id": "d"}
+        });
+        client_write
+            .write_all(format!("{follow_up}\n").as_bytes())
+            .await
+            .expect("write after idle");
+        client_write.flush().await.expect("flush after idle");
+        let response = read_response_line(&mut client_reader).await;
+        assert_eq!(
+            response["id"], 11,
+            "connector responds after idle: {response}"
+        );
+        assert!(response.get("error").is_some());
+        drop(client_write);
+        drop(client_reader);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on EOF")
             .expect("join server");
         assert!(result.is_ok(), "server loop result: {result:?}");
         let _ = std::fs::remove_dir_all(root);

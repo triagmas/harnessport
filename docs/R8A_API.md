@@ -7,8 +7,12 @@ integration and T6 evidence/report are recorded; no real runtime operation was
 executed: native gate **BLOCKED / NOT VERIFIED** and requires separate owner
 approval. Fixture coverage is not native evidence. Production real execution
 remains **default-deny**; the limited `runtime_test_mode` is **NOT production
-certification**. Issue #18 remains OPEN; R8b plan is PROPOSED in Issue #23 and
-R8b/R9 implementation has not started.
+certification**. Issue #18 remains OPEN. R8b was delivered separately (PR #24,
+merged 2026-12-31 in limited fixture/source scope); R9 is a separate opt-in UI
+merged in limited scope as PR #30 (browser/visual acceptance **NOT VERIFIED**).
+The unmerged `impl/core-hardening` branch (Issue #31) adds fixture-tested
+recovery/replay/authorization hardening only; it does not certify real runtime
+execution or close Issue #18.
 
 ## Security invariants
 
@@ -85,12 +89,24 @@ R8b/R9 implementation has not started.
   inspect read-only under a scoped `container.inspect` grant; it never mutates
   ownership or state.
 - On restart, `running`/`created`/`executing` records become `interrupted`;
-  operation additionally requires the same owner process identity, so a new Core
-  does not adopt them. `POST /v1/sandboxes/{id}/reconcile` (grant
-  `sandbox.reconcile`) adopts an `interrupted` record only after a bounded
-  matching owned inspect; only `running`/`exited`/`stopped`/`created` map to a
-  state, anything else stays `interrupted`. A live foreign owner is refused;
-  a dead owner may be reclaimed after verified inspect.
+  `stopped` records stay `stopped`. Mutating routes require either the current
+  owner process identity or an orphaned record (owner PID dead or reused with a
+  different process start time) in `planned`/`stopped`/`interrupted`. A new Core
+  never adopts a live foreign owner (PID alive with matching start) — `409`
+  before any inspect/stop/remove. `POST /v1/sandboxes/{id}/reconcile` (grant
+  `sandbox.reconcile`) adopts an `interrupted` record or an orphaned `stopped`
+  record only after a bounded matching owned inspect; only
+  `running`/`exited`/`stopped`/`created` map to a state, anything else stays
+  `interrupted`; a post-await recheck refuses concurrent changes. An orphaned
+  stopped record with a durable container id can also be removed directly: the
+  remove plan still requires approve and the bounded owned inspect runs before
+  `remove`. A planned/stopped record without a container id remains a
+  cleanup-only delete (no runtime call).
+- Core holds an exclusive OS lock (`core.lock`) on its state directory for its
+  lifetime; a second Core for the same state is rejected with typed `CONFLICT`
+  before token/registry/R8a state mutation, and unsupported platforms fail
+  closed. The shipped daemon reserves its loopback listener before state,
+  config or child-process setup; a busy port exits without side effects.
 - Task lifecycle: `create` requires the referenced R7 Task to exist, belong to
   the same environment, and not be in a terminal state (`completed`, `failed`,
   `canceled`, `disconnected`, `unknown`). Completing a Task after create does
@@ -104,7 +120,11 @@ R8b/R9 implementation has not started.
   image). Mounts must exist, must not be symlinks, must not contain `,` or
   `..`, must not be broad roots, must canonicalize inside an operator root, and
   target only `/workspace` or `/data`; writable mounts additionally require
-  `sandbox.mount_write`. Mounts whose source is a runtime socket (standard or
+  `sandbox.mount_write`. Operator `allowed_roots` are validated at config load
+  and profile validation: broad roots (`/`, `/home`, `/root`, `/etc`, `/usr`,
+  `/var`, `/var/run`, `/run`), traversal/commas, control characters, relative
+  paths and a canonical root that resolves outside its checked path are
+  rejected (`403`). Mounts whose source is a runtime socket (standard or
   effective env endpoint, including `/run/user/<uid>/…`), a canonical/symlink
   alias of it, a directory containing it, or any socket/FIFO/device are
   rejected (`403`).
@@ -129,7 +149,7 @@ R8b/R9 implementation has not started.
 | POST | `/v1/sandboxes/{id}/stop` | stop plan (approve required) |
 | DELETE | `/v1/sandboxes/{id}` | remove plan / cleanup of unstarted record |
 | POST | `/v1/sandboxes/{id}/approve` | execute exact plan (`action`: create/stop/remove) |
-| POST | `/v1/sandboxes/{id}/reconcile` | adopt `interrupted` after matching owned inspect (`sandbox.reconcile` grant) |
+| POST | `/v1/sandboxes/{id}/reconcile` | adopt `interrupted` or orphaned `stopped` after matching owned inspect (`sandbox.reconcile` grant) |
 
 ## Errors
 
@@ -158,7 +178,9 @@ timeout marks `interrupted`).
 - Reconciliation is bounded and conservative: it needs a durable container id,
   a matching owned inspect and a current or dead owner; an interrupted record
   without a container id, or with an unknown inspect state, still requires a
-  new plan (`request_key`) and manual operator action.
+  new plan (`request_key`) and manual operator action. Post-restart reclaim of
+  orphaned `stopped` records is fixture-tested only; no real runtime operation
+  was verified.
 - R8a does not emit a dedicated container/sandbox event payload yet. Task-scoped
   authorization uses the existing R7 Task registry binding; the R8a event
   stream is **NOT IMPLEMENTED / NOT VERIFIED**.

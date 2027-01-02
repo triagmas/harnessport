@@ -1268,3 +1268,114 @@ fn r7_request_key_is_scoped_like_durable_ledger_not_per_session() {
         "t7-first"
     );
 }
+
+#[test]
+fn r7_task_metadata_rolls_back_on_statement_error_and_unblocks_retry() {
+    use harnessport_protocol::task::TaskRecord;
+    let directory = tempdir();
+    let path = directory.join("rollback.sqlite");
+    let registry = Registry::open(&path).expect("registry");
+    registry
+        .upsert_environment(&environment("env-a"))
+        .expect("env");
+    let session = session("env-a", "native-rollback");
+    registry
+        .upsert_session(&session, "running")
+        .expect("session");
+    let key = "env-a|install-1|pi|req-rollback";
+    let record = TaskRecord {
+        task: TaskRef::new("t7-rollback", "req-rollback", session),
+        state: "accepted".to_string(),
+        result: None,
+        error_code: None,
+        error_message: None,
+        cancel_requested: false,
+        created_at: "now".to_string(),
+        updated_at: "now".to_string(),
+    };
+    let external = rusqlite::Connection::open(&path).expect("external");
+    external
+        .execute_batch(
+            "CREATE TRIGGER fail_r7_meta BEFORE INSERT ON r7_task_meta
+             BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+        )
+        .expect("trigger insert");
+    let error = registry
+        .create_r7_task_atomic(&record, key, "fp", 1, 0)
+        .expect_err("insert failure must surface");
+    assert!(format!("{error}").contains("injected"), "{error}");
+    assert!(
+        registry
+            .get_r7_task("t7-rollback")
+            .expect("task query")
+            .is_none(),
+        "частично вставленная task должна откатиться"
+    );
+    assert!(
+        registry
+            .get_r7_task_by_request(key)
+            .expect("meta query")
+            .is_none(),
+        "meta-запись должна откатиться"
+    );
+    external
+        .execute_batch("DROP TRIGGER fail_r7_meta;")
+        .expect("drop insert trigger");
+    assert!(
+        registry
+            .create_r7_task_atomic(&record, key, "fp", 1, 0)
+            .expect("retry after rollback"),
+        "после rollback тот же requestKey создаётся без блокировки транзакции"
+    );
+    external
+        .execute_batch(
+            "CREATE TRIGGER fail_r7_tasks BEFORE UPDATE ON r7_tasks
+             BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+        )
+        .expect("trigger update");
+    let error = registry
+        .transition_r7_task(
+            "t7-rollback",
+            &["accepted"],
+            "working",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect_err("update failure must surface");
+    assert!(format!("{error}").contains("injected"), "{error}");
+    let after_failure = registry
+        .get_r7_task("t7-rollback")
+        .expect("query")
+        .expect("task");
+    assert_eq!(after_failure.state, "accepted", "переход должен откатиться");
+    external
+        .execute_batch("DROP TRIGGER fail_r7_tasks;")
+        .expect("drop update trigger");
+    assert!(
+        registry
+            .transition_r7_task(
+                "t7-rollback",
+                &["accepted"],
+                "working",
+                None,
+                None,
+                None,
+                false
+            )
+            .expect("transition after rollback"),
+        "после rollback переход снова проходит"
+    );
+    assert_eq!(
+        registry
+            .get_r7_task("t7-rollback")
+            .expect("query")
+            .expect("task")
+            .state,
+        "working"
+    );
+    drop(external);
+    drop(registry);
+    cleanup(&directory);
+}

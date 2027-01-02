@@ -140,7 +140,7 @@ impl Registry {
             Ok(())
         })();
         match opened {
-            Ok(()) => registry.connection.execute_batch("COMMIT;")?,
+            Ok(()) => registry.commit_or_rollback()?,
             Err(error) => {
                 let _ = registry.connection.execute_batch("ROLLBACK;");
                 return Err(error);
@@ -731,12 +731,24 @@ impl Registry {
         );
         match outcome {
             Ok(result) => {
-                self.connection.execute_batch("COMMIT;")?;
+                self.commit_or_rollback()?;
                 Ok(result)
             }
             Err(error) => {
                 let _ = self.connection.execute_batch("ROLLBACK;");
                 Err(error)
+            }
+        }
+    }
+
+    /// Фиксирует текущую транзакцию; при ошибке COMMIT обязательно откатывает
+    /// её, чтобы соединение не зависло в открытой транзакции до перезапуска.
+    fn commit_or_rollback(&self) -> Result<(), RegistryError> {
+        match self.connection.execute_batch("COMMIT;") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error.into())
             }
         }
     }
@@ -926,7 +938,7 @@ impl Registry {
         })();
         match outcome {
             Ok(result) => {
-                self.connection.execute_batch("COMMIT;")?;
+                self.commit_or_rollback()?;
                 Ok(result)
             }
             Err(error) => {
@@ -1502,5 +1514,81 @@ mod schema_verify_tests {
             )
             .expect("missing timestamps");
         assert!(registry.verify_schema().is_err());
+    }
+}
+
+#[cfg(test)]
+mod commit_failure_tests {
+    use super::Registry;
+
+    fn install_commit_failure(registry: &Registry) {
+        // Deferred FK violation: statement succeeds, COMMIT fails.
+        registry
+            .connection
+            .execute_batch(
+                "CREATE TABLE commit_fail_probe (
+                     environment_id TEXT NOT NULL REFERENCES environments(id)
+                 );
+                 CREATE TRIGGER fail_commit_after_request_insert
+                 AFTER INSERT ON request_ledger
+                 BEGIN
+                     INSERT INTO commit_fail_probe (environment_id) VALUES ('missing-env');
+                 END;",
+            )
+            .expect("probe schema");
+        registry
+            .connection
+            .execute_batch("PRAGMA defer_foreign_keys = ON;")
+            .expect("defer fk");
+    }
+
+    fn disarm_commit_failure(registry: &Registry) {
+        registry
+            .connection
+            .execute_batch(
+                "DROP TRIGGER fail_commit_after_request_insert;
+                 PRAGMA defer_foreign_keys = OFF;",
+            )
+            .expect("disarm");
+    }
+
+    #[test]
+    fn claim_send_commit_failure_rolls_back_and_unblocks_retry() {
+        let registry = Registry::in_memory().expect("registry");
+        install_commit_failure(&registry);
+        let error = registry
+            .claim_send_scoped("env-a", "install-1", "dsh", "req-commit", "owner", 60)
+            .expect_err("COMMIT must fail");
+        assert!(
+            format!("{error}").to_lowercase().contains("foreign key"),
+            "{error}"
+        );
+        disarm_commit_failure(&registry);
+        assert!(
+            registry
+                .claim_send_scoped("env-a", "install-1", "dsh", "req-commit", "owner", 60)
+                .expect("retry after rollback"),
+            "после ошибки COMMIT соединение не должно остаться в транзакции"
+        );
+    }
+
+    #[test]
+    fn claim_request_commit_failure_rolls_back_and_retry_succeeds() {
+        let registry = Registry::in_memory().expect("registry");
+        install_commit_failure(&registry);
+        let error = registry
+            .claim_request_scoped("env-a", "install-1", "dsh", "req-request-commit")
+            .expect_err("COMMIT must fail");
+        assert!(
+            format!("{error}").to_lowercase().contains("foreign key"),
+            "{error}"
+        );
+        disarm_commit_failure(&registry);
+        assert!(
+            registry
+                .claim_request_scoped("env-a", "install-1", "dsh", "req-request-commit")
+                .expect("retry after rollback"),
+            "после ошибки COMMIT соединение не должно остаться в транзакции"
+        );
     }
 }

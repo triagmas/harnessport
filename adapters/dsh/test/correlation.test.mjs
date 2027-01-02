@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAdapter } from '../adapter.mjs'
@@ -146,88 +146,26 @@ test('web transport-backed prompt accepts explicit match and omitted RPC-envelop
   assert.equal(rejected.status, undefined)
 })
 
-const SDK_FAKE = `#!/usr/bin/env node
-import { createInterface } from 'node:readline'
-const rl = createInterface({ input: process.stdin })
-rl.on('line', line => {
-  const request = JSON.parse(line)
-  const reply = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: value }) + '\\n')
-  if (request.method === 'initialize') reply({ sessionId: 'native-1', model: 'test' })
-  else if (request.method === 'session/resume') reply({ resumed: true })
-  else if (request.method === 'session/prompt') {
-    const text = request.params?.contentBlocks?.[0]?.text
-    if (text === 'foreign-session') reply({ accepted: true, sessionId: 'other-session', requestId: 'foreign-request' })
-    else if (text === 'foreign-request') reply({ accepted: true, sessionId: 'native-1', requestId: 'foreign-request' })
-    else if (text === 'message-id') reply({ messageId: 'msg-1' })
-    else if (text === 'omitted') reply({ accepted: true })
-    else if (text === 'matching') reply({ accepted: true, sessionId: 'native-1', requestId: 'req-match' })
-    else reply({ sessionId: 'native-1', accepted: true })
-  } else reply({})
-})
-`
-
-test('SDK transport-backed prompt rejects contradictions and accepts documented omitted ack', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hp-dsh-correlation-'))
+test('adapter rejects SDK stdio send without starting dsh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hp-dsh-no-sdk-spawn-'))
   const script = join(dir, 'fake-dsh.mjs')
-  writeFileSync(script, SDK_FAKE)
+  const marker = join(dir, 'spawned')
+  writeFileSync(script, `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(marker)}, 'spawned')\n`)
   const transport = new DshSdkTransport({ bin: process.execPath, binArgs: [script], cwd: dir })
   const adapter = createAdapter({ sdk: transport })
   try {
-    const foreignSession = await adapter.sendMessage({
-      text: 'foreign-session',
-      requestId: 'req-session',
-      sessionRef: ref('native-1'),
-    }, scope)
-    assert.equal(foreignSession.accepted, false)
-    assert.equal(foreignSession.sessionId, 'other-session')
-    assert.equal(foreignSession.requestId, 'foreign-request')
-    assert.deepEqual(foreignSession.correlation, { session: 'mismatch', request: 'mismatch' })
-    assert.equal(foreignSession.session_ref, undefined)
-
-    const foreignRequest = await adapter.sendMessage({
-      text: 'foreign-request',
-      requestId: 'req-request',
-      sessionRef: ref('native-1'),
-    }, scope)
-    assert.equal(foreignRequest.accepted, false)
-    assert.equal(foreignRequest.sessionId, 'native-1')
-    assert.equal(foreignRequest.requestId, 'foreign-request')
-    assert.deepEqual(foreignRequest.correlation, { session: 'explicit', request: 'mismatch' })
-    assert.equal(foreignRequest.status, undefined)
-
-    const matching = await adapter.sendMessage({
-      text: 'matching',
-      requestId: 'req-match',
-      sessionRef: ref('native-1'),
-    }, scope)
-    assert.equal(matching.accepted, true)
-    assert.equal(matching.sessionId, 'native-1')
-    assert.equal(matching.requestId, 'req-match')
-    assert.deepEqual(matching.correlation, { session: 'explicit', request: 'explicit' })
-    assert.equal(matching.status, undefined, 'accepted-only ack is not completion')
-
-    for (const item of [
-      { text: 'message-id', requestId: 'req-message-id' },
-      { text: 'omitted', requestId: 'req-omitted' },
-    ]) {
-      const result = await adapter.sendMessage({
-        text: item.text,
-        requestId: item.requestId,
-        sessionRef: ref('native-1'),
-      }, scope)
-      assert.equal(result.accepted, true, `${item.text}: documented ack`)
-      assert.equal(result.sessionId, 'native-1')
-      assert.equal(result.requestId, item.requestId)
-      assert.deepEqual(result.correlation, { session: 'rpc_envelope', request: 'rpc_envelope' })
-      assert.equal(result.status, undefined)
-    }
+    const sendCap = adapter.detect().find(item => item.name === 'session.send')
+    assert.equal(sendCap.supported, false)
+    await assert.rejects(
+      () => adapter.sendMessage({
+        text: 'hi', requestId: 'req-sdk', sessionRef: ref('native-1'),
+      }, scope),
+      error => error.code === 'UNSUPPORTED' && /web transport/.test(error.message),
+    )
+    assert.equal(existsSync(marker), false, 'SDK stdio process must not spawn for send')
   } finally {
     await transport.stop()
-    try {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    } catch {
-      // Одноразовый каталог теста; Windows может ещё держать дескриптор.
-    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
 

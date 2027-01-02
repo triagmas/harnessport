@@ -196,6 +196,34 @@ async fn start_custom_env(
     bad_send: Option<&str>,
     extra_env: &[(&str, &str)],
 ) -> (SocketAddr, String, Arc<Mutex<Registry>>) {
+    let (address, token, registry, _server) = start_custom_env_handle(
+        dir,
+        grants,
+        send,
+        accepted_only,
+        counter,
+        bad_send,
+        extra_env,
+    )
+    .await;
+    (address, token, registry)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_custom_env_handle(
+    dir: &std::path::Path,
+    grants: GrantStore,
+    send: bool,
+    accepted_only: bool,
+    counter: Option<&std::path::Path>,
+    bad_send: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> (
+    SocketAddr,
+    String,
+    Arc<Mutex<Registry>>,
+    tokio::task::JoinHandle<()>,
+) {
     let state = CoreState::new(dir).expect("state");
     let binding = WatchBinding {
         manifest: manifest_with_env(dir, send, accepted_only, counter, bad_send, extra_env),
@@ -225,10 +253,10 @@ async fn start_custom_env(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
     let router = build_router(state);
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (address, token, registry)
+    (address, token, registry, server)
 }
 
 async fn start_with(
@@ -278,6 +306,7 @@ async fn r7_headless_flow_tasks_events_tools_approvals_and_security() {
     let dir = TempDir::new();
     let grants = GrantStore::from(vec![
         environment_scope("session.read"),
+        scope("history.read"),
         scope("session.send"),
         scope("session.read"),
         scope("session.watch"),
@@ -469,7 +498,10 @@ async fn r7_denies_without_grants_and_requires_send_capability() {
     let dir = TempDir::new();
     let (address, token) = start(
         &dir.0,
-        GrantStore::from(vec![environment_scope("session.read")]),
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            environment_scope("history.read"),
+        ]),
     )
     .await;
     let body = format!(
@@ -723,7 +755,10 @@ async fn r7_history_returns_versioned_projected_document() {
     let dir = TempDir::new();
     let (address, token) = start(
         &dir.0,
-        GrantStore::from(vec![environment_scope("session.read")]),
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            environment_scope("history.read"),
+        ]),
     )
     .await;
     let body_json = format!(
@@ -759,7 +794,10 @@ async fn r7_history_projection_is_bounded_and_marks_truncation() {
     let dir = TempDir::new();
     let (address, token, _) = start_custom_env(
         &dir.0,
-        GrantStore::from(vec![environment_scope("session.read")]),
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            environment_scope("history.read"),
+        ]),
         false,
         false,
         None,
@@ -796,7 +834,10 @@ async fn r7_history_fails_closed_on_noncanonical_documents() {
         let trace_text = trace.to_str().expect("trace path").to_string();
         let (address, token, _) = start_custom_env(
             &dir.0,
-            GrantStore::from(vec![environment_scope("session.read")]),
+            GrantStore::from(vec![
+                environment_scope("session.read"),
+                environment_scope("history.read"),
+            ]),
             false,
             false,
             None,
@@ -874,7 +915,10 @@ async fn r7_dsh_mixed_sdk_web_reports_history_unsupported_not_empty_success() {
         locator: "fixture://r7-dsh".to_string(),
         state: EnvironmentState::Online,
     }]);
-    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        environment_scope("history.read"),
+    ]));
     state.set_r7_mcp_server(PathBuf::from(env!("CARGO_BIN_EXE_harnessport-mcp-echo")));
     state.enable_r7_fixture_approvals();
     state.recover_r7_tasks().expect("recover");
@@ -1016,7 +1060,7 @@ async fn r7_mcp_grant_expiry_blocks_call_and_schema_is_enforced() {
 #[tokio::test]
 async fn r7_recovery_skips_live_owner_and_recovers_dead_owner_after_reopen() {
     let dir = TempDir::new();
-    let (address, token, _) = start_with(
+    let (address, token, _registry, server) = start_custom_env_handle(
         &dir.0,
         GrantStore::from(vec![
             environment_scope("session.read"),
@@ -1024,6 +1068,10 @@ async fn r7_recovery_skips_live_owner_and_recovers_dead_owner_after_reopen() {
             scope("task.read"),
         ]),
         true,
+        false,
+        None,
+        None,
+        &[],
     )
     .await;
     let task_body = format!(
@@ -1053,7 +1101,10 @@ async fn r7_recovery_skips_live_owner_and_recovers_dead_owner_after_reopen() {
         )
         .expect("owner");
     drop(connection);
-    // Новый Core-процесс на том же состоянии (реальный повторный open).
+    // Закрываем первый Core-процесс: OS-lock освобождается, затем новый
+    // Core открывает то же состояние (реальный повторный open).
+    server.abort();
+    let _ = server.await;
     let reopened = CoreState::new(&dir.0).expect("reopen");
     let recovered = reopened.recover_r7_tasks().expect("recover");
     assert_eq!(recovered, 1);
@@ -1264,6 +1315,51 @@ async fn r7_duplicate_without_task_read_does_not_replay_stored_result() {
         second.starts_with("HTTP/1.1 403"),
         "повтор без task.read не должен отдавать сохранённый результат: {second}"
     );
+}
+
+#[tokio::test]
+async fn r7_discovery_surfaces_bounded_partial_with_explicit_reason() {
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let binding = WatchBinding {
+        manifest: manifest_with_env(
+            &dir.0,
+            true,
+            false,
+            None,
+            None,
+            &[
+                ("R7_FIXTURE_LIST_TRUNCATED", "1"),
+                ("R7_FIXTURE_LIST_REASON", "max_scan_bytes"),
+            ],
+        ),
+        environment_id: EnvironmentId::new("env-r7").expect("env"),
+        installation_id: "r7-install".to_string(),
+        engine_id: "r7-fixture".to_string(),
+    };
+    state.set_watch_binding(Some(binding.clone()));
+    state.set_r7_bindings(vec![binding]);
+    state.set_r7_environments(vec![EnvironmentDescriptor {
+        id: EnvironmentId::new("env-r7").expect("env"),
+        host_os: HostOs::Linux,
+        kind: EnvironmentKind::WslDistro,
+        locator: "fixture://r7".to_string(),
+        state: EnvironmentState::Online,
+    }]);
+    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.discover_r7().await.expect("discovery");
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let address = serve(state.clone()).await;
+    let engines = request(address, &get("/v1/engines", &token)).await;
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let json: serde_json::Value = serde_json::from_str(body(&engines)).expect("json");
+    let engine = &json["items"][0];
+    assert_eq!(engine["sessions"].as_array().expect("sessions").len(), 1);
+    assert_eq!(engine["truncated"], true);
+    assert_eq!(engine["reason"], "max_scan_bytes");
 }
 
 #[tokio::test]
@@ -1625,7 +1721,10 @@ async fn r7_discovery_revoke_during_list_persists_nothing() {
     let dir = TempDir::new();
     let state = discover_state(
         &dir.0,
-        GrantStore::from(vec![environment_scope("session.read")]),
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            environment_scope("history.read"),
+        ]),
         800,
     );
     let token = std::fs::read_to_string(dir.0.join("api-token"))
@@ -1677,7 +1776,9 @@ async fn r7_history_snapshot_blocks_delayed_result_after_revoke() {
     }]);
     state.set_r7_grants(GrantStore::from(vec![
         environment_scope("session.read"),
+        environment_scope("history.read"),
         scope("session.read"),
+        scope("history.read"),
     ]));
     state.discover_r7().await.expect("discovery");
     let token = std::fs::read_to_string(dir.0.join("api-token"))
@@ -1762,7 +1863,10 @@ async fn r7_discovery_two_installations_in_one_environment_are_distinct() {
             installation_binding(&dir.0, "inst-b", "ses-b", 0),
         ],
     );
-    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        environment_scope("history.read"),
+    ]));
     state.discover_r7().await.expect("discovery");
     let token = std::fs::read_to_string(dir.0.join("api-token"))
         .expect("token")
@@ -1812,7 +1916,10 @@ async fn r7_discovery_replaced_binding_is_rejected_without_publication() {
     let state = CoreState::new(&dir.0).expect("state");
     let original = installation_binding(&dir.0, "inst-a", "ses-a", 900);
     discovery_env(&state, vec![original]);
-    state.set_r7_grants(GrantStore::from(vec![environment_scope("session.read")]));
+    state.set_r7_grants(GrantStore::from(vec![
+        environment_scope("session.read"),
+        environment_scope("history.read"),
+    ]));
     let token = std::fs::read_to_string(dir.0.join("api-token"))
         .expect("token")
         .trim()
@@ -1832,4 +1939,397 @@ async fn r7_discovery_replaced_binding_is_rejected_without_publication() {
         "{error:?}"
     );
     assert_no_unauthorized_discovery(&control, address, &token, "replaced-binding").await;
+}
+
+#[tokio::test]
+async fn r7_history_requires_explicit_history_read_not_broad_session_read() {
+    let dir = TempDir::new();
+    let (address, token) = start(
+        &dir.0,
+        GrantStore::from(vec![
+            environment_scope("session.read"),
+            scope("session.read"),
+        ]),
+    )
+    .await;
+    let body_json = format!(
+        r#"{{"session_ref":{}}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let response = post(address, "/v1/sessions/history", &token, &body_json).await;
+    assert!(
+        response.starts_with("HTTP/1.1 403"),
+        "history без history.read обязан быть 403: {response}"
+    );
+    assert!(
+        body(&response).contains("history.read"),
+        "отказ должен объяснять требуемый grant history.read: {response}"
+    );
+    assert!(
+        !body(&response).contains("fixture answer")
+            && !body(&response).contains("fixture question"),
+        "история не должна утекать при отказе: {response}"
+    );
+}
+
+#[tokio::test]
+async fn r7_post_dispatch_failure_is_not_failed_and_duplicate_is_idempotent() {
+    for (mode, expected) in [("disconnect", "disconnected"), ("malformed", "unknown")] {
+        let dir = TempDir::new();
+        let counter = dir.0.join(format!("send-counter-{mode}"));
+        let (address, token, _) = start_custom_env(
+            &dir.0,
+            GrantStore::from(vec![
+                environment_scope("session.read"),
+                scope("session.send"),
+                scope("task.read"),
+            ]),
+            true,
+            false,
+            Some(&counter),
+            None,
+            &[("R7_FIXTURE_SEND_MODE", mode)],
+        )
+        .await;
+        let task_body = format!(
+            r#"{{"session_ref":{},"request_id":"req-post-{mode}","text":"post-dispatch ambiguity"}}"#,
+            serde_json::to_string(&session()).expect("json")
+        );
+        let first = post(address, "/v1/tasks", &token, &task_body).await;
+        assert!(
+            first.starts_with("HTTP/1.1 202") || first.starts_with("HTTP/1.1 502"),
+            "mode={mode}: {first}"
+        );
+        let value: serde_json::Value = serde_json::from_str(body(&first)).expect("json");
+        assert_eq!(
+            value["state"], expected,
+            "mode={mode}: после фактической отправки нельзя объявлять failed: {first}"
+        );
+        let task_id = value["task"]["task_id"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let trace = std::fs::read_to_string(&counter).expect("counter");
+        assert_eq!(
+            trace.lines().filter(|line| *line == "send").count(),
+            1,
+            "mode={mode}: fixture send должен выполниться ровно один раз"
+        );
+
+        let duplicate = post(address, "/v1/tasks", &token, &task_body).await;
+        assert!(
+            duplicate.starts_with("HTTP/1.1 200"),
+            "mode={mode}: повтор обязан вернуть durable запись: {duplicate}"
+        );
+        let duplicate_value: serde_json::Value =
+            serde_json::from_str(body(&duplicate)).expect("json");
+        assert_eq!(duplicate_value["task"]["task_id"], task_id, "mode={mode}");
+        assert_eq!(duplicate_value["state"], expected, "mode={mode}");
+        let trace_after = std::fs::read_to_string(&counter).expect("counter");
+        assert_eq!(
+            trace_after.lines().filter(|line| *line == "send").count(),
+            1,
+            "mode={mode}: duplicate не должен повторять send"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_nested_ipc_responses_become_typed_unavailable_not_crash() {
+    for mode in ["malformed", "nested"] {
+        let dir = TempDir::new();
+        let (address, token, _) = start_custom_env(
+            &dir.0,
+            GrantStore::from(vec![environment_scope("session.read"), scope("task.read")]),
+            true,
+            false,
+            None,
+            None,
+            &[("R7_FIXTURE_DETECT_MODE", mode)],
+        )
+        .await;
+        let engines = request(address, &get("/v1/engines", &token)).await;
+        assert!(
+            engines.starts_with("HTTP/1.1 200"),
+            "mode={mode}: {engines}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(body(&engines)).expect("engines json");
+        let items = parsed["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "mode={mode}: {parsed}");
+        assert_eq!(items[0]["status"], "unavailable", "mode={mode}: {parsed}");
+        assert_eq!(
+            items[0]["error"]["code"], "ENGINE_ERROR",
+            "mode={mode}: ошибка парсинга должна быть typed: {parsed}"
+        );
+        assert_eq!(
+            items[0]["sessions"].as_array().map(Vec::len),
+            Some(0),
+            "mode={mode}: частичных сессий быть не должно: {parsed}"
+        );
+        assert!(
+            !body(&engines).contains("recursion") && !body(&engines).contains("broken-json"),
+            "mode={mode}: сырой парсер/пейлоад не утекает: {engines}"
+        );
+        // Core продолжает обслуживать API после битого IPC-ответа адаптера.
+        let health = request(address, &get("/v1/health", &token)).await;
+        assert!(health.starts_with("HTTP/1.1 200"), "mode={mode}: {health}");
+        assert!(health.contains("ok"), "mode={mode}: {health}");
+    }
+}
+
+#[tokio::test]
+async fn r7_dropped_http_client_does_not_leave_task_working() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("send-counter");
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+        scope("task.cancel"),
+    ]);
+    let (address, token, _) = start_custom_env(
+        &dir.0,
+        grants,
+        true,
+        false,
+        Some(&counter),
+        None,
+        &[("R7_FIXTURE_DELAY_MS", "700")],
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-client-drop","text":"must finish once"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let raw = format!(
+        "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{task_body}",
+        task_body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    // Даём Core durable claim и начало fixture send, затем обрываем HTTP.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    drop(stream);
+    // Ждём дольше задержки fixture; handler не должен навечно оставить working.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+
+    let listed = request(address, &get("/v1/tasks", &token)).await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let json: serde_json::Value = serde_json::from_str(body(&listed)).expect("json");
+    let task = json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["task"]["request_id"] == "req-client-drop")
+        .expect("task after dropped client");
+    let state = task["state"].as_str().expect("state");
+    assert!(
+        ["completed", "unknown", "disconnected", "failed"].contains(&state),
+        "задача не должна остаться working после обрыва клиента: {task}"
+    );
+    assert_ne!(
+        state, "failed",
+        "fixture send был принят: нельзя объявлять failed"
+    );
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        1,
+        "send должен быть выполнен ровно один раз"
+    );
+}
+
+#[tokio::test]
+async fn r7_stalled_send_transport_finishes_unknown_not_working() {
+    let dir = TempDir::new();
+    let counter = dir.0.join("stall-counter");
+    let grants = GrantStore::from(vec![
+        environment_scope("session.read"),
+        scope("session.send"),
+        scope("task.read"),
+        scope("task.cancel"),
+    ]);
+    // Fixture принимает send и зависает дольше bounded adapter call timeout:
+    // задача обязана получить unknown по deadline, а не остаться working.
+    let (address, token, _) = start_custom_env(
+        &dir.0,
+        grants,
+        true,
+        false,
+        Some(&counter),
+        None,
+        &[("R7_FIXTURE_DELAY_MS", "20000")],
+    )
+    .await;
+    let task_body = format!(
+        r#"{{"session_ref":{},"request_id":"req-stalled","text":"stall"}}"#,
+        serde_json::to_string(&session()).expect("json")
+    );
+    let started = std::time::Instant::now();
+    let raw = format!(
+        "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{task_body}",
+        task_body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    // Не ждём HTTP-ответ дольше 8с: транспорт обязан завершиться по своему
+    // bounded deadline (10с), а задача — получить unknown, не working.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut task_state = String::new();
+    for _ in 0..40 {
+        let listed = request(address, &get("/v1/tasks", &token)).await;
+        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+        let json: serde_json::Value = serde_json::from_str(body(&listed)).expect("json");
+        if let Some(task) = json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["task"]["request_id"] == "req-stalled")
+        {
+            task_state = task["state"].as_str().unwrap_or("").to_string();
+            if task_state != "working" && task_state != "accepted" {
+                break;
+            }
+        }
+        if started.elapsed() > Duration::from_secs(13) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(
+        ["unknown", "disconnected"].contains(&task_state.as_str()),
+        "зависший send после dispatch должен стать unknown/disconnected, не working/failed: {task_state:?} elapsed={:?}",
+        started.elapsed()
+    );
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(sends.lines().count(), 1, "ровно один send");
+    // Повтор с тем же request_id не отправляет prompt повторно.
+    let raw_repeat = format!(
+        "POST /v1/tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{task_body}",
+        task_body.len()
+    );
+    let repeat = request(address, &raw_repeat).await;
+    assert!(
+        repeat.starts_with("HTTP/1.1 200"),
+        "repeat response: {repeat}"
+    );
+    let sends = std::fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(
+        sends.lines().count(),
+        1,
+        "повтор не должен делать второй send"
+    );
+}
+
+#[tokio::test]
+async fn r7_remote_mcp_provisioning_rejected_before_any_side_effect() {
+    use harnessport_core::remote::{
+        R8bConfig, ReconnectFile, RemoteAdapterBinding, RemoteHostConfig,
+    };
+    let dir = TempDir::new();
+    let state = CoreState::new(&dir.0).expect("state");
+    let remote_env = EnvironmentId::new("env-remote").expect("env");
+    let remote_session = SessionRef {
+        installation: EngineInstallationRef {
+            environment_id: remote_env.clone(),
+            engine_id: "remote-engine".to_string(),
+            installation_id: "remote-install".to_string(),
+        },
+        native_session_id: "native-1".to_string(),
+        project_id: None,
+    };
+    let watch_binding = WatchBinding {
+        manifest: PathBuf::from("r8b://prod/adapter-1"),
+        environment_id: remote_env.clone(),
+        installation_id: "remote-install".to_string(),
+        engine_id: "remote-engine".to_string(),
+    };
+    let host = RemoteHostConfig {
+        id: "prod".to_string(),
+        environment_id: remote_env.clone(),
+        host_os: HostOs::Linux,
+        ssh_program: PathBuf::from("/nonexistent/ssh"),
+        ssh_config: None,
+        known_hosts: PathBuf::from("/nonexistent/known_hosts"),
+        host_key_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        hostname: "host.example".to_string(),
+        port: 22,
+        user: "deploy".to_string(),
+        identity_file: PathBuf::from("/nonexistent/id"),
+        remote_connector: "/opt/harnessport/connector".to_string(),
+        remote_config: "/etc/harnessport/remote.json".to_string(),
+        expected_connector_id: "connector-1".to_string(),
+        auto_connect: false,
+        reconnect: ReconnectFile {
+            enabled: false,
+            max_attempts: 0,
+            base_ms: 1,
+            max_ms: 1,
+        },
+        connect_timeout_ms: 1000,
+    };
+    let config = R8bConfig {
+        generation: 1,
+        hosts: vec![host],
+        bindings: vec![RemoteAdapterBinding {
+            host_id: "prod".to_string(),
+            adapter_id: "adapter-1".to_string(),
+            installation_id: "remote-install".to_string(),
+            engine_id: "remote-engine".to_string(),
+            environment_id: remote_env.clone(),
+            watch_binding: watch_binding.clone(),
+        }],
+        grants: GrantStore::from(vec![Grant {
+            id: "r8b-tool-provide".to_string(),
+            permission: "tool.provide".to_string(),
+            scope: GrantScope {
+                environment_id: remote_env.clone(),
+                installation_id: Some("remote-install".to_string()),
+                engine_id: Some("remote-engine".to_string()),
+                session_ref: Some(remote_session.clone()),
+                task_id: None,
+            },
+            expires_at: SystemTime::now() + Duration::from_secs(120),
+        }]),
+        container_grants: Vec::new(),
+    };
+    state.set_r8b_config(config).expect("r8b config");
+    // Даже с настроенным MCP executable remote scope обязан быть отклонён до
+    // discovery/spawn/резервирования слота. Путь заведомо не существует: любая
+    // попытка spawn дала бы ENGINE_ERROR 502, а не REMOTE_UNSUPPORTED 501.
+    state.set_r7_mcp_server(PathBuf::from("/nonexistent/should-never-spawn-mcp"));
+    state.set_r7_bindings(vec![watch_binding]);
+    let token = std::fs::read_to_string(dir.0.join("api-token"))
+        .expect("token")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let request_body = format!(
+        r#"{{"session_ref":{},"tool_id":"echo","ttl_ms":60000}}"#,
+        serde_json::to_string(&remote_session).expect("json")
+    );
+    let response = post(address, "/v1/mcp/provisions", &token, &request_body).await;
+    assert!(
+        response.starts_with("HTTP/1.1 501"),
+        "remote MCP scope обязан вернуть REMOTE_UNSUPPORTED без spawn: {response}"
+    );
+    assert!(
+        response.contains("REMOTE_UNSUPPORTED"),
+        "ожидался typed RemoteUnsupported: {response}"
+    );
+    let listed = request(address, &get("/v1/mcp/provisions", &token)).await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    let listed: serde_json::Value = serde_json::from_str(body(&listed)).expect("json");
+    assert_eq!(
+        listed["items"].as_array().expect("items").len(),
+        0,
+        "отклонённый remote provision не должен оставлять handle: {listed}"
+    );
 }

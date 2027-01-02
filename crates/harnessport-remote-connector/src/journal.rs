@@ -268,11 +268,15 @@ impl Journal {
                     entry.error = None;
                 }
                 Err(error) => {
-                    entry.state = "failed".to_string();
+                    // Claim был записан до вызова адаптера: ошибка после этой
+                    // границы не доказывает, что side effect не произошёл.
+                    // Поэтому durable состояние — unknown (не failed), а
+                    // повтор вернёт outcome_unknown без повторной отправки.
+                    entry.state = "unknown".to_string();
                     entry.response = None;
                     entry.error = Some(PortError::new(
                         error.code,
-                        "remote adapter dispatch завершился ошибкой",
+                        "исход remote adapter dispatch не подтверждён",
                     ));
                 }
             }

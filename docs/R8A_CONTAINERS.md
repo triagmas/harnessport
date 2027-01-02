@@ -4,7 +4,10 @@ Status: **PR #22 merged in master 2026-12-30 (squash `cd2cb332`, PR HEAD
 `5478762`) as limited fixture/source acceptance: T1 environment provisioned on
 F:; T2 limited test-mode foundation; T3/T5 fixture-side implementation and T4
 packaging recipe completed; native gate BLOCKED / NOT VERIFIED; Issue #18 OPEN;
-R8b plan PROPOSED (Issue #23) and R8b/R9 not started**. T1 created the isolated
+R8b was delivered separately (PR #24, merged 2026-12-31 in limited
+fixture/source scope); R9 merged separately in limited scope as PR #30
+(browser/visual acceptance NOT VERIFIED); current unmerged Issue #31 branch
+`impl/core-hardening` adds fixture-tested Core hardening only**. T1 created the isolated
 disposable WSL2 distro `r8a-runtime` on F: with Ubuntu 24.04 packages
 (Docker 29.1.3, compose 2.40.3; Podman 4.9.3 is installed only as a **candidate
 for testing, not a certified or supported runtime**); apt-started services were

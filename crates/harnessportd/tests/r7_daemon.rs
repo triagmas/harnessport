@@ -104,6 +104,9 @@ fn start_daemon_in(dir: PathBuf, delay_send: bool) -> Option<Daemon> {
         "grants": [
             {"id":"g-read-env","permission":"session.read","expires_at_unix_ms":expires,
              "scope":{"environment_id":"env-r7"}},
+            {"id":"g-history","permission":"history.read","expires_at_unix_ms":expires,
+             "scope":{"environment_id":"env-r7","installation_id":"r7-install","engine_id":"r7-fixture",
+               "session_ref":{"installation":{"environment_id":"env-r7","engine_id":"r7-fixture","installation_id":"r7-install"},"native_session_id":"ses_r7","project_id":"proj-r7"}}},
             {"id":"g-send","permission":"session.send","expires_at_unix_ms":expires,
              "scope":{"environment_id":"env-r7","installation_id":"r7-install","engine_id":"r7-fixture",
                "session_ref":{"installation":{"environment_id":"env-r7","engine_id":"r7-fixture","installation_id":"r7-install"},"native_session_id":"ses_r7","project_id":"proj-r7"}}},
@@ -120,6 +123,10 @@ fn start_daemon_in(dir: PathBuf, delay_send: bool) -> Option<Daemon> {
     });
     let config_path = dir.join("r7.json");
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).expect("config");
+    launch_daemon(dir, &config_path)
+}
+
+fn launch_daemon(dir: PathBuf, config_path: &Path) -> Option<Daemon> {
     let state = dir.join("state");
     let mut command = Command::new(env!("CARGO_BIN_EXE_harnessportd"));
     let mut child = command
@@ -289,5 +296,154 @@ fn shipped_daemon_restart_recovers_interrupted_task() {
     assert!(
         body(&tasks).contains("\"disconnected\""),
         "restart должен восстановить interrupted task: {tasks}"
+    );
+}
+
+#[test]
+fn shipped_pi_manifest_discovery_isolates_unavailable_binding() {
+    let dir = temp_dir();
+    let sessions = dir.join("pi-sessions");
+    let project = sessions.join("proj");
+    std::fs::create_dir_all(&project).expect("pi project");
+    let header = serde_json::json!({
+        "type": "session", "version": 3, "id": "pi-ses-1",
+        "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/work/pi"
+    });
+    let user = serde_json::json!({
+        "type": "message", "id": "u1", "parentId": null,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": "shipped pi question"}]}
+    });
+    let assistant = serde_json::json!({
+        "type": "message", "id": "a1", "parentId": "u1",
+        "timestamp": "2026-01-01T00:00:01.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "shipped pi answer"}]}
+    });
+    std::fs::write(
+        project.join("pi-ses-1.jsonl"),
+        format!("{header}\n{user}\n{assistant}\n"),
+    )
+    .expect("pi session");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../");
+    let manifest = std::fs::canonicalize(root.join("adapters/pi/manifest.json")).expect("manifest");
+    let sdk = std::fs::canonicalize(root.join("adapters/pi/test/sdk-fixture.mjs")).expect("sdk");
+    let missing_sdk = dir.join("missing-sdk.mjs");
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let config = serde_json::json!({
+        "bindings": [
+            {
+                "manifest": manifest.display().to_string(),
+                "environment_id": "env-pi",
+                "installation_id": "pi-good",
+                "engine_id": "pi",
+                "env": {
+                    "HARNESSPORT_PI_SESSIONS": sessions.display().to_string(),
+                    "HARNESSPORT_PI_SDK": sdk.display().to_string()
+                }
+            },
+            {
+                "manifest": manifest.display().to_string(),
+                "environment_id": "env-pi",
+                "installation_id": "pi-bad",
+                "engine_id": "pi",
+                "env": {
+                    "HARNESSPORT_PI_SESSIONS": dir.join("missing-sessions").display().to_string(),
+                    "HARNESSPORT_PI_SDK": missing_sdk.display().to_string()
+                }
+            }
+        ],
+        "environments": [{
+            "id": "env-pi", "host_os": "linux", "kind": "wsl_distro",
+            "locator": "fixture://pi", "state": "online"
+        }],
+        "grants": [
+            {"id": "g-pi-read", "permission": "session.read", "expires_at_unix_ms": expires,
+             "scope": {"environment_id": "env-pi"}},
+            {"id": "g-pi-history", "permission": "history.read", "expires_at_unix_ms": expires,
+             "scope": {"environment_id": "env-pi"}}
+        ]
+    });
+    let config_path = dir.join("r7-pi.json");
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).expect("config");
+    let daemon = launch_daemon(dir, &config_path).expect("daemon must start with shipped manifest");
+
+    let engines = request(&daemon, "GET", "/v1/engines", "");
+    assert!(engines.starts_with("HTTP/1.1 200"), "{engines}");
+    let engine_json: serde_json::Value =
+        serde_json::from_str(body(&engines)).expect("engines json");
+    let items = engine_json["items"].as_array().expect("items");
+    let good = items
+        .iter()
+        .find(|item| item["installation_id"] == "pi-good")
+        .expect("good engine");
+    assert_eq!(good["status"], "available", "{good}");
+    assert_eq!(
+        good["sessions"][0]["native_session_id"], "pi-ses-1",
+        "{good}"
+    );
+    assert_eq!(
+        good["sessions"][0]["installation"]["installation_id"], "pi-good",
+        "установка должна приходить из operator binding, а не догадываться адаптером: {good}"
+    );
+    let bad = items
+        .iter()
+        .find(|item| item["installation_id"] == "pi-bad")
+        .expect("bad engine status must stay visible");
+    assert_eq!(bad["status"], "unavailable", "{bad}");
+    assert_eq!(bad["error"]["code"], "UNSUPPORTED", "{bad}");
+    assert_eq!(bad["sessions"], serde_json::json!([]), "{bad}");
+
+    let sessions_response = request(&daemon, "GET", "/v1/sessions?environment_id=env-pi", "");
+    assert!(
+        sessions_response.starts_with("HTTP/1.1 200"),
+        "{sessions_response}"
+    );
+    assert!(
+        body(&sessions_response).contains("pi-ses-1"),
+        "valid binding sessions must be visible: {sessions_response}"
+    );
+    assert!(
+        !body(&sessions_response).contains("pi-bad"),
+        "unavailable binding must not publish sessions: {sessions_response}"
+    );
+
+    let good_ref = serde_json::json!({
+        "installation": {"environment_id": "env-pi", "engine_id": "pi", "installation_id": "pi-good"},
+        "native_session_id": "pi-ses-1",
+        "project_id": "/work/pi"
+    });
+    let history = request(
+        &daemon,
+        "POST",
+        "/v1/sessions/history",
+        &serde_json::json!({"session_ref": good_ref}).to_string(),
+    );
+    assert!(history.starts_with("HTTP/1.1 200"), "{history}");
+    assert!(body(&history).contains("shipped pi answer"), "{history}");
+    let wrong_install = serde_json::json!({
+        "session_ref": {
+            "installation": {"environment_id": "env-pi", "engine_id": "pi", "installation_id": "pi-other"},
+            "native_session_id": "pi-ses-1",
+            "project_id": "/work/pi"
+        }
+    });
+    let denied = request(
+        &daemon,
+        "POST",
+        "/v1/sessions/history",
+        &wrong_install.to_string(),
+    );
+    assert!(
+        denied.starts_with("HTTP/1.1 501") || denied.starts_with("HTTP/1.1 403"),
+        "чужая установка должна быть отклонена до адаптера: {denied}"
+    );
+    assert!(
+        body(&denied).contains("operator binding"),
+        "должен быть типизированный отказ без запуска чужой установки: {denied}"
     );
 }

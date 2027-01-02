@@ -7,7 +7,10 @@ Status: **PR #24 merged 2026-12-31** (squash
 `f89234ae4f71acab9af00f1daa000ec77da833a6`. This matrix separates hermetic
 fixture evidence from native/remote claims. **Fixture PASS is not production
 certification** and does not close the R8a runtime gate (Issue #18 OPEN).
-R9/UI was not part of R8b; it is a separate Issue #27 PR on review, not merged.
+R9/UI was not part of R8b; it merged separately as PR #30 in limited scope
+(browser/visual acceptance **NOT VERIFIED**). The current unmerged
+`impl/core-hardening` branch (Issue #31) adds fixture-tested hardening only;
+no new real SSH/runtime or Windows/macOS evidence.
 
 Legend:
 

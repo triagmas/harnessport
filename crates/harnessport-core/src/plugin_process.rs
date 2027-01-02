@@ -12,7 +12,7 @@ use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::identity::{EnvironmentId, SessionRef};
 use harnessport_protocol::ipc::{PluginKind, PluginManifest, RequestScope, SDK_API_VERSION};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -76,6 +76,8 @@ pub struct ProcessAdapter {
     /// Постоянный журнал (SQLite): переживает перезапуск всего Core.
     durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
     attachments: HashMap<String, AttachmentBinding>,
+    /// Installation identity operator-binding, передаётся в scoped detect/list.
+    installation_id: Option<String>,
 }
 
 /// Core-owned R6 observe attachment: точная сессия, режим и дедлайн grant-а.
@@ -109,7 +111,7 @@ impl ProcessAdapter {
         ledger: Arc<AsyncMutex<RequestLedger>>,
         durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger, Some(durable)).await
+        Self::start_resolved(manifest, None, ledger, Some(durable), BTreeMap::new()).await
     }
 
     /// Память-только: без durable-брони. Только для тестов/read-only адаптеров.
@@ -121,7 +123,7 @@ impl ProcessAdapter {
         manifest: PluginManifest,
         ledger: Arc<AsyncMutex<RequestLedger>>,
     ) -> Result<Self, PortError> {
-        Self::start_resolved(manifest, None, ledger, None).await
+        Self::start_resolved(manifest, None, ledger, None, BTreeMap::new()).await
     }
 
     /// Запускает адаптер из файла манифеста.
@@ -133,6 +135,16 @@ impl ProcessAdapter {
         ledger: Arc<AsyncMutex<RequestLedger>>,
         durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
     ) -> Result<Self, PortError> {
+        Self::from_manifest_path_with_env(path, ledger, durable, BTreeMap::new()).await
+    }
+
+    /// Запуск из манифеста с операторским allowlisted env.
+    pub async fn from_manifest_path_with_env(
+        path: &Path,
+        ledger: Arc<AsyncMutex<RequestLedger>>,
+        durable: Arc<std::sync::Mutex<crate::registry::Registry>>,
+        env: BTreeMap<String, String>,
+    ) -> Result<Self, PortError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         let manifest: PluginManifest = serde_json::from_str(&text)
@@ -140,7 +152,7 @@ impl ProcessAdapter {
         // Абсолютный каталог манифеста: относительный путь манифеста иначе
         // разрешался бы дважды — от cwd и от своей родительской папки.
         let base = Some(resolve_manifest_base(path));
-        Self::start_resolved(manifest, base, ledger, Some(durable)).await
+        Self::start_resolved(manifest, base, ledger, Some(durable), env).await
     }
 
     /// Память-только вариант `from_manifest_path` (тесты/read-only).
@@ -153,7 +165,14 @@ impl ProcessAdapter {
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         let manifest: PluginManifest = serde_json::from_str(&text)
             .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
-        Self::start_resolved(manifest, Some(resolve_manifest_base(path)), ledger, None).await
+        Self::start_resolved(
+            manifest,
+            Some(resolve_manifest_base(path)),
+            ledger,
+            None,
+            BTreeMap::new(),
+        )
+        .await
     }
 
     async fn start_resolved(
@@ -161,6 +180,7 @@ impl ProcessAdapter {
         base: Option<std::path::PathBuf>,
         ledger: Arc<AsyncMutex<RequestLedger>>,
         durable: Option<Arc<std::sync::Mutex<crate::registry::Registry>>>,
+        env: BTreeMap<String, String>,
     ) -> Result<Self, PortError> {
         manifest.validate()?;
         // ProcessAdapter обслуживает только EngineAdapter: RuntimeProvider с
@@ -183,7 +203,7 @@ impl ProcessAdapter {
                 entry[0] = base.join(&program).display().to_string();
             }
         }
-        let mut process = PluginProcess::spawn_in(&entry, base.as_deref()).await?;
+        let mut process = PluginProcess::spawn_in_with_env(&entry, base.as_deref(), &env).await?;
         let init = process
             .call(
                 "initialize",
@@ -213,6 +233,7 @@ impl ProcessAdapter {
             ledger,
             durable,
             attachments: HashMap::new(),
+            installation_id: None,
         })
     }
 
@@ -261,7 +282,14 @@ impl ProcessAdapter {
             ledger,
             durable,
             attachments: HashMap::new(),
+            installation_id: None,
         })
+    }
+
+    /// Задаёт installation identity, которая уходит в scoped detect/list.
+    pub fn with_installation_id(mut self, installation_id: impl Into<String>) -> Self {
+        self.installation_id = Some(installation_id.into());
+        self
     }
 
     /// Задаёт возможности и выданные разрешения адаптера.
@@ -677,7 +705,7 @@ impl PluginPort for ProcessAdapter {
     ) -> Result<Vec<Capability>, PortError> {
         let scope = RequestScope {
             environment_id: environment_id.clone(),
-            installation_id: None,
+            installation_id: self.installation_id.clone(),
             session_ref: None,
             task_id: None,
             request_id: None,
@@ -715,7 +743,7 @@ impl PluginPort for ProcessAdapter {
             serde_json::json!({ "environmentId": environment_id.to_string() }),
             Some(RequestScope {
                 environment_id: environment_id.clone(),
-                installation_id: None,
+                installation_id: self.installation_id.clone(),
                 session_ref: None,
                 task_id: None,
                 request_id: None,
@@ -751,10 +779,10 @@ impl PluginPort for ProcessAdapter {
         };
         if !self
             .grants
-            .allows("session.read", &scope, std::time::SystemTime::now())
+            .allows("history.read", &scope, std::time::SystemTime::now())
         {
             return Err(PortError::permission_required(
-                "нет grant session.read для этой сессии",
+                "нет grant history.read для этой сессии",
             ));
         }
         let request_scope = RequestScope::for_session(&session);

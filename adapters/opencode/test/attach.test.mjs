@@ -107,6 +107,45 @@ test('OpenCode attach cursor, closed drain, oversized frame gap, attach limit', 
   await new Promise(resolve => server.close(resolve))
 })
 
+test('OpenCode attach idle timer сбрасывается на активных событиях и истекает только при бездействии', async () => {
+  let requests = 0
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/api/event')) { res.statusCode = 404; res.end('{}'); return }
+    requests += 1
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    if (requests > 1) return
+    for (let i = 1; i <= 6; i += 1) {
+      const id = `evt_active_${i}`
+      setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return
+        sse(res, event(id, 'session.text.delta', { assistantMessageID: 'm', ordinal: i, delta: `d${i}` }, i), id)
+      }, i * 40)
+    }
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const adapter = createAdapter({
+    environmentId: ENV, installationId: INSTALL,
+    endpoint: `http://127.0.0.1:${server.address().port}`, cliPaths: [],
+    attachIdleTimeoutMs: 100, attachMaxLifetimeMs: 4000,
+  })
+  const a = await adapter.attachSession({ sessionRef: ref(), mode: 'observe' }, scope())
+  const seen = []
+  let gap = false
+  const deadline = Date.now() + 1500
+  while (seen.length < 6 && Date.now() < deadline) {
+    const batch = await adapter.nextAttachEvents({ attachmentId: a.attachment_id, maxEvents: 10 }, scope())
+    gap ||= batch.gap
+    for (const ev of batch.events) seen.push(ev.id)
+    if (batch.closed) break
+    await sleep(15)
+  }
+  assert.deepEqual(seen, ['evt_active_1', 'evt_active_2', 'evt_active_3', 'evt_active_4', 'evt_active_5', 'evt_active_6'])
+  assert.equal(requests, 1, 'активный SSE не должен переподключаться по idle timer')
+  assert.equal(gap, false, 'до истечения idle после последнего события gap не выставляется')
+  await adapter.detachAttachment({ attachmentId: a.attachment_id }, scope()).catch(() => {})
+  await new Promise(resolve => server.close(resolve))
+})
+
 test('OpenCode attach immediate EOF retry bound, non-SSE and 401 terminal status', async () => {
   let mode = 'empty'
   const server = createServer((req, res) => {

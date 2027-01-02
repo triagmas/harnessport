@@ -8,10 +8,7 @@ use harnessport_core::remote::{
     RemoteChannel, RemoteHostConfig, RemoteLauncher, RemoteSession, load_r8b_config,
 };
 use harnessport_protocol::errors::{ErrorCode, PortError};
-use harnessport_protocol::identity::{
-    EngineInstallationRef, EnvironmentDescriptor, EnvironmentId, EnvironmentKind, EnvironmentState,
-    HostOs, SessionRef,
-};
+use harnessport_protocol::identity::{EngineInstallationRef, EnvironmentId, HostOs, SessionRef};
 use harnessport_protocol::ipc::RequestScope;
 use harnessport_protocol::remote::{RemoteEvent, RemoteHandshake};
 use serde_json::{Value, json};
@@ -249,6 +246,8 @@ struct PeerState {
     dispatches: HashMap<String, Result<Value, PortError>>,
     adapter_engine: String,
     adapter_open_count: usize,
+    adapter_rpc_fail: Option<PortError>,
+    inventory_fail: Option<PortError>,
 }
 
 struct FakePeer {
@@ -275,6 +274,8 @@ impl FakePeer {
                 dispatches: HashMap::new(),
                 adapter_engine: ENGINE_ID.to_string(),
                 adapter_open_count: 0,
+                adapter_rpc_fail: None,
+                inventory_fail: None,
             }),
             closed_up_to: AtomicU64::new(0),
         })
@@ -308,6 +309,14 @@ impl FakePeer {
 
     fn set_dispatch_fail(&self, error: Option<PortError>) {
         self.state.lock().expect("peer").dispatch_fail = error;
+    }
+
+    fn set_adapter_rpc_fail(&self, error: Option<PortError>) {
+        self.state.lock().expect("peer").adapter_rpc_fail = error;
+    }
+
+    fn set_inventory_fail(&self, error: Option<PortError>) {
+        self.state.lock().expect("peer").inventory_fail = error;
     }
 
     fn close_current(&self) {
@@ -359,7 +368,10 @@ impl RemoteChannel for FakeChannel {
         let mut state = self.peer.state.lock().expect("peer");
         state.calls.push((method.to_string(), params.clone()));
         match method {
-            "runtime.inventory" => Ok(json!({"inventory": state.inventory.clone()})),
+            "runtime.inventory" => match &state.inventory_fail {
+                Some(error) => Err(error.clone()),
+                None => Ok(json!({"inventory": state.inventory.clone()})),
+            },
             "container.inspect" => Ok(json!({
                 "item": state.container.clone(),
                 "runtime": {"kind": state.runtime_kind.clone(), "daemon_id": state.daemon_id.clone()}
@@ -401,6 +413,9 @@ impl RemoteChannel for FakeChannel {
             }
             "adapter.close" => Ok(json!({})),
             "adapter.rpc" => {
+                if let Some(error) = &state.adapter_rpc_fail {
+                    return Err(error.clone());
+                }
                 let inner_method = params
                     .get("method")
                     .and_then(Value::as_str)
@@ -542,16 +557,6 @@ fn config_json(
     config
 }
 
-fn remote_environment() -> EnvironmentDescriptor {
-    EnvironmentDescriptor {
-        id: EnvironmentId::new(ENV).expect("env"),
-        host_os: HostOs::Linux,
-        kind: EnvironmentKind::RemoteHost,
-        locator: "ssh://host.example".to_string(),
-        state: EnvironmentState::Online,
-    }
-}
-
 async fn serve(state: CoreState, dir: &Path) -> (SocketAddr, String) {
     let router = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -578,8 +583,7 @@ async fn spawn_core(
     state
         .r8b_handle()
         .set_launcher(Arc::new(FakeLauncher { peer }));
-    state.set_r8b_config(config);
-    state.set_r7_environments(vec![remote_environment()]);
+    state.set_r8b_config(config).expect("set r8b config");
     let (address, token) = serve(state.clone(), dir).await;
     (state, address, token)
 }
@@ -1412,6 +1416,192 @@ async fn reconnect_stops_on_identity_mismatch() {
 }
 
 #[tokio::test]
+async fn reconnect_authentication_failure_stops_retry_budget() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let config = config_json(&dir.0, &base_grants(), &[], |_| {});
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    assert_eq!(peer.launches(), 1);
+    peer.set_launch_error(Some(PortError::new(
+        ErrorCode::NotAuthenticated,
+        "ssh authentication failed",
+    )));
+    peer.close_current();
+    let host = wait_for_host(address, &token, |host| host["state"] == "auth_failed").await;
+    assert_eq!(host["last_error"]["code"], "NOT_AUTHENTICATED");
+    assert_eq!(
+        peer.launches(),
+        2,
+        "auth failure не должен повторяться backoff-ом"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(peer.launches(), 2, "после auth_failed попыток больше нет");
+}
+
+#[tokio::test]
+async fn reconnect_timeout_exhausts_bounded_retry_budget() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    // timeout-и на launcher тоже ограничены max_attempts.
+    let config = config_json(&dir.0, &base_grants(), &[], |config| {
+        config["hosts"][0]["reconnect"] = json!({
+            "enabled": true, "max_attempts": 1, "base_ms": 10, "max_ms": 20
+        });
+    });
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    peer.set_launch_error(Some(PortError::new(
+        ErrorCode::Timeout,
+        "ssh transport истёк",
+    )));
+    peer.close_current();
+    let host = wait_for_host(address, &token, |host| host["state"] == "offline").await;
+    assert_eq!(host["attempt"], 1);
+    assert_eq!(host["last_error"]["code"], "TIMEOUT");
+    assert_eq!(peer.launches(), 2, "initial + одна timeout-попытка");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(peer.launches(), 2, "timeout-бюджет исчерпан честно");
+}
+
+#[tokio::test]
+async fn reconnect_transient_disconnected_retries_bounded() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let config = config_json(&dir.0, &base_grants(), &[], |_| {});
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    assert_eq!(peer.launches(), 1);
+
+    peer.set_launch_error(Some(PortError::new(
+        ErrorCode::Disconnected,
+        "ssh transport завершился до handshake",
+    )));
+    peer.close_current();
+    let host = wait_for_host(address, &token, |host| host["state"] == "offline").await;
+    assert_eq!(host["attempt"], 2);
+    assert_eq!(host["last_error"]["code"], "DISCONNECTED");
+    assert_eq!(
+        peer.launches(),
+        3,
+        "transient Disconnected is retried within max_attempts"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(peer.launches(), 3, "no retries after exhaustion");
+}
+
+#[tokio::test]
+async fn reconnect_hung_inventory_consumes_bounded_retry_budget() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let config = config_json(&dir.0, &base_grants(), &[], |_| {});
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    assert_eq!(peer.launches(), 1);
+
+    // Every reconnect succeeds at handshake/commit, then its immediate
+    // runtime.inventory times out. The attempt counter must still advance.
+    peer.set_inventory_fail(Some(PortError::new(
+        ErrorCode::Timeout,
+        "runtime.inventory истёк",
+    )));
+    peer.close_current();
+    let host = wait_for_host(address, &token, |host| host["state"] == "offline").await;
+    assert_eq!(host["attempt"], 2);
+    assert_eq!(host["last_error"]["code"], "TIMEOUT");
+    assert_eq!(
+        peer.launches(),
+        3,
+        "initial connect + max_attempts bounded reconnect"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(peer.launches(), 3, "no retries after budget exhaustion");
+}
+
+#[tokio::test]
+async fn adapter_engine_error_does_not_disconnect_ssh_host() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let config = config_json(&dir.0, &base_grants(), &[], |_| {});
+    let (state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    assert_eq!(peer.launches(), 1);
+
+    let mut transport = state
+        .r8b_handle()
+        .open_remote_adapter(HOST_ID, "adapter-1")
+        .await
+        .expect("open adapter");
+    transport
+        .call_scoped("initialize", json!({}), None)
+        .await
+        .expect("initialize");
+
+    peer.set_adapter_rpc_fail(Some(PortError::new(
+        ErrorCode::EngineError,
+        "adapter failure only",
+    )));
+    let failed = transport
+        .call_scoped("detect", json!({}), None)
+        .await
+        .expect_err("adapter application failure surfaces");
+    assert_eq!(failed.code, ErrorCode::EngineError);
+
+    let host = request(
+        address,
+        &get(&format!("/v1/remote-hosts/{HOST_ID}"), &token),
+    )
+    .await;
+    assert_status(&host, 200);
+    let host = json_body(&host)["host"].clone();
+    assert_eq!(host["state"], "online", "host must stay online: {host}");
+    assert_eq!(peer.launches(), 1, "adapter error must not reconnect SSH");
+
+    peer.set_adapter_rpc_fail(None);
+    let ok = transport
+        .call_scoped("listSessions", json!({}), None)
+        .await
+        .expect("subsequent adapter call still works");
+    assert_eq!(ok["sessions"][0]["native_session_id"], NATIVE_SESSION);
+    assert_eq!(peer.launches(), 1);
+}
+
+#[tokio::test]
 async fn no_config_or_rejected_ssh_config_spawns_nothing() {
     let dir = TempDir::new();
     let state = CoreState::new(&dir.0).expect("state");
@@ -1462,6 +1652,114 @@ async fn no_config_or_rejected_ssh_config_spawns_nothing() {
     let error = load_r8b_config(&path).expect_err("bad pin");
     assert_eq!(error.code, ErrorCode::IdentityMismatch);
     assert!(!marker.exists(), "SSH must not spawn for pin mismatch");
+}
+
+#[tokio::test]
+async fn engines_refresh_discovers_late_online_host_without_auto_connect() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let config = config_json(&dir.0, &base_grants(), &[], |_| {});
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+
+    let initial = request(address, &get("/v1/engines", &token)).await;
+    assert_status(&initial, 200);
+    assert!(
+        !body(&initial).contains(ENGINE_ID),
+        "remote engines must stay out of local list: {initial}"
+    );
+
+    let offline_refresh = post(address, "/v1/engines/refresh", &token, "{}").await;
+    assert_status(&offline_refresh, 200);
+    let offline = json_body(&offline_refresh);
+    assert_eq!(offline["refreshed"], true, "{offline}");
+    assert_eq!(offline["auto_connect"], false, "{offline}");
+    assert_eq!(
+        offline["remote_engines"]
+            .as_array()
+            .expect("remote engines")
+            .len(),
+        0,
+        "offline host must not be discovered or started: {offline}"
+    );
+    assert_eq!(peer.launches(), 0, "refresh must not auto-start SSH");
+    assert_eq!(
+        peer.adapter_open_count(),
+        0,
+        "refresh must not open adapter"
+    );
+
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    assert_eq!(peer.launches(), 1);
+
+    let online_refresh = post(address, "/v1/engines/refresh", &token, "{}").await;
+    assert_status(&online_refresh, 200);
+    let online = json_body(&online_refresh);
+    let remote = online["remote_engines"].as_array().expect("remote engines");
+    assert!(
+        remote.iter().any(|engine| {
+            engine["engine_id"] == ENGINE_ID
+                && engine["installation_id"] == INSTALLATION_ID
+                && engine["sessions"][0]["native_session_id"] == NATIVE_SESSION
+        }),
+        "late online host should appear on explicit refresh: {online}"
+    );
+    assert_eq!(peer.adapter_open_count(), 1);
+
+    let after = request(address, &get("/v1/engines", &token)).await;
+    assert_status(&after, 200);
+    assert!(
+        !body(&after).contains(ENGINE_ID),
+        "refresh must not leak remote engines into local list: {after}"
+    );
+}
+
+#[tokio::test]
+async fn engines_refresh_denies_missing_session_grant_before_adapter_side_effects() {
+    let dir = TempDir::new();
+    let peer = FakePeer::new();
+    let grants: Vec<Value> = base_grants()
+        .into_iter()
+        .filter(|grant| grant["permission"] != "session.read")
+        .collect();
+    let config = config_json(&dir.0, &grants, &[], |_| {});
+    let (_state, address, token) = spawn_core(&dir.0, &config, peer.clone()).await;
+    let connect = post(
+        address,
+        &format!("/v1/remote-hosts/{HOST_ID}/connect"),
+        &token,
+        "{}",
+    )
+    .await;
+    assert_status(&connect, 200);
+    let refresh = post(address, "/v1/engines/refresh", &token, "{}").await;
+    assert_status(&refresh, 403);
+    let refresh_body = json_body(&refresh);
+    assert_eq!(
+        refresh_body["code"], "PERMISSION_REQUIRED",
+        "{refresh_body}"
+    );
+    assert_eq!(
+        peer.adapter_open_count(),
+        0,
+        "denied refresh must not open adapter"
+    );
+    assert_eq!(
+        peer.method_count("adapter.rpc"),
+        0,
+        "denied refresh must not call adapter"
+    );
+    assert_eq!(
+        peer.launches(),
+        1,
+        "only the explicit connect may launch SSH"
+    );
 }
 
 #[tokio::test]

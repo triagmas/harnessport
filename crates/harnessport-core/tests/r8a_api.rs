@@ -192,6 +192,19 @@ async fn start_full(
     grants: Vec<RuntimeGrant>,
     mount_policy: MountPolicy,
 ) -> (CoreState, SocketAddr, String) {
+    let (state, address, token, server) =
+        start_full_with_server(dir, profile_list, executor, grants, mount_policy).await;
+    std::mem::forget(server);
+    (state, address, token)
+}
+
+async fn start_full_with_server(
+    dir: &std::path::Path,
+    profile_list: Vec<ExecutionProfile>,
+    executor: Arc<dyn ContainerExecutor>,
+    grants: Vec<RuntimeGrant>,
+    mount_policy: MountPolicy,
+) -> (CoreState, SocketAddr, String, tokio::task::JoinHandle<()>) {
     let state = CoreState::new(dir).expect("state");
     state.set_inventory(inventory());
     state.set_r8a_config(R8aConfig {
@@ -211,10 +224,10 @@ async fn start_full(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
     let router = build_router(state.clone());
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (state, address, token)
+    (state, address, token, server)
 }
 
 async fn request(address: SocketAddr, raw: &str) -> String {
@@ -453,8 +466,16 @@ async fn r8a_gated_executor_returns_approval_with_exact_plan() {
 async fn r8a_restart_marks_owned_sandbox_interrupted() {
     let dir = TempDir::new();
     let executor = Arc::new(FixtureExecutor::default());
-    let (state, address, token) =
-        start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor,
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
     let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-restart"}"#;
     let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
     let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
@@ -482,7 +503,9 @@ async fn r8a_restart_marks_owned_sandbox_interrupted() {
         state.r8a_snapshot().sandboxes[&id].state,
         SandboxState::Running
     );
-    let _ = state;
+    server.abort();
+    let _ = server.await;
+    drop(state);
     let restarted = CoreState::new(&dir.0).expect("reopen");
     let snapshot = restarted.r8a_snapshot();
     assert_eq!(snapshot.recovered, 1);
@@ -1110,6 +1133,71 @@ async fn create_planned(address: SocketAddr, token: &str, key: &str) -> (String,
         body["sandbox"]["id"].as_str().expect("id").to_string(),
         body["plan_digest"].as_str().expect("digest").to_string(),
     )
+}
+
+async fn create_stopped(address: SocketAddr, token: &str, key: &str) -> String {
+    let (id, digest) = create_planned(address, token, key).await;
+    let approve_create = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let created = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            token,
+            &approve_create,
+        ),
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+    let stop = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 200"), "{stop}");
+    let stop_digest =
+        serde_json::from_str::<serde_json::Value>(body(&stop)).expect("stop json")["plan_digest"]
+            .as_str()
+            .expect("stop digest")
+            .to_string();
+    let stop_approve =
+        format!(r#"{{"environment_id":"env-host","plan_digest":"{stop_digest}","action":"stop"}}"#);
+    let stopped = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            token,
+            &stop_approve,
+        ),
+    )
+    .await;
+    assert!(stopped.starts_with("HTTP/1.1 200"), "{stopped}");
+    id
+}
+
+fn rewrite_ownership_owner(dir: &std::path::Path, pid: u32, start: u64) {
+    let path = harnessport_core::r8a::ownership_path(dir);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("ownership")).expect("json");
+    let sandboxes = value["sandboxes"]
+        .as_object_mut()
+        .expect("sandboxes object");
+    assert!(!sandboxes.is_empty(), "ownership must contain sandboxes");
+    for sandbox in sandboxes.values_mut() {
+        sandbox["owner_pid"] = serde_json::json!(pid);
+        sandbox["owner_start"] = serde_json::json!(start);
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&value).expect("ownership json"),
+    )
+    .expect("write ownership");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3234,4 +3322,416 @@ async fn r8a_caller_supplied_executable_argv_image_or_path_is_rejected() {
         "{rejected_probe}"
     );
     assert!(executor.plans.lock().expect("plans").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_approve_client_drop_does_not_leave_executing_or_repeat() {
+    use harnessport_core::r8a::SandboxState;
+    let dir = TempDir::new();
+    let recorder = Arc::new(FixtureExecutor::default());
+    let executor = Arc::new(SlowExecutor {
+        inner: recorder.clone(),
+        delay: tokio::time::Duration::from_millis(350),
+    });
+    let (state, address, token) =
+        start(&dir.0, vec![profile("sandbox-basic")], executor, grants()).await;
+    let create = r#"{"runtime":"docker","environment_id":"env-host","profile_id":"sandbox-basic","request_key":"req-approve-drop"}"#;
+    let created = request(address, &send("POST", "/v1/sandboxes", &token, create)).await;
+    let created_body: serde_json::Value = serde_json::from_str(body(&created)).expect("json");
+    let digest = created_body["plan_digest"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+    let id = created_body["sandbox"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    // Durable claim и executor уже в полёте; обрываем HTTP-клиент.
+    let approve_body = format!(r#"{{"environment_id":"env-host","plan_digest":"{digest}"}}"#);
+    let path = format!("/v1/sandboxes/{id}/approve");
+    let raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{approve_body}",
+        approve_body.len()
+    );
+    let mut stream = TcpStream::connect(address).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(stream);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let final_state = loop {
+        let snapshot = state.r8a_snapshot();
+        let current = snapshot.sandboxes.get(&id).expect("sandbox").state;
+        if current != SandboxState::Executing {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sandbox навсегда остался executing после обрыва клиента"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    assert_eq!(
+        final_state,
+        SandboxState::Running,
+        "detached approve обязан довести ownership до проверенного running"
+    );
+    let plans = recorder.plans.lock().expect("plans").clone();
+    assert_eq!(
+        plans
+            .iter()
+            .filter(|plan| plan.action == PlanAction::Create)
+            .count(),
+        1,
+        "executor не должен повторять create после обрыва клиента"
+    );
+    assert_eq!(
+        plans
+            .iter()
+            .filter(|plan| plan.action == PlanAction::Start)
+            .count(),
+        1
+    );
+    // Следующий GET видит терминальное ownership и не получает чужой ответ.
+    let fetched = request(
+        address,
+        &get(
+            &format!("/v1/sandboxes/{id}?environment_id=env-host"),
+            &token,
+        ),
+    )
+    .await;
+    assert!(fetched.starts_with("HTTP/1.1 200"), "{fetched}");
+    let fetched: serde_json::Value = serde_json::from_str(body(&fetched)).expect("json");
+    assert_eq!(fetched["sandbox"]["state"], "running");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_orphaned_stopped_sandbox_reconciles_and_removes_after_restart() {
+    let dir = TempDir::new();
+    let fixture = Arc::new(FixtureExecutor::default());
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        fixture,
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    let id = create_stopped(address, &token, "req-orphan-reconcile").await;
+    let snapshot = state.r8a_snapshot();
+    assert_eq!(snapshot.sandboxes[&id].state, SandboxState::Stopped);
+    let container_id = snapshot.sandboxes[&id]
+        .container_id
+        .clone()
+        .expect("stopped fixture must have container id");
+    server.abort();
+    let _ = server.await;
+    drop(state);
+
+    rewrite_ownership_owner(&dir.0, 0, 0);
+    let executor = Arc::new(ReconcileExecutor {
+        inspect_id: Mutex::new(container_id.clone()),
+        inspect_state: Mutex::new("exited".to_string()),
+        fail_start: false,
+        plans: Mutex::new(Vec::new()),
+    });
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    let restarted = state.r8a_snapshot();
+    assert_eq!(
+        restarted.sandboxes[&id].state,
+        SandboxState::Stopped,
+        "stopped record must remain stopped after restart"
+    );
+    assert_eq!(restarted.sandboxes[&id].owner_pid, 0);
+
+    let reconciled = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/reconcile"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(reconciled.starts_with("HTTP/1.1 200"), "{reconciled}");
+    let reconciled: serde_json::Value =
+        serde_json::from_str(body(&reconciled)).expect("reconcile json");
+    assert_eq!(reconciled["sandbox"]["state"], "stopped");
+    assert_eq!(reconciled["inspected_state"], "exited");
+    let after_reconcile = state.r8a_snapshot();
+    let sandbox = &after_reconcile.sandboxes[&id];
+    assert_eq!(sandbox.owner_pid, std::process::id());
+    assert_eq!(sandbox.state, SandboxState::Stopped);
+    let env = sandbox
+        .container_environment
+        .as_ref()
+        .expect("container environment after reconcile");
+    assert_eq!(env.state, EnvironmentState::Online);
+    {
+        let registry = state.registry.lock().expect("registry");
+        let stored = registry
+            .list_environments()
+            .expect("environments")
+            .into_iter()
+            .find(|item| item.id == env.id)
+            .expect("container environment registered");
+        assert_eq!(stored.state, EnvironmentState::Online);
+    }
+
+    let remove = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(remove.starts_with("HTTP/1.1 200"), "{remove}");
+    let remove_digest = serde_json::from_str::<serde_json::Value>(body(&remove))
+        .expect("remove json")["plan_digest"]
+        .as_str()
+        .expect("remove digest")
+        .to_string();
+    let remove_approve = format!(
+        r#"{{"environment_id":"env-host","plan_digest":"{remove_digest}","action":"remove"}}"#
+    );
+    let removed = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &remove_approve,
+        ),
+    )
+    .await;
+    assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
+    assert!(state.r8a_snapshot().sandboxes.is_empty());
+
+    let actions: Vec<PlanAction> = executor
+        .plans
+        .lock()
+        .expect("plans")
+        .iter()
+        .map(|plan| plan.action)
+        .collect();
+    assert_eq!(
+        actions,
+        vec![PlanAction::Inspect, PlanAction::Inspect, PlanAction::Remove],
+        "reconcile then remove must inspect before each mutation and never stop: {actions:?}"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_orphaned_stopped_sandbox_remove_reclaims_only_after_owned_inspect() {
+    let dir = TempDir::new();
+    let fixture = Arc::new(FixtureExecutor::default());
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        fixture,
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    let id = create_stopped(address, &token, "req-orphan-remove").await;
+    assert!(state.r8a_snapshot().sandboxes[&id].container_id.is_some());
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    rewrite_ownership_owner(&dir.0, 0, 0);
+
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    assert_eq!(
+        state.r8a_snapshot().sandboxes[&id].state,
+        SandboxState::Stopped
+    );
+
+    let remove = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(remove.starts_with("HTTP/1.1 200"), "{remove}");
+    let remove_digest = serde_json::from_str::<serde_json::Value>(body(&remove))
+        .expect("remove json")["plan_digest"]
+        .as_str()
+        .expect("remove digest")
+        .to_string();
+    let remove_approve = format!(
+        r#"{{"environment_id":"env-host","plan_digest":"{remove_digest}","action":"remove"}}"#
+    );
+    let removed = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            &remove_approve,
+        ),
+    )
+    .await;
+    assert!(removed.starts_with("HTTP/1.1 200"), "{removed}");
+    assert!(state.r8a_snapshot().sandboxes.is_empty());
+    let actions: Vec<PlanAction> = executor
+        .plans
+        .lock()
+        .expect("plans")
+        .iter()
+        .map(|plan| plan.action)
+        .collect();
+    assert_eq!(
+        actions,
+        vec![PlanAction::Inspect, PlanAction::Remove],
+        "orphaned remove must inspect exact owned id before remove: {actions:?}"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("proc stat");
+    let rest = text.rsplit_once(')').expect("stat fields").1;
+    rest.split_whitespace()
+        .nth(19)
+        .expect("starttime")
+        .parse()
+        .expect("starttime number")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8a_live_foreign_owner_blocks_reconcile_remove_and_approve_after_restart() {
+    let dir = TempDir::new();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn foreign owner child");
+    let child_pid = child.id();
+    let child_start = proc_start(child_pid);
+    let fixture = Arc::new(FixtureExecutor::default());
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        fixture,
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    let id = create_stopped(address, &token, "req-live-foreign").await;
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    rewrite_ownership_owner(&dir.0, child_pid, child_start);
+
+    let executor = Arc::new(FixtureExecutor::default());
+    let (state, address, token, server) = start_full_with_server(
+        &dir.0,
+        vec![profile("sandbox-basic")],
+        executor.clone(),
+        grants(),
+        MountPolicy {
+            allowed_roots: vec![PathBuf::from("/mnt/f/_Project")],
+        },
+    )
+    .await;
+    let snapshot = state.r8a_snapshot();
+    let sandbox = &snapshot.sandboxes[&id];
+    assert_eq!(sandbox.owner_pid, child_pid);
+    assert_eq!(sandbox.owner_start, child_start);
+
+    let reconcile = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/reconcile"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(reconcile.starts_with("HTTP/1.1 409"), "{reconcile}");
+    let remove = request(
+        address,
+        &send(
+            "DELETE",
+            &format!("/v1/sandboxes/{id}"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(remove.starts_with("HTTP/1.1 409"), "{remove}");
+    let approve = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/approve"),
+            &token,
+            r#"{"environment_id":"env-host","plan_digest":"deadbeef","action":"remove"}"#,
+        ),
+    )
+    .await;
+    assert!(approve.starts_with("HTTP/1.1 409"), "{approve}");
+    let stop = request(
+        address,
+        &send(
+            "POST",
+            &format!("/v1/sandboxes/{id}/stop"),
+            &token,
+            r#"{"environment_id":"env-host"}"#,
+        ),
+    )
+    .await;
+    assert!(stop.starts_with("HTTP/1.1 409"), "{stop}");
+
+    assert!(
+        executor.plans.lock().expect("plans").is_empty(),
+        "live foreign owner must be rejected before any inspect/stop/remove"
+    );
+    let snapshot = state.r8a_snapshot();
+    assert_eq!(snapshot.sandboxes[&id].state, SandboxState::Stopped);
+    assert_eq!(snapshot.sandboxes[&id].owner_pid, child_pid);
+    server.abort();
+    let _ = server.await;
+    let _ = child.kill();
+    let _ = child.wait();
 }

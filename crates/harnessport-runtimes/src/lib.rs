@@ -187,7 +187,15 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                         ));
                     }
                     let selected = String::from_utf8_lossy(&context.stdout).trim().to_string();
-                    if selected != "default" {
+                    // Docker Desktop на macOS/Linux использует context
+                    // `desktop-linux` (Windows-контейнеры — `desktop-windows`),
+                    // а не только `default`. Принимаем только известные
+                    // локальные context-имена и всё равно проверяем endpoint
+                    // как строго локальный unix/npipe ниже.
+                    if !matches!(
+                        selected.as_str(),
+                        "default" | "desktop-linux" | "desktop-windows"
+                    ) {
                         return Err(PortError::new(
                             ErrorCode::Unsupported,
                             format!("remote/неизвестный context отклонён: {selected}"),
@@ -197,7 +205,7 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                         .call(&[
                             "context",
                             "inspect",
-                            "default",
+                            selected.as_str(),
                             "--format",
                             "{{.Endpoints.docker.Host}}",
                         ])
@@ -249,10 +257,18 @@ impl<R: CommandRunner> CliRuntimeProvider<R> {
                 self.call(&["-H", &transport, "info", "--format", "{{.ID}}"])
                     .await?
             }
-            // Podman: pinned local socket для каждого вызова.
+            // Podman: pinned local socket для каждого вызова. `{{.ID}}` не
+            // является полем Podman info (официальный Go-template контракт
+            // использует `.Host.Hostname`); иначе info всегда пустой.
             RuntimeKind::Podman => {
-                self.call(&["--url", &transport, "info", "--format", "{{.ID}}"])
-                    .await?
+                self.call(&[
+                    "--url",
+                    &transport,
+                    "info",
+                    "--format",
+                    "{{.Host.Hostname}}",
+                ])
+                .await?
             }
         };
         if output.status != 0 {
@@ -306,14 +322,27 @@ fn sanitized_labels(raw: &str) -> BTreeMap<String, String> {
     labels
 }
 
+/// Токены образа, а не произвольные подстроки: `postgres:16-alpine` не
+/// должен становиться кандидатом `pi` из-за «al**pi**ne».
+fn image_engine_tokens(image: &str) -> BTreeSet<String> {
+    image
+        .split(|symbol: char| !symbol.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 fn engine_candidates(labels: &BTreeMap<String, String>, image: &str) -> Vec<String> {
     let mut engines: BTreeSet<String> = BTreeSet::new();
     if let Some(engine) = labels.get("harnessport.engine") {
-        engines.insert(engine.trim().to_ascii_lowercase());
+        let value = engine.trim().to_ascii_lowercase();
+        if ENGINE_HINTS.contains(&value.as_str()) {
+            engines.insert(value);
+        }
     }
-    let image_lower = image.to_ascii_lowercase();
+    let tokens = image_engine_tokens(image);
     for engine in ENGINE_HINTS {
-        if image_lower.contains(engine) {
+        if tokens.contains(engine) {
             engines.insert(engine.to_string());
         }
     }
@@ -886,6 +915,16 @@ pub struct MountPolicy {
     pub allowed_roots: Vec<PathBuf>,
 }
 
+impl MountPolicy {
+    /// Валидирует operator-allowlist до использования mount-путей.
+    pub fn validate(&self) -> Result<(), PortError> {
+        for root in &self.allowed_roots {
+            validate_allowed_root(root)?;
+        }
+        Ok(())
+    }
+}
+
 /// ExecutionProfile owned sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -946,6 +985,7 @@ impl ExecutionProfile {
         policy: &MountPolicy,
         runtime_sockets: &[PathBuf],
     ) -> Result<(), PortError> {
+        policy.validate()?;
         if self.id.is_empty() || self.id.len() > 64 {
             return Err(PortError::invalid_input(
                 "profile.id пуст или слишком длинный",
@@ -1054,6 +1094,47 @@ fn reject_unsafe_path(path: &std::path::Path, label: &str) -> Result<(), PortErr
         .any(|part| matches!(part, std::path::Component::ParentDir))
     {
         return Err(PortError::unsupported(format!("{label} содержит ..")));
+    }
+    Ok(())
+}
+
+fn normalized_path_text(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.len() > 1 {
+        text.trim_end_matches('/').to_string()
+    } else {
+        text
+    }
+}
+
+fn is_broad_root(path: &std::path::Path) -> bool {
+    let normalized = normalized_path_text(path);
+    BROAD_ROOTS.iter().any(|root| normalized == *root)
+}
+
+fn validate_allowed_root(root: &std::path::Path) -> Result<(), PortError> {
+    reject_unsafe_path(root, "operator mount root")?;
+    if root
+        .to_string_lossy()
+        .chars()
+        .any(|symbol| symbol.is_control())
+    {
+        return Err(PortError::invalid_input(
+            "operator mount root содержит control-символы",
+        ));
+    }
+    if is_broad_root(root) {
+        return Err(PortError::permission_required(format!(
+            "слишком широкий operator mount root: {}",
+            root.display()
+        )));
+    }
+    let canonical = canonical_root(root)?;
+    if is_broad_root(&canonical) {
+        return Err(PortError::permission_required(format!(
+            "operator mount root ведёт в слишком широкий каталог: {}",
+            canonical.display()
+        )));
     }
     Ok(())
 }

@@ -41,6 +41,35 @@ impl EventLog {
         log
     }
 
+    /// Восстанавливает журнал после рестарта: `sequence` продолжается с
+    /// сохранённого durable watermark, а не с 1. Это не даёт старому cursor
+    /// получить молчаливо новый/пустой поток с переиспользованными номерами.
+    pub fn resume(
+        stream_id: impl Into<String>,
+        capacity: usize,
+        persisted_cursor: u64,
+    ) -> Result<Self, PortError> {
+        let next_sequence = persisted_cursor.checked_add(1).ok_or_else(|| {
+            PortError::new(
+                ErrorCode::EngineError,
+                "сохранённый cursor watermark переполнен",
+            )
+        })?;
+        let mut log = Self::with_stream(stream_id, capacity);
+        log.next_sequence = next_sequence;
+        Ok(log)
+    }
+
+    /// Меняет ёмкость, сохраняя sequence/watermark (используется тестами).
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.events.len() > self.capacity {
+            if let Some(evicted) = self.events.pop_front() {
+                self.seen_ids.remove(&evicted.event_id);
+            }
+        }
+    }
+
     /// Имя потока.
     pub fn stream_id(&self) -> &str {
         &self.stream_id
@@ -70,12 +99,30 @@ impl EventLog {
     ///
     /// Возвращает `false`, если событие с таким `event_id` уже есть: повторно
     /// оно не записывается и sequence не расходуется.
-    pub fn append(&mut self, mut envelope: EventEnvelope) -> Result<bool, PortError> {
+    pub fn append(&mut self, envelope: EventEnvelope) -> Result<bool, PortError> {
+        self.append_durable(envelope, |_| Ok(()))
+    }
+
+    /// Добавляет событие, но только после успешной durable фиксации его
+    /// sequence (`persist`). При ошибке persist sequence не расходуется и
+    /// событие в памяти не появляется.
+    pub fn append_durable<F>(
+        &mut self,
+        mut envelope: EventEnvelope,
+        persist: F,
+    ) -> Result<bool, PortError>
+    where
+        F: FnOnce(u64) -> Result<(), PortError>,
+    {
         if !envelope.event_id.is_empty() && self.seen_ids.contains(&envelope.event_id) {
             return Ok(false);
         }
         let sequence = self.next_sequence;
-        self.next_sequence += 1;
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| PortError::new(ErrorCode::EngineError, "sequence событий переполнен"))?;
+        persist(sequence)?;
+        self.next_sequence = next_sequence;
         if envelope.event_id.is_empty() {
             envelope.event_id = format!("{}:{sequence}", self.stream_id);
         }
@@ -107,15 +154,38 @@ impl EventLog {
     /// `CursorGap` — если запрошенный cursor старше самого старого доступного
     /// события: часть истории потеряна, нужен snapshot.
     pub fn replay_after(&self, cursor: u64) -> Result<Vec<EventEnvelope>, PortError> {
-        if let Some(oldest) = self.oldest_sequence() {
-            if cursor.saturating_add(1) < oldest {
+        let latest = self.latest_sequence();
+        if cursor > latest {
+            return Err(PortError::new(
+                ErrorCode::CursorGap,
+                format!(
+                    "cursor {cursor} впереди известного sequence {latest}: нужна полная пересинхронизация"
+                ),
+            ));
+        }
+        match self.oldest_sequence() {
+            Some(oldest) => {
+                if cursor.saturating_add(1) < oldest {
+                    return Err(PortError::new(
+                        ErrorCode::CursorGap,
+                        format!(
+                            "cursor {cursor} старше доступного события {oldest}: нужна полная пересинхронизация"
+                        ),
+                    ));
+                }
+            }
+            // После рестарта окно пустое, но watermark сохраняет, что события
+            // до latest уже были. Курсор ниже watermark означал бы потерю
+            // середины потока, а не «новых событий нет».
+            None if cursor < latest => {
                 return Err(PortError::new(
                     ErrorCode::CursorGap,
                     format!(
-                        "cursor {cursor} старше доступного события {oldest}: нужна полная пересинхронизация"
+                        "история после cursor {cursor} недоступна до watermark {latest}: нужна полная пересинхронизация"
                     ),
                 ));
             }
+            None => {}
         }
         Ok(self
             .events

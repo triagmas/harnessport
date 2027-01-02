@@ -5,12 +5,16 @@ import { appendFileSync } from 'node:fs'
 
 const SEND = process.env.R7_FIXTURE_SEND !== '0'
 const ACCEPTED_ONLY = process.env.R7_FIXTURE_ACCEPTED_ONLY === '1'
+const SEND_MODE = process.env.R7_FIXTURE_SEND_MODE || ''
+const DETECT_MODE = process.env.R7_FIXTURE_DETECT_MODE || ''
 const BAD_SESSION = process.env.R7_FIXTURE_BAD_SESSION || ''
 const INSTALLATION = process.env.R7_FIXTURE_INSTALLATION || 'r7-install'
 const ENGINE = process.env.R7_FIXTURE_ENGINE || 'r7-fixture'
 const SESSION = process.env.R7_FIXTURE_SESSION || 'ses_r7'
 const DELAY = Number(process.env.R7_FIXTURE_DELAY_MS || 0)
 const LIST_DELAY = Number(process.env.R7_FIXTURE_LIST_DELAY_MS || 0)
+const LIST_TRUNCATED = process.env.R7_FIXTURE_LIST_TRUNCATED === '1'
+const LIST_REASON = process.env.R7_FIXTURE_LIST_REASON || ''
 const HISTORY_DELAY = Number(process.env.R7_FIXTURE_HISTORY_DELAY_MS || 0)
 const HISTORY_MODE = process.env.R7_FIXTURE_HISTORY_MODE || 'canonical'
 const HISTORY_COUNT = Number(process.env.R7_FIXTURE_HISTORY_COUNT || 0)
@@ -40,6 +44,18 @@ rl.on('line', (line) => {
   const { id, method, params, scope } = request
   if (method === 'initialize') return respond(id, { result: { sdkApi: '1', pluginId: 'harnessport-r7-fixture' } })
   if (method === 'detect') {
+    if (DETECT_MODE === 'malformed') {
+      process.stdout.write('{broken-json\n')
+      return
+    }
+    if (DETECT_MODE === 'nested') {
+      // Synthetic bounded nested response (well under frame limit) must become
+      // a typed error without crashing Core.
+      process.stdout.write(
+        '{"jsonrpc":"2.0","id":' + id + ',"result":' + '['.repeat(200) + '0' + ']'.repeat(200) + '}\n',
+      )
+      return
+    }
     return respond(id, { result: [
       { name: 'session.read', supported: true, reason: null, limits: null },
       { name: 'history.read', supported: HISTORY_MODE !== 'unsupported', reason: HISTORY_MODE === 'unsupported' ? 'fixture history disabled' : null, limits: null },
@@ -50,6 +66,10 @@ rl.on('line', (line) => {
   }
   if (method === 'listSessions') {
     const result = { sessions: [sessionRef()] }
+    if (LIST_TRUNCATED) {
+      result.truncated = true
+      if (LIST_REASON) result.reason = LIST_REASON
+    }
     if (LIST_DELAY > 0) return setTimeout(() => respond(id, { result }), LIST_DELAY)
     return respond(id, { result })
   }
@@ -95,6 +115,12 @@ rl.on('line', (line) => {
     }
     sendCount += 1
     if (COUNTER) appendFileSync(COUNTER, 'send\n')
+    // Post-dispatch transport failure fixtures: счётчик уже увеличен.
+    if (SEND_MODE === 'disconnect') process.exit(0)
+    if (SEND_MODE === 'malformed') {
+      process.stdout.write('{malformed-json\n')
+      return
+    }
     const result = { accepted: !ACCEPTED_FALSE, requestId: params?.requestId ?? null, sendCount }
     if (BAD_SESSION !== 'missing') {
       result.session_ref = { ...sessionRef(), native_session_id: BAD_SESSION === 'foreign' ? 'ses_foreign' : sessionRef().native_session_id }

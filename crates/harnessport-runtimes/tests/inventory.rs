@@ -193,6 +193,31 @@ async fn ps_is_pinned_to_verified_transport_uri() {
 }
 
 #[tokio::test]
+async fn image_substring_is_not_an_engine_candidate() {
+    let text = r#"{"ID":"pg1","Names":"postgres","Image":"postgres:16-alpine","State":"running","Labels":{}}"#;
+    let runner = FakeRunner {
+        outputs: Mutex::new(VecDeque::from([
+            Ok(output("default\n")),
+            Ok(output("unix:///var/run/docker.sock\n")),
+            Ok(output("id\n")),
+            Ok(output(text)),
+        ])),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let provider = CliRuntimeProvider::new(
+        runner,
+        RuntimeKind::Docker,
+        EnvironmentId::new("env").expect("id"),
+    );
+    let inventory = provider.discover().await.expect("discover");
+    assert!(
+        inventory.containers[0].engine_candidates.is_empty(),
+        "alpine не должен считаться pi: {:?}",
+        inventory.containers[0].engine_candidates
+    );
+}
+
+#[tokio::test]
 async fn invalid_label_values_and_unknown_engine_are_dropped() {
     let long = "a".repeat(200);
     let text = format!(
@@ -251,6 +276,11 @@ async fn podman_first_call_is_pinned_to_local_socket() {
     assert_eq!(first[0], "--url", "каждый вызов pin-ится");
     assert_eq!(first[1], "unix:///run/podman/podman.sock");
     assert_eq!(first[2], "info");
+    assert_eq!(first[3], "--format");
+    assert_eq!(
+        first[4], "{{.Host.Hostname}}",
+        "официальный template Podman info"
+    );
     let ps = calls[1].clone();
     assert_eq!(ps[0], "--url");
     assert_eq!(ps[1], "unix:///run/podman/podman.sock");
@@ -299,4 +329,47 @@ async fn docker_local_named_pipe_is_accepted_and_pinned() {
     assert_eq!(calls[2][1], "npipe:////./pipe/docker_engine");
     assert_eq!(calls[3][0], "-H");
     assert_eq!(calls[3][1], "npipe:////./pipe/docker_engine");
+}
+
+#[tokio::test]
+async fn docker_desktop_linux_context_is_accepted_after_local_endpoint_check() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![
+            output("desktop-linux\n"),
+            output("unix:///Users/dev/.docker/run/docker.sock\n"),
+            output("daemon-id\n"),
+            output(DOCKER_PS),
+        ],
+    );
+    let inventory = provider.discover().await.expect("docker desktop local");
+    assert_eq!(inventory.containers.len(), 2);
+    assert_eq!(inventory.runtimes[0].endpoint, "local:docker:daemon-id");
+    let calls = calls.lock().expect("calls");
+    assert_eq!(calls[0], vec!["context", "show"]);
+    assert_eq!(calls[1][0], "context");
+    assert_eq!(calls[1][1], "inspect");
+    assert_eq!(calls[1][2], "desktop-linux");
+    assert_eq!(calls[2][0], "-H");
+    assert_eq!(calls[2][1], "unix:///Users/dev/.docker/run/docker.sock");
+    assert!(calls[2].contains(&"info".to_string()));
+    assert!(calls[3].contains(&"ps".to_string()));
+}
+
+#[tokio::test]
+async fn docker_desktop_context_with_remote_endpoint_is_rejected_before_info() {
+    let (provider, calls) = provider(
+        RuntimeKind::Docker,
+        vec![output("desktop-linux\n"), output("tcp://10.0.0.5:2375\n")],
+    );
+    let error = provider.discover().await.expect_err("remote endpoint");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    let calls = calls.lock().expect("calls");
+    assert_eq!(
+        calls.len(),
+        2,
+        "info/ps не вызываются после remote endpoint"
+    );
+    assert!(!calls.iter().any(|call| call.contains(&"info".to_string())));
+    assert!(!calls.iter().any(|call| call.contains(&"ps".to_string())));
 }

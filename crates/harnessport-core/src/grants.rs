@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 /// Область действия grant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantScope {
     /// Окружение, в котором действует grant.
     pub environment_id: EnvironmentId,
@@ -28,6 +29,14 @@ pub struct GrantScope {
 impl GrantScope {
     /// Проверяет согласованность вложенного SessionRef с полями scope.
     pub fn validate(&self) -> Result<(), PortError> {
+        // installation и engine — пара: installation без engine неоднозначен
+        // между движками с одинаковым installation_id.
+        if self.installation_id.is_some() != self.engine_id.is_some() {
+            return Err(PortError::new(
+                ErrorCode::PermissionRequired,
+                "grant scope обязан указывать installation_id и engine_id вместе",
+            ));
+        }
         if let Some(session) = &self.session_ref {
             let installation = &session.installation;
             if installation.environment_id != self.environment_id {
@@ -110,6 +119,7 @@ impl GrantScope {
 
 /// Выданное разрешение.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     /// Идентификатор grant.
     pub id: String,

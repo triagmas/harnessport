@@ -11,6 +11,7 @@ use crate::events::now_rfc3339;
 use crate::grants::{Grant, GrantScope, GrantStore};
 use crate::plugin_process::ProcessAdapter;
 use crate::ports::plugin::PluginPort;
+use crate::r7_config::BindingEnv;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,7 @@ use axum::{Json, Router};
 use harnessport_protocol::capability::CapabilitySet;
 use harnessport_protocol::errors::{ErrorCode, PortError};
 use harnessport_protocol::events::{EventEnvelope, EventPayload};
-use harnessport_protocol::identity::{EnvironmentDescriptor, SessionRef};
+use harnessport_protocol::identity::{EnvironmentDescriptor, EnvironmentId, SessionRef};
 use harnessport_protocol::task::{
     TASK_ACCEPTED, TASK_CANCELED, TASK_COMPLETED, TASK_DISCONNECTED, TASK_FAILED, TASK_UNKNOWN,
     TASK_WAITING, TASK_WORKING, TaskRecord, TaskRef,
@@ -48,6 +49,7 @@ pub struct R7State {
     provisions: HashMap<String, Provision>,
     approvals: HashMap<String, ApprovalRecord>,
     discovered: Vec<DiscoveredEngine>,
+    unavailable: Vec<UnavailableEngine>,
     next_id: u64,
 }
 
@@ -58,6 +60,11 @@ pub struct R7Config {
     /// Remote bindings derived from `--r8b-config` (synthetic r8b:// manifest).
     pub remote_bindings: Vec<WatchBinding>,
     pub environments: Vec<EnvironmentDescriptor>,
+    /// Id окружений, добавленных из --r8b-config; при переконфигурации
+    /// заменяются, но не смешиваются с локальными.
+    pub remote_environment_ids: Vec<EnvironmentId>,
+    /// Allowlisted env-переменные, привязанные к конкретному binding.
+    pub binding_envs: Vec<BindingEnv>,
     pub grants: GrantStore,
     /// R8b operator grants (scoped by environment/installation/session/task).
     pub remote_grants: GrantStore,
@@ -71,6 +78,22 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) binding: WatchBinding,
     pub(crate) capabilities: Vec<harnessport_protocol::capability::Capability>,
     pub(crate) sessions: Vec<SessionRef>,
+    pub(crate) truncated: bool,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiscoveredSessions {
+    sessions: Vec<SessionRef>,
+    truncated: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UnavailableEngine {
+    pub(crate) binding: WatchBinding,
+    pub(crate) code: ErrorCode,
+    pub(crate) message: String,
 }
 
 impl R7State {
@@ -280,6 +303,7 @@ pub fn router() -> Router<CoreState> {
     Router::new()
         .route("/v1/r7", get(meta))
         .route("/v1/engines", get(engines))
+        .route("/v1/engines/refresh", post(refresh_engines))
         .route("/v1/projects", get(projects))
         .route("/v1/models", get(models))
         .route("/v1/sessions/history", post(session_history))
@@ -321,7 +345,9 @@ fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::PermissionRequired => StatusCode::FORBIDDEN,
         ErrorCode::InvalidInput => StatusCode::BAD_REQUEST,
         ErrorCode::NotFound | ErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
-        ErrorCode::Unsupported | ErrorCode::NotVerified => StatusCode::NOT_IMPLEMENTED,
+        ErrorCode::Unsupported | ErrorCode::NotVerified | ErrorCode::RemoteUnsupported => {
+            StatusCode::NOT_IMPLEMENTED
+        }
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
         ErrorCode::Busy | ErrorCode::Conflict => StatusCode::CONFLICT,
         _ => StatusCode::BAD_GATEWAY,
@@ -366,6 +392,58 @@ impl CoreState {
     /// `discovered` выполняются под тем же config lock: отозванный/истёкший
     /// discovery не оставляет новых сессий.
     pub async fn discover_r7(&self) -> Result<(), PortError> {
+        let _guard = self.r7_discovery_lock.lock().await;
+        self.discover_r7_locked().await
+    }
+
+    /// Explicit bounded refresh (no auto-connect): runs the same single-flight
+    /// discovery as startup and returns only freshly discovered remote engines
+    /// for already-online hosts. Offline hosts are skipped, never connected.
+    pub async fn refresh_r7_authorized(&self) -> Result<Value, PortError> {
+        let _guard = self.r7_discovery_lock.lock().await;
+        self.discover_r7_locked().await?;
+        let discovered = self.r7.lock().expect("r7 state").discovered_snapshot();
+        let host_bindings = {
+            let config = self.r8b.config_snapshot();
+            config
+                .bindings
+                .iter()
+                .map(|binding| {
+                    (
+                        binding.watch_binding.manifest.clone(),
+                        binding.host_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let remote = discovered
+            .into_iter()
+            .filter_map(|engine| {
+                if CoreState::r8b_binding_for_manifest(&engine.binding.manifest).is_none() {
+                    return None;
+                }
+                let host_id = host_bindings
+                    .iter()
+                    .find(|(manifest, _)| manifest == &engine.binding.manifest)
+                    .map(|(_, host_id)| host_id.clone());
+                Some(json!({
+                    "remote_host_id": host_id,
+                    "environment_id": engine.binding.environment_id,
+                    "engine_id": engine.binding.engine_id,
+                    "installation_id": engine.binding.installation_id,
+                    "status": "available",
+                    "capabilities": engine.capabilities,
+                    "sessions": engine.sessions,
+                    "truncated": engine.truncated,
+                    "reason": engine.reason,
+                    "native_live": "NOT_VERIFIED"
+                }))
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(remote))
+    }
+
+    async fn discover_r7_locked(&self) -> Result<(), PortError> {
         let (bindings, environments, generation) = {
             let config = self.r7_config.lock().expect("r7 config");
             (
@@ -380,6 +458,7 @@ impl CoreState {
             )
         };
         let mut staged = Vec::new();
+        let mut unavailable: Vec<(PolicySnapshot, UnavailableEngine)> = Vec::new();
         for binding in bindings {
             // Policy generation обязана совпадать со снимком инвентаря: замена
             // binding/grant до запуска адаптера не должна запускать старый manifest.
@@ -401,7 +480,20 @@ impl CoreState {
                 ));
             }
             let binding = snapshot.binding.clone();
-            let mut adapter = self.start_adapter_for_binding(&binding).await?;
+            let mut adapter = match self.start_adapter_for_binding(&binding).await {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    unavailable.push((
+                        snapshot.clone(),
+                        UnavailableEngine {
+                            binding,
+                            code: error.code,
+                            message: safe_error_message(error.code).to_string(),
+                        },
+                    ));
+                    continue;
+                }
+            };
             // Запуск адаптера — await: policy могла измениться между стартом
             // процесса и detect.
             if !snapshot_valid(self, &snapshot) {
@@ -414,10 +506,15 @@ impl CoreState {
                 Ok(capabilities) => capabilities,
                 Err(error) => {
                     adapter.shutdown().await;
-                    return Err(PortError::new(
-                        ErrorCode::EngineError,
-                        safe_error_message(error.code),
+                    unavailable.push((
+                        snapshot.clone(),
+                        UnavailableEngine {
+                            binding,
+                            code: error.code,
+                            message: safe_error_message(error.code).to_string(),
+                        },
                     ));
+                    continue;
                 }
             };
             if !snapshot_valid(self, &snapshot) {
@@ -431,43 +528,33 @@ impl CoreState {
                 GrantStore::from([snapshot.grant.clone()]),
             );
             let sessions = match adapter.list_sessions(binding.environment_id.clone()).await {
-                Ok(value) => {
-                    let Some(items) = value.get("sessions").and_then(Value::as_array).cloned()
-                    else {
+                Ok(value) => match parse_discovered_sessions(&value, &binding) {
+                    Ok(parsed) => parsed,
+                    Err(()) => {
                         adapter.shutdown().await;
-                        return Err(PortError::new(
-                            ErrorCode::NotVerified,
-                            "discovery не вернул sessions array",
+                        unavailable.push((
+                            snapshot.clone(),
+                            UnavailableEngine {
+                                binding,
+                                code: ErrorCode::EngineError,
+                                message: "discovery вернул некорректную или чужую сессию"
+                                    .to_string(),
+                            },
                         ));
-                    };
-                    let mut sessions = Vec::new();
-                    for item in items {
-                        let session: SessionRef =
-                            serde_json::from_value(item).map_err(|error| {
-                                PortError::new(
-                                    ErrorCode::EngineError,
-                                    format!("session shape: {error}"),
-                                )
-                            })?;
-                        session.validate().map_err(|error| {
-                            PortError::new(ErrorCode::EngineError, error.to_string())
-                        })?;
-                        if !session_matches_binding(&session, &binding) {
-                            adapter.shutdown().await;
-                            return Err(PortError::permission_required(
-                                "discovery вернул сессию чужого binding",
-                            ));
-                        }
-                        sessions.push(session);
+                        continue;
                     }
-                    sessions
-                }
+                },
                 Err(error) => {
                     adapter.shutdown().await;
-                    return Err(PortError::new(
-                        ErrorCode::EngineError,
-                        safe_error_message(error.code),
+                    unavailable.push((
+                        snapshot.clone(),
+                        UnavailableEngine {
+                            binding,
+                            code: error.code,
+                            message: safe_error_message(error.code).to_string(),
+                        },
                     ));
+                    continue;
                 }
             };
             if !snapshot_valid(self, &snapshot) {
@@ -492,7 +579,11 @@ impl CoreState {
         let mut r7 = self.r7.lock().expect("r7 state");
         let config = self.r7_config.lock().expect("r7 config");
         let now = SystemTime::now();
-        if !discovery_commit_valid(&config, generation, &staged, now) {
+        if !discovery_commit_valid(&config, generation, &staged, now)
+            || unavailable
+                .iter()
+                .any(|(snapshot, ..)| !snapshot_valid_locked(&config, snapshot, now))
+        {
             return Err(PortError::permission_required(
                 "grant/binding/policy discovery истёк до записи; сессии не сохранены",
             ));
@@ -502,8 +593,8 @@ impl CoreState {
                 .upsert_environment(environment)
                 .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
         }
-        for (_, _, sessions) in &staged {
-            for session in sessions {
+        for (_, _, parsed) in &staged {
+            for session in &parsed.sessions {
                 registry
                     .upsert_session(session, "discovered")
                     .map_err(|error| PortError::new(ErrorCode::EngineError, error.to_string()))?;
@@ -511,12 +602,15 @@ impl CoreState {
         }
         r7.discovered = staged
             .into_iter()
-            .map(|(snapshot, capabilities, sessions)| DiscoveredEngine {
+            .map(|(snapshot, capabilities, parsed)| DiscoveredEngine {
                 binding: snapshot.binding,
                 capabilities,
-                sessions,
+                sessions: parsed.sessions,
+                truncated: parsed.truncated,
+                reason: parsed.reason,
             })
             .collect();
+        r7.unavailable = unavailable.into_iter().map(|(_, engine)| engine).collect();
         drop(config);
         Ok(())
     }
@@ -638,6 +732,52 @@ pub(crate) fn pid_alive(pid: i64) -> bool {
     ok != 0 && exit_code == 259
 }
 
+fn parse_discovered_sessions(
+    value: &Value,
+    binding: &WatchBinding,
+) -> Result<DiscoveredSessions, ()> {
+    let items = value.get("sessions").and_then(Value::as_array).ok_or(())?;
+    let mut sessions = Vec::with_capacity(items.len());
+    for item in items {
+        let session: SessionRef = serde_json::from_value(item.clone()).map_err(|_| ())?;
+        session.validate().map_err(|_| ())?;
+        if !session_matches_binding(&session, binding) {
+            return Err(());
+        }
+        sessions.push(session);
+    }
+    let truncated = match value.get("truncated") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(()),
+    };
+    let reason = match value.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text))
+            if !text.is_empty()
+                && text.len() <= 64
+                && text.chars().all(|symbol| {
+                    symbol.is_ascii_lowercase()
+                        || symbol.is_ascii_digit()
+                        || symbol == '_'
+                        || symbol == '-'
+                }) =>
+        {
+            Some(text.clone())
+        }
+        Some(_) => return Err(()),
+    };
+    Ok(DiscoveredSessions {
+        sessions,
+        truncated,
+        reason: if truncated {
+            Some(reason.unwrap_or_else(|| "adapter_truncated".to_string()))
+        } else {
+            None
+        },
+    })
+}
+
 async fn meta(State(state): State<CoreState>, headers: HeaderMap) -> Response {
     if let Err(response) = auth(&state, &headers) {
         return response;
@@ -648,7 +788,7 @@ async fn meta(State(state): State<CoreState>, headers: HeaderMap) -> Response {
         "capabilities": [
             "environments","engines","projects","sessions","models:unsupported",
             "tasks","tasks.cancel:unsupported","events.scoped","tools","approvals",
-            "questions","mcp.provision.fixture"
+            "questions","mcp.provision.fixture","engines.refresh"
         ],
         "nativeLive": "NOT_VERIFIED",
         "controller": "UNSUPPORTED",
@@ -661,8 +801,15 @@ async fn engines(State(state): State<CoreState>, headers: HeaderMap) -> Response
     if let Err(response) = auth(&state, &headers) {
         return response;
     }
-    let discovered = state.r7.lock().expect("r7 state").discovered.clone();
-    let items: Vec<Value> = discovered
+    Json(local_engines_payload(&state)).into_response()
+}
+
+fn local_engines_payload(state: &CoreState) -> Value {
+    let (discovered, unavailable) = {
+        let r7 = state.r7.lock().expect("r7 state");
+        (r7.discovered.clone(), r7.unavailable.clone())
+    };
+    let mut items: Vec<Value> = discovered
         .iter()
         .filter(|engine| CoreState::r8b_binding_for_manifest(&engine.binding.manifest).is_none())
         .map(|engine| {
@@ -670,13 +817,63 @@ async fn engines(State(state): State<CoreState>, headers: HeaderMap) -> Response
                 "environment_id": engine.binding.environment_id,
                 "engine_id": engine.binding.engine_id,
                 "installation_id": engine.binding.installation_id,
+                "status": "available",
                 "capabilities": engine.capabilities,
                 "sessions": engine.sessions,
+                "truncated": engine.truncated,
+                "reason": engine.reason,
                 "native_live": "NOT_VERIFIED"
             })
         })
         .collect();
-    Json(json!({ "items": items, "source": "adapter-detect-listSessions" })).into_response()
+    for engine in unavailable
+        .iter()
+        .filter(|engine| CoreState::r8b_binding_for_manifest(&engine.binding.manifest).is_none())
+    {
+        items.push(json!({
+            "environment_id": engine.binding.environment_id,
+            "engine_id": engine.binding.engine_id,
+            "installation_id": engine.binding.installation_id,
+            "status": "unavailable",
+            "capabilities": [],
+            "sessions": [],
+            "error": {
+                "code": serde_json::to_value(engine.code).unwrap_or(Value::Null),
+                "message": engine.message,
+            },
+            "native_live": "NOT_VERIFIED"
+        }));
+    }
+    json!({ "items": items, "source": "adapter-detect-listSessions" })
+}
+
+/// Bounded explicit refresh: same single-flight/policy contract as startup
+/// discovery, but never connects an offline remote host. Grants and
+/// generation are rechecked after the await; remote engines stay filtered
+/// out of the local list and are returned per host by that host's route.
+async fn refresh_engines(State(state): State<CoreState>, headers: HeaderMap) -> Response {
+    if let Err(response) = auth(&state, &headers) {
+        return response;
+    }
+    let refreshed =
+        match tokio::time::timeout(Duration::from_secs(120), state.refresh_r7_authorized()).await {
+            Ok(result) => result,
+            Err(_) => Err(PortError::new(
+                ErrorCode::Timeout,
+                "bounded R7 discovery refresh превысил 120s",
+            )),
+        };
+    match refreshed {
+        Ok(remote_engines) => Json(json!({
+            "refreshed": true,
+            "items": local_engines_payload(&state)["items"],
+            "remote_engines": remote_engines,
+            "source": "adapter-detect-listSessions",
+            "auto_connect": false
+        }))
+        .into_response(),
+        Err(error) => fail(error),
+    }
 }
 
 async fn projects(State(state): State<CoreState>, headers: HeaderMap) -> Response {
@@ -962,7 +1159,7 @@ fn discovery_commit_valid(
     staged: &[(
         PolicySnapshot,
         Vec<harnessport_protocol::capability::Capability>,
-        Vec<SessionRef>,
+        DiscoveredSessions,
     )],
     now: SystemTime,
 ) -> bool {
@@ -1026,7 +1223,7 @@ fn append_task_event(state: &CoreState, record: &TaskRecord) {
     )
     .with_session(record.task.session_ref.clone())
     .with_task(record.task.task_id.clone());
-    let _ = state.events_handle().lock().expect("events").append(event);
+    let _ = state.append_event(event);
 }
 
 async fn create_task(
@@ -1241,84 +1438,180 @@ async fn create_task(
             ..record.clone()
         },
     );
-    adapter = adapter.with_policy(
-        CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
-            "session.send",
-        )]),
-        GrantStore::from([grant.clone()]),
-    );
-    let sent = adapter
-        .send_message(
-            body.session_ref.clone(),
-            body.text.clone(),
-            body.request_id.clone(),
+    let task_ref = record.task.clone();
+    let state_for_operation = state.clone();
+    let session_for_send = body.session_ref.clone();
+    let text_for_send = body.text.clone();
+    let request_for_send = body.request_id.clone();
+    let snapshot_for_operation = snapshot.clone();
+    let mut adapter = adapter;
+    // Сетевая/процессная операция владеет собой отдельно от HTTP-handler:
+    // обрыв клиента после durable claim не должен оставлять Task навсегда в
+    // working и отменять send/finish. Handler лишь ждёт результат для ответа.
+    let operation = tokio::spawn(async move {
+        adapter = adapter.with_policy(
+            CapabilitySet::from([harnessport_protocol::capability::Capability::supported(
+                "session.send",
+            )]),
+            GrantStore::from([grant]),
+        );
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            adapter.send_message(
+                session_for_send.clone(),
+                text_for_send.clone(),
+                request_for_send.clone(),
+            ),
         )
         .await;
-    adapter.shutdown().await;
-    if !snapshot_valid(&state, &snapshot) {
-        let error = PortError::permission_required(
-            "grant/binding/policy истёк во время send; исход не выдан как успех",
-        );
-        let _ = finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None);
-        return fail_adapter(error);
-    }
-    match sent {
-        Ok(value) => {
-            let safe = sanitize_send_result(&value, &body.request_id);
-            if validate_send_correlation(&body.session_ref, &body.request_id, &value).is_err() {
+        let sent = match sent {
+            Ok(result) => result,
+            Err(_) => {
+                // Сначала durable finish, только потом cleanup: shutdown не
+                // должен удерживать Task в working, пока транспорт завис.
                 let error = PortError::new(
-                    ErrorCode::NotVerified,
-                    "адаптер не подтвердил полную correlation request/SessionRef",
+                    ErrorCode::Timeout,
+                    "sendMessage превысил bounded deadline; исход неизвестен",
                 );
-                return match finish_task(
-                    &state,
-                    &record.task,
+                let response = match finish_task(
+                    &state_for_operation,
+                    &task_ref,
                     TASK_UNKNOWN,
                     None,
                     Some(&error),
                     None,
                 ) {
-                    Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
+                    Ok(record) => (StatusCode::GATEWAY_TIMEOUT, Json(record)).into_response(),
                     Err(error) => fail(error),
                 };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown())
+                    .await;
+                return response;
             }
-            let terminal = terminal_state(&value);
-            match terminal {
-                Some(TASK_COMPLETED) | Some(TASK_CANCELED) => {
-                    let state_name = terminal.unwrap_or(TASK_COMPLETED);
-                    match finish_task(&state, &record.task, state_name, Some(&safe), None, None) {
-                        Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
-                        Err(error) => fail(error),
-                    }
-                }
-                Some(TASK_FAILED) => {
-                    let error = PortError::new(ErrorCode::EngineError, "адаптер сообщил failed");
-                    match finish_task(&state, &record.task, TASK_FAILED, None, Some(&error), None) {
-                        Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
-                        Err(error) => fail(error),
-                    }
-                }
-                _ => {
+        };
+        if !snapshot_valid(&state_for_operation, &snapshot_for_operation) {
+            let error = PortError::permission_required(
+                "grant/binding/policy истёк во время send; исход не выдан как успех",
+            );
+            let _ = finish_task(
+                &state_for_operation,
+                &task_ref,
+                TASK_UNKNOWN,
+                None,
+                Some(&error),
+                None,
+            );
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown()).await;
+            return fail_adapter(error);
+        }
+        let response = match sent {
+            Ok(value) => {
+                let safe = sanitize_send_result(&value, &request_for_send);
+                if validate_send_correlation(&session_for_send, &request_for_send, &value).is_err()
+                {
                     let error = PortError::new(
                         ErrorCode::NotVerified,
-                        "adapter accepted-only: нет подтверждённого completion path",
+                        "адаптер не подтвердил полную correlation request/SessionRef",
                     );
-                    match finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None)
-                    {
-                        Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
+                    return match finish_task(
+                        &state_for_operation,
+                        &task_ref,
+                        TASK_UNKNOWN,
+                        None,
+                        Some(&error),
+                        None,
+                    ) {
+                        Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
                         Err(error) => fail(error),
+                    };
+                }
+                let terminal = terminal_state(&value);
+                match terminal {
+                    Some(TASK_COMPLETED) | Some(TASK_CANCELED) => {
+                        let state_name = terminal.unwrap_or(TASK_COMPLETED);
+                        match finish_task(
+                            &state_for_operation,
+                            &task_ref,
+                            state_name,
+                            Some(&safe),
+                            None,
+                            None,
+                        ) {
+                            Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
+                            Err(error) => fail(error),
+                        }
+                    }
+                    Some(TASK_FAILED) => {
+                        let error =
+                            PortError::new(ErrorCode::EngineError, "адаптер сообщил failed");
+                        match finish_task(
+                            &state_for_operation,
+                            &task_ref,
+                            TASK_FAILED,
+                            None,
+                            Some(&error),
+                            None,
+                        ) {
+                            Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
+                            Err(error) => fail(error),
+                        }
+                    }
+                    _ => {
+                        let error = PortError::new(
+                            ErrorCode::NotVerified,
+                            "adapter accepted-only: нет подтверждённого completion path",
+                        );
+                        match finish_task(
+                            &state_for_operation,
+                            &task_ref,
+                            TASK_UNKNOWN,
+                            None,
+                            Some(&error),
+                            None,
+                        ) {
+                            Ok(record) => (StatusCode::ACCEPTED, Json(record)).into_response(),
+                            Err(error) => fail(error),
+                        }
                     }
                 }
             }
-        }
-        Err(error) => {
-            let state_name = match error.code {
-                ErrorCode::Timeout => TASK_UNKNOWN,
-                ErrorCode::Disconnected => TASK_DISCONNECTED,
-                _ => TASK_FAILED,
-            };
-            match finish_task(&state, &record.task, state_name, None, Some(&error), None) {
-                Ok(record) => (status_for(error.code), Json(record)).into_response(),
+            Err(error) => {
+                // Отправка уже пересекла границу IPC (claim/mark_dispatched в
+                // ProcessAdapter): без доказанного pre-dispatch отказа нельзя
+                // объявлять failed. Disconnected сохраняется как документированный
+                // явный разрыв, все остальные ошибки после возможной отправки —
+                // консервативно unknown; повтор с тем же request_id вернёт durable
+                // запись и не повторит send.
+                let state_name = match error.code {
+                    ErrorCode::Disconnected => TASK_DISCONNECTED,
+                    _ => TASK_UNKNOWN,
+                };
+                match finish_task(
+                    &state_for_operation,
+                    &task_ref,
+                    state_name,
+                    None,
+                    Some(&error),
+                    None,
+                ) {
+                    Ok(record) => (status_for(error.code), Json(record)).into_response(),
+                    Err(error) => fail(error),
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), adapter.shutdown()).await;
+        response
+    });
+    match operation.await {
+        Ok(response) => response,
+        Err(join_error) => {
+            let error = PortError::new(
+                ErrorCode::EngineError,
+                format!("task operation завершилась аварийно: {join_error}"),
+            );
+            match finish_task(&state, &record.task, TASK_UNKNOWN, None, Some(&error), None) {
+                Ok(record) => (StatusCode::BAD_GATEWAY, Json(record)).into_response(),
                 Err(error) => fail(error),
             }
         }
@@ -1507,9 +1800,14 @@ async fn session_history(
             "сессия не найдена discovery",
         ));
     }
-    let snapshot = match policy_snapshot(&state, "session.read", &session_scope(&body.session_ref))
+    // История — отдельное явное право оператора, не выводится из broad
+    // session.read; плюс отдельная capability history.read у адаптера.
+    let snapshot = match policy_snapshot(&state, "history.read", &session_scope(&body.session_ref))
     {
         Ok(snapshot) => snapshot,
+        // Владельцу нужно явное действие: выдать history.read grant. Сообщение
+        // содержит только имя permission, без путей и данных адаптера.
+        Err(error) if error.code == ErrorCode::PermissionRequired => return fail(error),
         Err(error) => return fail_adapter(error),
     };
     let grant = snapshot.grant.clone();
@@ -2374,7 +2672,7 @@ fn resolve_inner(state: &CoreState, id: &str, kind: &str, body: ResolveRequest) 
     }
     let output = approval_json(item);
     drop(r7);
-    let _ = state.events_handle().lock().expect("events").append(event);
+    let _ = state.append_event(event);
     Json(json!({
         "item": output,
         "recorded": true,
@@ -2512,6 +2810,14 @@ async fn provision(
         Err(error) => return fail(error),
     };
     let binding = snapshot.binding.clone();
+    // R8b не поддерживает remote MCP provisioning: после policy snapshot и до
+    // discovery, резервирования слота и любого spawn MCP-сервера.
+    if CoreState::r8b_binding_for_manifest(&binding.manifest).is_some() {
+        return fail(PortError::new(
+            ErrorCode::RemoteUnsupported,
+            "remote MCP provisioning не поддержан в R8b",
+        ));
+    }
     let discovered = state.r7.lock().expect("r7 state").discovered.clone();
     if !discovered.iter().any(|engine| {
         engine.binding.environment_id == binding.environment_id
